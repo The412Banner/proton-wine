@@ -408,6 +408,9 @@ struct x11drv_client_surface
     HDC hdc_src;
     HDC hdc_dst;
     BOOL other_process;
+    BOOL offscreen_checked;
+    DWORD offscreen_checked_at;
+    BOOL offscreen_last;
 
     BYTE *shape_age;
     unsigned int shape_cols;
@@ -546,10 +549,35 @@ static void client_surface_restore_position( struct x11drv_client_surface *surfa
     XMoveWindow( gdi_display, surface->window, surface->changes.x, surface->changes.y );
 }
 
+/* ms between needs_offscreen_rendering checks on the present path; each check makes wineserver
+ * round trips, twice per present. 0 checks on every call. */
+static DWORD offscreen_check_interval(void)
+{
+    static int interval = -1;
+    if (interval == -1)
+    {
+        const char *e = getenv( "WINE_OFFSCREEN_CHECK_MS" );
+        interval = e ? atoi( e ) : 100;
+        if (interval < 0) interval = 0;
+    }
+    return interval;
+}
+
 static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface, BOOL present )
 {
-    BOOL offscreen = needs_offscreen_rendering( hwnd ), attach;
+    DWORD now = NtGetTickCount(), interval = offscreen_check_interval();
+    BOOL offscreen, attach;
     struct x11drv_win_data *data;
+
+    /* Within the interval the last answer is reused. The rest still runs, so a present
+     * still takes the client window (see below). */
+    if (!interval || !surface->offscreen_checked || now - surface->offscreen_checked_at >= interval)
+    {
+        surface->offscreen_last = needs_offscreen_rendering( hwnd );
+        surface->offscreen_checked = TRUE;
+        surface->offscreen_checked_at = now;
+    }
+    offscreen = surface->offscreen_last;
 
     if (surface->other_process) offscreen = TRUE;
 
