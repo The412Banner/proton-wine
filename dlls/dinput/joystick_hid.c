@@ -2906,6 +2906,24 @@ static HRESULT WINAPI hid_joystick_effect_GetParameters( IDirectInputEffect *ifa
     return DI_OK;
 }
 
+static DWORD user_offset_to_device_offset( struct dinput_device *device, DWORD offset )
+{
+    DIDATAFORMAT *device_format = &device->device_format;
+    DIDATAFORMAT *user_format = &device->user_format;
+    DWORD i;
+
+    if (!user_format->rgodf) return offset;
+
+    for (i = 0; i < device_format->dwNumObjs; ++i)
+    {
+        if (!user_format->rgodf[i].dwType) continue;
+        if (user_format->rgodf[i].dwOfs != offset) continue;
+        return device_format->rgodf[i].dwOfs;
+    }
+
+    return offset;
+}
+
 static BOOL set_parameters_object( struct dinput_device *device, UINT index, struct hid_value_caps *caps,
                                    const DIDEVICEOBJECTINSTANCEW *instance, void *data )
 {
@@ -2949,7 +2967,9 @@ static HRESULT WINAPI hid_joystick_effect_SetParameters( IDirectInputEffect *ifa
         impl->params.cAxes = params->cAxes;
         for (i = 0; i < params->cAxes; ++i)
         {
-            filter.dwObj = params->rgdwAxes[i];
+            filter.dwObj = filter.dwHow == DIPH_BYOFFSET
+                           ? user_offset_to_device_offset( &impl->joystick->base, params->rgdwAxes[i] )
+                           : params->rgdwAxes[i];
             ret = enum_objects( impl->joystick, &filter, DIDFT_AXIS, set_parameters_object,
                                 &impl->params.rgdwAxes[i] );
             if (ret != DIENUM_STOP) impl->params.rgdwAxes[i] = 0;
@@ -3067,7 +3087,9 @@ static HRESULT WINAPI hid_joystick_effect_SetParameters( IDirectInputEffect *ifa
     {
         if (!object_flags) return DIERR_INVALIDPARAM;
 
-        filter.dwObj = params->dwTriggerButton;
+        filter.dwObj = filter.dwHow == DIPH_BYOFFSET
+                       ? user_offset_to_device_offset( &impl->joystick->base, params->dwTriggerButton )
+                       : params->dwTriggerButton;
         old_value = impl->params.dwTriggerButton;
         ret = enum_objects( impl->joystick, &filter, DIDFT_BUTTON, set_parameters_object,
                             &impl->params.dwTriggerButton );
