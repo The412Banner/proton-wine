@@ -5067,6 +5067,19 @@ static void CDECL device_parent_activate(struct wined3d_device_parent *device_pa
     else
     {
         InterlockedCompareExchange(&ddraw->device_state, DDRAW_DEVICE_STATE_NOT_RESTORED, DDRAW_DEVICE_STATE_LOST);
+
+        /* wined3d restored the display mode, clip the cursor to it again as
+         * SetCooperativeLevel() and SetDisplayMode() do, or it leaves the
+         * screen once the window was minimized (Age of Wonders edge
+         * scrolling on multiple monitors). */
+        if (ddraw->cooperative_level & DDSCL_EXCLUSIVE)
+        {
+            RECT clip_rect;
+
+            SetRect(&clip_rect, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            TRACE("Clipping the cursor to %s.\n", wine_dbgstr_rect(&clip_rect));
+            ClipCursor(&clip_rect);
+        }
     }
 }
 
