@@ -93,6 +93,7 @@ struct message
     unsigned int           unique_id; /* unique id for nested hw message waits */
     struct message_result *result;    /* result in sender queue */
     int                    not_mergeable; /* message can not be coalesced */
+    int                    clipped;   /* mouse move that the cursor clip cancels out */
 };
 
 struct timer
@@ -2002,7 +2003,7 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
         return;
     }
 
-    if (win != msg->win) always_queue = 1;
+    if (win != msg->win && !msg->clipped) always_queue = 1;
     if (!always_queue || merge_message( input, msg )) free_message( msg );
     else
     {
@@ -2279,7 +2280,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
     unsigned int i, time = get_tick_count(), flags;
     struct hw_msg_source source = { IMDT_MOUSE, origin };
     lparam_t wparam = input->mouse.data << 16;
-    int wait = 0, x, y;
+    int wait = 0, clipped = 0, x, y;
 
     static const unsigned int messages[] =
     {
@@ -2346,6 +2347,19 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
 
     if (send_flags & SEND_HWMSG_NO_MSG) return 0;
 
+    /* a move against the clip rectangle doesn't move the cursor, so don't queue
+     * WM_MOUSEMOVE for it (Lords of Magic scrolls its map slowly while it gets
+     * them with the cursor at an edge). Low-level hooks still need it: before
+     * version 8, DirectInput gets its motion from one while the cursor is
+     * clipped (Max Payne) */
+    if (flags & MOUSEEVENTF_MOVE)
+    {
+        struct rectangle clip = desktop_shm->cursor.clip;
+
+        clipped = max( min( x, clip.right - 1 ), clip.left ) == desktop_shm->cursor.x &&
+                  max( min( y, clip.bottom - 1 ), clip.top ) == desktop_shm->cursor.y;
+    }
+
     for (i = 0; i < ARRAY_SIZE( messages ); i++)
     {
         if (!messages[i]) continue;
@@ -2362,6 +2376,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         msg->x         = x;
         msg->y         = y;
         msg->not_mergeable = !!(flags & MOUSEEVENTF_MOVE_NOCOALESCE);
+        msg->clipped   = clipped && messages[i] == WM_MOUSEMOVE;
         if (origin == IMO_INJECTED) msg_data->flags = LLMHF_INJECTED;
 
         /* specify a sender only when sending the last message */
