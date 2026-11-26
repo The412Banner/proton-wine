@@ -151,7 +151,7 @@ static void handle_foreground_lost( HWND window )
     {
         if (!(impl->dwCoopLevel & DISCL_FOREGROUND) || window != impl->win) continue;
         TRACE( "%p window is not foreground - unacquiring %p\n", impl->win, impl );
-        dinput_device_internal_unacquire( &impl->IDirectInputDevice8W_iface, STATUS_UNACQUIRED );
+        dinput_device_internal_unacquire( &impl->IDirectInputDevice8W_iface, STATUS_LOST );
     }
 
     LeaveCriticalSection( &dinput_hook_crit );
