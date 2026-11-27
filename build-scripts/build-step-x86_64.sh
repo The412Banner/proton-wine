@@ -413,6 +413,9 @@ do
       # WINE_DISABLE_VULKAN_OPWR=0 turns it on (user decision 2026-11-26). Both adapted.
       "dlls_win32u_vulkan_c_other_process_readback.patch"
       "dlls_winex11.drv_init.c_opwr_readback.patch"
+      # Android: fixed MAC for interfaces Android randomizes (per-network Wi-Fi MAC, per-boot dummy0), per
+      # interface name + prefix; EA OOA licences (NFS Most Wanted) went stale on every network change
+      "dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -535,6 +538,7 @@ do
       "dlls/winex11.drv/init.c|static void android_opwr_position( HWND hwnd, UINT dpi, int *x, int *y )|other process surfaces kept behind their window (GameNative #122)"
       "dlls/winex11.drv/init.c|disable = !e || atoi( e );|other process rendering off by default on Android"
       "dlls/ntdll/unix/env.c|using fallback for type %u id %u|NLS section-map fallback (GameNative #122)"
+      "dlls/nsiproxy.sys/ndis.c|static void stabilize_phys_addr( const char *name, IF_PHYSICAL_ADDRESS *phys_addr )|nsiproxy fixed MAC for Android random-MAC interfaces (EA OOA licence)"
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
