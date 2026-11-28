@@ -1,8 +1,8 @@
 diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
-index 633d932e2f9..88b4c0abb96 100644
+index 633d932e2f9..f0245c86207 100644
 --- a/dlls/win32u/defwnd.c
 +++ b/dlls/win32u/defwnd.c
-@@ -1658,7 +1658,68 @@ static const struct xp_frame_colors xp_frame_schemes[6][2] =
+@@ -1658,9 +1658,77 @@ static const struct xp_frame_colors xp_frame_schemes[6][2] =
  
  #define XP_FRAME_SCHEMES  3  /* the ones picked in the registry, each has a dark twin */
  
@@ -70,22 +70,32 @@ index 633d932e2f9..88b4c0abb96 100644
 +}
  
  /* the settings are read again at most once a second, so a change reaches every process */
++/* WINE_TASKBAR_STYLE value, any case, against a lower case name */
++static BOOL style_is( const char *value, const char *name )
++{
++    while (*value && *name && (*value | 0x20) == *name) { value++; name++; }
++    return !*value && !*name;
++}
++
  static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
-@@ -1670,10 +1731,13 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
+ {
+     static DWORD last_check;
+@@ -1670,10 +1738,13 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
      if (!last_check || now - last_check > 1000)
      {
          static const WCHAR classicW[] = {'c','l','a','s','s','i','c',0};
 +        static const WCHAR win10W[] = {'w','i','n','1','0',0};
          char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[64] )];
          KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
-         const char *env = getenv( "WINE_XP_FRAMES" );
+-        const char *env = getenv( "WINE_XP_FRAMES" );
++        const char *env = getenv( "WINE_XP_FRAMES" ), *style_env = getenv( "WINE_TASKBAR_STYLE" );
          UINT scheme = ~0u, frames = 1;
 +        COLORREF accent = WIN10_DEFAULT_ACCENT;
-+        BOOL win10 = FALSE, dark = TRUE;
++        BOOL win10 = TRUE, dark = TRUE;  /* the Windows 10 style unless XP or Classic was picked */
          HKEY hkey;
  
          if ((hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Taskbar" )))
-@@ -1681,27 +1745,67 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
+@@ -1681,27 +1752,70 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
              if (query_reg_ascii_value( hkey, "Frames", info, sizeof(buffer) ) == sizeof(DWORD) &&
                  info->Type == REG_DWORD)
                  frames = *(DWORD *)info->Data;
@@ -95,7 +105,7 @@ index 633d932e2f9..88b4c0abb96 100644
 +            if (frames && query_reg_ascii_value( hkey, "Style", info, sizeof(buffer) ) && info->Type == REG_SZ)
 +            {
 +                if (!wcsicmp( (const WCHAR *)info->Data, classicW )) frames = 0;
-+                else if (!wcsicmp( (const WCHAR *)info->Data, win10W )) win10 = TRUE;
++                else win10 = !wcsicmp( (const WCHAR *)info->Data, win10W );
 +            }
              if (query_reg_ascii_value( hkey, "Scheme", info, sizeof(buffer) ) == sizeof(DWORD) &&
                  info->Type == REG_DWORD && *(DWORD *)info->Data < XP_FRAME_SCHEMES)
@@ -108,6 +118,9 @@ index 633d932e2f9..88b4c0abb96 100644
 +                dark = *(DWORD *)info->Data != 0;
              NtClose( hkey );
          }
++        /* the same switch as explorer's taskbar: classic, xp or win10 */
++        if (style_env && style_is( style_env, "classic" )) frames = 0;
++        else if (style_env && *style_env) win10 = style_is( style_env, "win10" );
          if (env) frames = atoi( env );
          xp_frame_scheme = !frames ? ~0u : scheme == ~0u ? 0 : scheme;
 +        xp_frame_win10 = win10;
@@ -157,7 +170,7 @@ index 633d932e2f9..88b4c0abb96 100644
  /* windows with a caption get the XP frame, but not regular child windows */
  static BOOL has_xp_frame( DWORD style, DWORD ex_style )
  {
-@@ -1785,9 +1889,100 @@ static void xp_draw_line( HDC hdc, int x1, int y1, int x2, int y2, int width, CO
+@@ -1785,9 +1899,100 @@ static void xp_draw_line( HDC hdc, int x1, int y1, int x2, int y2, int width, CO
      NtGdiDeleteObjectApp( pen );
  }
  
@@ -259,7 +272,7 @@ index 633d932e2f9..88b4c0abb96 100644
  {
      int size = min( rect->right - rect->left, rect->bottom - rect->top ), extent, x, y, t, radius;
      BOOL down = (flags & DFCS_PUSHED) != 0, grayed = (flags & DFCS_INACTIVE) != 0;
-@@ -1800,6 +1995,11 @@ static void xp_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT f
+@@ -1800,6 +2005,11 @@ static void xp_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT f
      RECT box, caption;
      HDC mem;
  
@@ -271,7 +284,7 @@ index 633d932e2f9..88b4c0abb96 100644
      if (size <= 4) return;
      /* square buttons on the right side of the classic button rectangle */
      box.right = rect->right;
-@@ -1929,7 +2129,12 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+@@ -1929,7 +2139,12 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
      }
      else
      {
@@ -285,7 +298,7 @@ index 633d932e2f9..88b4c0abb96 100644
          rect.bottom = rect.top + get_system_metrics( SM_CYSIZE ) - 2;
          rect.top += 2;
          rect.right -= 2;
-@@ -1938,13 +2143,14 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+@@ -1938,13 +2153,14 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
      if (down) flags |= DFCS_PUSHED;
      if (grayed) flags |= DFCS_INACTIVE;
      if ((colors = get_xp_window_colors( hwnd, style, ex_style )))
@@ -301,7 +314,7 @@ index 633d932e2f9..88b4c0abb96 100644
      const struct xp_frame_colors *colors;
      RECT rect;
      UINT flags;
-@@ -1957,21 +2163,30 @@ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+@@ -1957,21 +2173,30 @@ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
      flags = (style & WS_MAXIMIZE) ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONMAX;
  
      get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
@@ -335,7 +348,7 @@ index 633d932e2f9..88b4c0abb96 100644
      const struct xp_frame_colors *colors;
      RECT rect;
      UINT flags;
-@@ -1984,22 +2199,105 @@ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+@@ -1984,22 +2209,105 @@ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
      flags = (style & WS_MINIMIZE) ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONMIN;
  
      get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
@@ -447,7 +460,7 @@ index 633d932e2f9..88b4c0abb96 100644
  static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
                               DWORD  ex_style, BOOL active )
  {
-@@ -2010,7 +2308,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+@@ -2010,7 +2318,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
      BOOL gradient = FALSE;
      UINT pen_color = COLOR_3DFACE;
      const struct xp_frame_colors *xp = has_xp_frame( style, ex_style ) ? get_xp_frame_colors( active ) : NULL;
@@ -457,7 +470,7 @@ index 633d932e2f9..88b4c0abb96 100644
  
      if (xp)
      {
-@@ -2048,15 +2347,16 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+@@ -2048,15 +2357,16 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
          /* Draw a grayed close button if disabled or if SC_CLOSE is not there */
          draw_close_button( hwnd, hdc, FALSE,
                             (state & (MF_DISABLED | MF_GRAYED)) || (state == 0xFFFFFFFF) );
@@ -477,7 +490,7 @@ index 633d932e2f9..88b4c0abb96 100644
          }
      }
  
-@@ -2070,7 +2370,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+@@ -2070,7 +2380,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
          nclm.cbSize = sizeof(nclm);
          NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &nclm, 0 );
          lf = (ex_style & WS_EX_TOOLWINDOW) ? nclm.lfSmCaptionFont : nclm.lfCaptionFont;
@@ -487,7 +500,7 @@ index 633d932e2f9..88b4c0abb96 100644
          font = NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
          prev_font = NtGdiSelectFont( hdc, font );
          NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
-@@ -2331,11 +2632,15 @@ static void nc_paint( HWND hwnd, HRGN clip )
+@@ -2331,11 +2642,15 @@ static void nc_paint( HWND hwnd, HRGN clip )
      if ((style & WS_VSCROLL) && (style & WS_HSCROLL))
      {
          RECT r = rect;
@@ -506,7 +519,7 @@ index 633d932e2f9..88b4c0abb96 100644
          fill_rect( hdc, &r, get_sys_color_brush( COLOR_BTNFACE ) );
      }
  
-@@ -2554,6 +2859,9 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+@@ -2554,6 +2869,9 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
          if (!PtInRect( &rects.window, pt ))
          {
              BOOL min_or_max_box = (style & WS_SYSMENU) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
@@ -516,7 +529,7 @@ index 633d932e2f9..88b4c0abb96 100644
              if (ex_style & WS_EX_LAYOUTRTL)
              {
                  /* Check system menu */
-@@ -2567,18 +2875,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+@@ -2567,18 +2885,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
                  /* Check close button */
                  if (style & WS_SYSMENU)
                  {
@@ -538,7 +551,7 @@ index 633d932e2f9..88b4c0abb96 100644
                      if (pt.x < rects.window.left) return HTMINBUTTON;
                  }
              }
-@@ -2595,18 +2903,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+@@ -2595,18 +2913,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
                  /* Check close button */
                  if (style & WS_SYSMENU)
                  {
@@ -560,7 +573,7 @@ index 633d932e2f9..88b4c0abb96 100644
                      if (pt.x > rects.window.right) return HTMINBUTTON;
                  }
              }
-@@ -2931,6 +3239,7 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
+@@ -2931,6 +3249,7 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
  
      TRACE( "hwnd=%p wparam=%#lx lparam=%#lx\n", hwnd, (long)wparam, lparam );
  
