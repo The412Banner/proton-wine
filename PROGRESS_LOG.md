@@ -3,6 +3,34 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-11-28 — win10 rounds 9-13: dark-mode leftovers (branch staging/proton_11.14.1-DroidDeck/win10, device-proven on FIT, not merged)
+- Why: user screenshots "still some stuff not following dark theme" (Control Panel, Notepad) + "don't stop until
+  everything works correctly and looks proper".
+- Round 9 de503c7c: msstyles [Status] BorderFill (dark status bars), [ListView]/[ListBox]/[TreeView] dark borders;
+  console task icon fallback order.
+- Round 10 90fbac27 (CI 46128796849): NEW patch dlls_shell32_control.c_window_background.patch (Control Panel class
+  brush WHITE_BRUSH -> COLOR_WINDOW+1; the white strip round its list); task icon order window icon -> class
+  icon -> file icon -> fallback.
+- Round 11 71b3034a (CI 46130276270): control.exe has no icon but ExtractIconExW still returns blank handles (probe:
+  extract=0, big/small non-NULL; cross-process GetClassLongPtr = 0) -> win10 drops them, Control Panel icon shown.
+- Round 12 26942117 (CI 46132654002): taskbar click activated but did not RAISE the window on the Wayland desktop
+  (title of the old window went grey, new one stayed under) -> SetWindowPos HWND_TOP on click (win10);
+  win32u menus: highlight #414141 + white text on dark menus, #91c9f7 (bar #cce8ff) + black on light;
+  msstyles Status.GripperPane BgType None (no divider at the window edge).
+- Round 13 35518ce3 (CI 46134239169): menu separators #808080 dark / #d7d7d7 light (were black); the scroll-bar
+  corner box filled whole (upstream "+1" left a stale light L, e.g. in AkelPad). Marker: menu.c win10_menu_colors.
+- Device test (FIT, BL test build c22e0676 installed 12:16 EST): Control Panel dark + its task icon, AkelPad dark,
+  taskbar raise, dark tooltips (BL side), menus dark + light, separators, scroll corner, gripper; Game Controllers,
+  Internet Settings, Task Manager, Registry Editor, winecfg, open-file dialog, desktop context menu all dark and
+  readable. 0 FATAL in logcat.
+- Not changed (by design / Wine art): AkelPad current-line colour is AkelPad's own formula (fixed from Bannerlator);
+  Wine's "Waiting for Program" box covers an app's save question after 5 s on shutdown (Win10 shows its own
+  "app is preventing shutdown" screen too); Run dialog icon = Wine's generic window.ico.
+- Lessons: the FIT left stick held down-left (pad events ~340/s) makes BL hide the pointer and ignore touch;
+  check getevent before blaming software. Don't tap the nav bar's hide-keyboard spot blind (it clicks Windows).
+- Open/Next: merge into proton_11.14.1-DroidDeck + other layers = user word; FIT layer still has swapped test files
+  (undo scripts in /sdcard/Download/.tmp-x and /sdcard/Download/win10-backup).
+
 ## 2026-11-28 — win10 rounds 7-8 from the self test drive (branch, round 7 device-checked, round 8 CI running)
 - Driver kit /root/.claude/kits/win10drive/drive.py: closed-loop pointer placement in BL touchpad mode (SENS 1.4,
   corner reset, screenshot diff, gestures >= 40 px because BL treats < 14 px pointer travel as a tap = click; my
