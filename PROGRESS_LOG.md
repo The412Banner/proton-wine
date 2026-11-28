@@ -3,6 +3,19 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-11-28 — win10 MERGED into proton_11.14.1-DroidDeck + Windows 10 style made the DEFAULT (merged, default change NOT device-tested)
+- 12:3x EST, user "merge it all": proton_11.14.1-DroidDeck fast-forwarded b53c266f -> 859f6fdd (win10 rounds 1-13 +
+  logs); backup refs/backup/20261128/proton_11.14.1-DroidDeck-before-win10; parent CI 46170494803 GREEN.
+- User picked option 1 "make win10 the default": 19495b99 = explorer xp_load_settings and win32u
+  get_xp_frame_colors start in the Windows 10 style when HKCU\Software\Wine\Explorer\Taskbar has no Style value;
+  Style xp / classic (Display Properties) and WINE_TASKBAR_STYLE still pick XP / Classic; win32u now reads
+  WINE_TASKBAR_STYLE too (frames follow the taskbar). CI 46171568343 GREEN.
+- Merged on the user's word ("merge") before a device test (screen busy with the camera work): FF 859f6fdd ->
+  19495b99, backup refs/backup/20261128/proton_11.14.1-DroidDeck-before-win10-default.
+- Proof level: CI-green, NOT device-tested. Test to do: container without a Style value opens in Windows 10;
+  Style=xp still gives XP.
+- Other 5 layers: not done. No release.
+
 ## 2026-11-28 — win10 rounds 9-13: dark-mode leftovers (branch staging/proton_11.14.1-DroidDeck/win10, device-proven on FIT, not merged)
 - Why: user screenshots "still some stuff not following dark theme" (Control Panel, Notepad) + "don't stop until
   everything works correctly and looks proper".
