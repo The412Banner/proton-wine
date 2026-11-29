@@ -448,6 +448,9 @@ do
       # Electron main processes (resources\\app.asar next to the exe, e.g. Vortex) run V8 too: give them the
       # same 41-bit address space report as Chromium children (EXCEPTION_BREAKPOINT at start otherwise)
       "dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
+      # v19 x86_64 (2026-11-29): the x86_64 desktop exited when a startup preset (Bannerlator default:
+      # Essential) disabled RpcSs (ours, found on the Pocket FIT Elite under box64)
+      "programs_services_rpc_c_rpcss_on_demand.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and

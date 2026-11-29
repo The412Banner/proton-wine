@@ -1,0 +1,20 @@
+Subject: services: RpcSs starts on demand even when marked disabled
+Source: ours (Bannerlator x86_64 layers, 2026-11-29). Bannerlator/Winlator startup presets (Essential =
+container default) set RpcSs Start=4; in x86_64 prefixes COM then fails with RPC_S_SERVER_UNAVAILABLE
+and explorer's desktop exits a few seconds after start. Windows does not allow disabling RpcSs.
+---
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -1262,7 +1262,10 @@ DWORD __cdecl svcctl_StartServiceW(
+     if ((err = validate_service_handle(hService, SERVICE_START, &service)) != 0)
+         return err;
+ 
+-    if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
++    /* RpcSs cannot be disabled on Windows. Android launchers' startup presets mark it disabled, and
++     * then COM fails and explorer's desktop exits in x86_64 prefixes; start it on demand anyway. */
++    if (service->service_entry->config.dwStartType == SERVICE_DISABLED
++        && lstrcmpiW(service->service_entry->name, L"RpcSs"))
+         return ERROR_SERVICE_DISABLED;
+ 
+     if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
