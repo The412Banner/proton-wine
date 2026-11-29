@@ -2,6 +2,15 @@
 
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer only.
 
+## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14-GE` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
+- **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
+- **Merged:** 4e05663f = squash of `staging/proton_11.14-GE/v19` (46 commits, head 98e62f3f); tree identical to the tested head (checked before push).
+  Pushed 12:02 EST as a plain fast-forward. Backup: `refs/backup/20261129/proton_11.14-GE-before-v19-squash` = d7d46378.
+- **Device test (Pocket FIT Elite, 2026-11-28/29):** ARM64EC (cd7637c9): all 5 store apps open, 0 crashes, DiRT 179.0 fps vs v18 173.9. x86_64 (98e62f3f): desktop OK, Ubisoft OK, Vortex out of memory, Epic black window, DiRT 69.2 vs v18 67.0.
+- **CI (parent):** run 46287330791 GREEN (12:02-12:39 EST), headSha 4e05663f: build (x86_64, 28) + build (aarch64, 28) success, release skipped (`if: false`); logs: arm64ec 117 patches applied, x86_64 103 (incl. the RpcSs patch), 0 failed, verify-layer PASS both.
+- **Open / next:** release = user word (versionCode stays 18 until the release cut); release-note credits are in the squash
+  commit message. Staging branch kept until the user says to delete it.
+
 ## 2026-11-28 — v19: up to date with DroidDeck-Proton 11.0-14.1 (staging/proton_11.14-GE/v19, CI green, NOT device-tested)
 - **Why:** user 2026-11-28 (Elite session): bring every Bannerlator Wine layer up to date with DroidDeck-Proton 11.0-14.1
   since v18 (proton_11.14.1-DroidDeck 4ae06fc3, code == 19495b99); each layer keeps its own Wine base.
