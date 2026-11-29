@@ -2,6 +2,17 @@
 
 Newest entry at the top.
 
+## 2026-11-28 — v19: up to date with DroidDeck-Proton 11.0-14.1 (staging/proton_11.0-2/v19, CI green, NOT device-tested)
+- **Why:** user 2026-11-28 (Elite session): bring every Bannerlator Wine layer up to date with DroidDeck-Proton 11.0-14.1
+  since v18 (proton_11.14.1-DroidDeck 4ae06fc3, code == 19495b99); each layer keeps its own Wine base.
+- **Built:** 5a2cd39e — what went in and what was refitted: see the commit message.
+- **CI:** run 46205311969 GREEN both legs (2026-11-28 19:41 EST); arm64ec log: 121 patches applied, all MARKERS ok, verify-layer PASS
+  (kernel32 fast-forward thunks, clipboard socket, XP style; win10.msstyles where checked).
+- **Device test:** NOT yet. Plan (user): own new container on the Pocket FIT Elite, Windows 10 desktop, Epic / Ubisoft
+  Connect / GOG Galaxy / EA app / Vortex install + open + render, DiRT Showdown benchmark v18 vs this build. ARM64EC only;
+  x86_64 built, not tested (later).
+- **Open / next:** device test, then merge into the parent only on the user's word; versionCode stays 18 until the release cut.
+
 ## 2026-11-24 — v18 RELEASED: build-bionic-layers-20261124-v18 (Latest; tag -> 67dae100)
 - Why: user 22:5x EST "release wine v18 as latest". v18 = v17 + the two Wayland desktop cursor fixes, on all 6 lines:
   "winewayland: In desktop mode, send desktop-window pointer input without a window." + "server: Keep the cursor with

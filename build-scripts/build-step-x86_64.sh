@@ -287,6 +287,16 @@ do
 
       # programs
       "programs_explorer_desktop.c.patch"
+      # desktop icons: click / Ctrl+click selection (tinted icon, highlighted title, focus outline), a selection
+      # box dragged from an empty spot (XP translucent band) and the icon right-click menu (Open + shell file menu:
+      # Cut, Copy, Create Link, Delete to the Trash, in-place Rename, Properties; one combined Properties sheet for
+      # several icons), as on Windows
+      "programs_explorer_desktop.c_icon_selection.patch"
+      # Windows 10 style ("win10", Display Properties): taskbar, start menu, desktop background and icons
+      # (explorer), window frames (win32u); no Microsoft artwork, the Wine glass is drawn
+      "programs_explorer_win10_theme.patch"
+      "dlls_win32u_defwnd.c_win10_frames.patch"
+      "dlls_shell32_control.c_window_background.patch"
       "programs_wineboot_wineboot.c.patch"
       "programs_winebrowser_Makefile.in.patch"
       "programs_winebrowser_main.c.patch"
@@ -353,6 +363,82 @@ do
       # ntdll: the Sleep(0) throttle starts a new run after > 500 us of own CPU work, or two > 50 us work gaps < 2 ms apart, between
       # yields (frame loops faster than 2 ms per frame were capped: AIO DirectDraw 2785 -> 1460 fps).
       "dlls_ntdll_unix_sync.c_sleep0_work_reset.patch"
+      # DroidDeck-Proton fixes carried by the 11.0-12.8 layer (DroidDeck-Proton 11-11.x .. 11-12.8 and main)
+      # 11-11.9 (2026-10-30): DroidDeck-Proton 11-11.3..11-11.9 Wine fixes (Droid-Deck/DroidDeck-Proton
+      # f7d00335 patches/wine-hotfixes/pending, unchanged) + the proton-wine banner-proton/11.11 winex11 commit.
+      # server: give the user ownership of files on Android shared storage (FUSE/sdcardfs owner is the
+      # media provider; Blizzard Agent error 2123) (DroidDeck-Proton #4, maxjivi05)
+      "server_file.c_android_shared_storage_owner.patch"
+      # ntdll: recover a lost wake in the i386 RtlWaitOnAddress() under FEX (Battle.net UI freeze) (#5, maxjivi05)
+      "dlls_ntdll_sync.c_i386_lost_wake.patch"
+      # ntdll: don't report Wine's own installed files as read-only (MapleStory) (#6, maxjivi05)
+      "dlls_ntdll_unix_file.c_wine_files_not_readonly.patch"
+      # ntdll: treat Android's case-folding shared storage as case-insensitive (no per-lookup directory scan) (#7, maxjivi05)
+      "dlls_ntdll_unix_file.c_android_case_insensitive.patch"
+      # 11-12.8 (2026-11-16): DroidDeck-Proton 11-12.4..11-12.8 Wine fixes plus one from its main after 11-12.8
+      # (Droid-Deck/DroidDeck-Proton 9956783f + d03ba52e patches).
+      # server: directories grant Users read access, as on Windows; Steam's DRM helper looks for it
+      # (11-12.4, xXJSONDeruloXx)
+      "server_file.c_directory_users_ace.patch"
+      # ntdll: no extended attribute queries on a filesystem that reported ENOTSUP once (11-12.6, maxjivi05;
+      # context rebased)
+      "dlls_ntdll_unix_file.c_xattr_less_filesystems.patch"
+      # ntdll: no directory listing for a missing file on a case-folding volume unless the name can be a hashed
+      # short name (11-12.7, maxjivi05)
+      "dlls_ntdll_unix_file.c_case_folding_missing_file.patch"
+      # ntdll: RtlWaitOnAddress() queue entries from a static pool, so a thread killed in a wait leaves no
+      # dangling stack entry (Forza Horizon 6 loading stall; main d03ba52e, l4nr3; one line ported)
+      "dlls_ntdll_sync.c_futex_entry_pool.patch"
+      # GameNative fixes (2026-11-26, see the Source line in each patch; LGPL-2.1, credit kept)
+      # group B, GameNative AI-help PRs (butilly): #144 DNS canonname, #117 registry flush tmp,
+      # #63 WMA audio-converter skip, #107 icu backend check, #100 IsBorderRequired, #72 stale x64
+      # .sys, #88 gamma pass on GLSL 1.40 (#139 wmic is a configure.ac commit)
+      "dlls_ws2_32_unixlib.c_gn144_dns_canonname.patch"
+      "dlls_ntdll_unix_registry.c_gn117_flush_unique_tmp.patch"
+      "dlls_winegstreamer_unixlib.c_gn63_audio_transcode_skip.patch"
+      "dlls_icu_main.c_gn107_backend_check.patch"
+      # upstream ncrypt ECDSA (Leidekker/Caban, 2026-10) + persisted keys: Epic Online Services DPoP key (Epic launcher login)
+      "dlls_ncrypt_main.c_ecdsa_persisted_keys.patch"
+      "dlls_wintypes_main.c_gn100_border_required.patch"
+      "dlls_ntdll_loader.c_gn72_stale_x64_drivers.patch"
+      "dlls_opengl32_unix_wgl.c_gn88_gamma_glsl140.patch"
+      # GameNative #86: ProcessorInformation power query cached for 500 ms (Wine bug 60462)
+      "dlls_ntdll_unix_system_c_power_cache.patch"
+      # GameNative #122 (part): NLS section-map fallback (arm64ec has it via dlls_ntdll_wow_forever_arm64ec.patch)
+      "dlls_ntdll_unix_env_c_nls_fallback.patch"
+      # GameNative Android clipboard (user32 side, app socket 127.0.0.1:20000 = BL WineRequestHandler)
+      # and X11 pointer clip re-grab / grab on the foreground window (#82)
+      "dlls_user32_clipboard_c.patch"
+      "dlls_winex11_drv_mouse_c_clip_regrab.patch"
+      "dlls_winex11_drv_mouse_c_clip_grab_foreground.patch"
+      # GameNative #122 Battle.net-style launcher GPU drawing (other process Vulkan readback), OFF by default:
+      # WINE_DISABLE_VULKAN_OPWR=0 turns it on (user decision 2026-11-26). Both adapted.
+      "dlls_win32u_vulkan_c_other_process_readback.patch"
+      "dlls_winex11.drv_init.c_opwr_readback.patch"
+      # V8 sandbox (Chrome / CEF 128+, EA app 13.836): report a 41-bit user address space to Chromium
+      # child processes, Android gives 64-bit processes only 39 bits and V8 crashes below 1 TB
+      "dlls_ntdll_unix_virtual_c_v8_sandbox_address_space.patch"
+      # Wayland: frames a process draws into another process's window (Chromium/CEF GPU process ->
+      # browser window: EA app, Windows Steam) are read back and shown by the window's owner
+      "dlls_winewayland_drv_other_process_frames.patch"
+      # EA app 13.836 Steam/Epic launchers cut launch env values to 1024 chars under Wine (EA token
+      # for Origin-era games, NFS Most Wanted OOA activation): hide wine_get_* from those launchers
+      "dlls_ntdll_loader_c_hide_wine_exports_ea_launchers.patch"
+      # Android: fixed MAC for interfaces Android randomizes (per-network Wi-Fi MAC, per-boot dummy0), per
+      # interface name + prefix; EA OOA licences (NFS Most Wanted) went stale on every network change
+      "dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
+      # A service's CreateProcessAsUser for the user (GOG Galaxy /deelevated) asks for WinSta0\\Default explicitly:
+      # map it to the prefix's configured desktop (Bannerlator Wayland: "shell") so it gets a display driver
+      "dlls_win32u_winstation_c_default_desktop_alias.patch"
+      # GOG Galaxy: QtWebEngine software compositing, set inside GalaxyClient.exe (its service relaunch drops
+      # outside env); its D3D11 texture sharing by NT handle fails under DXVK on Android -> all-white window
+      "dlls_ntdll_loader_c_app_environment_hacks.patch"
+      # Electron main processes (resources\\app.asar next to the exe, e.g. Vortex) run V8 too: give them the
+      # same 41-bit address space report as Chromium children (EXCEPTION_BREAKPOINT at start otherwise)
+      "dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
+      # v19 x86_64 (2026-11-29): the x86_64 desktop exited when a startup preset (Bannerlator default:
+      # Essential) disabled RpcSs (ours, found on the Pocket FIT Elite under box64)
+      "programs_services_rpc_c_rpcss_on_demand.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -433,6 +519,56 @@ do
       "dlls/ntdll/unix/sync.c|int distinct_objs[NTSYNC_MAX_WAIT_COUNT];|userspace ntsync wait-any with repeated objects (GameNative #128)"
       "dlls/ntdll/unix/thread.c|if (inproc_alert_fd_is_fd()) close( ntdll_get_thread_data()->alert_fd );|thread exit closes alert_fd only when it is an fd (userspace ntsync index, fdsan double-close)"
       "dlls/ntdll/unix/sync.c|if (do_fsync()) fd = reply->sync_shm_idx;|fsync alert index not cached in alert_fd (Valve 707bb01fbfc)"
+
+      # v19: DroidDeck-Proton 11.0-14.1 fixes, GameNative set, EA/Epic/GOG launcher fixes, desktop icons, Windows 10 style
+      "dlls/win32u/menu.c|win10_menu_colors( menu_bar|Windows 10 style menu highlight and separators"
+      "dlls/ntdll/unix/sync.c|first_index[distinct++] = i;|userspace ntsync wait-any with a repeated object (GameNative #128)"
+      "server/file.c|security_unix_uid_to_sid( file_sd_owner( unix_fd, &st ) )|Android shared storage files owned by the user (DroidDeck-Proton #4)"
+      "dlls/ntdll/sync.c|static NTSTATUS wait_for_wake( struct futex_entry *entry, const LARGE_INTEGER *timeout )|i386 RtlWaitOnAddress lost-wake recovery (DroidDeck-Proton #5)"
+      "dlls/ntdll/unix/file.c|is_wine_install_fd( fd )|Wine's own files not read-only (DroidDeck-Proton #6)"
+      "dlls/ntdll/unix/file.c|else if (dir_folds_case( root_fd, dir, fd ))|Android shared storage case-insensitive (DroidDeck-Proton #7)"
+      "server/file.c|Windows grants Users read access to system directories|directories grant Users read access (DroidDeck-Proton 11-12.4, xXJSONDeruloXx)"
+      "dlls/ntdll/unix/file.c|if (xattr_less( st )) return ret;|no xattr queries on filesystems without them (DroidDeck-Proton 11-12.6, maxjivi05)"
+      "dlls/ntdll/unix/file.c|static BOOLEAN is_hashed_short_name( const WCHAR *name, int length )|no directory listing for a missing file on case-folding volumes (DroidDeck-Proton 11-12.7, maxjivi05)"
+      "dlls/ntdll/sync.c|static struct futex_entry futex_entries[4096];|RtlWaitOnAddress entries off the waiter's stack (DroidDeck-Proton main d03ba52e, l4nr3)"
+      "dlls/ws2_32/unixlib.c|dst->ai_canonname = NULL;|ws2_32 DNS canonname cleared (GameNative #144)"
+      "dlls/ntdll/unix/registry.c|static const char temp_fn[] = |registry flush unique tmp file (GameNative #117)"
+      "dlls/winegstreamer/unixlib.c|Ignoring protonaudioconverterbin without an audio dump database|audio-converter skip without dump db (GameNative #63)"
+      "dlls/icu/main.c|BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )|icu backend check (GameNative #107)"
+      "dlls/ncrypt/main.c|case ECDSA_P256:|ncrypt ECDSA keys (upstream)"
+      "dlls/ncrypt/main.c|load_key(provider, name, keyspec, flags, &key)|ncrypt NCryptOpenKey loads persisted keys"
+      "dlls/wintypes/main.c|Graphics capture border control is not implemented|IsBorderRequired absent (GameNative #100)"
+      "dlls/ntdll/loader.c|if (NtReadFile( file, 0, NULL, NULL, &io, signature, sizeof(signature), &offset, NULL )) return FALSE;|stale x64 builtin drivers (GameNative #72)"
+      "dlls/win32u/opengl.c|USE_GL_FUNC(glBindFragDataLocation)|gamma pass on GLSL 1.40 (GameNative #88)"
+      "dlls/ntdll/unix/system.c|if (cached_power && cached_cpus == out_cpus && now - cached_time < 500)|power info cache (GameNative #86)"
+      "dlls/user32/clipboard.c|static int send_android_clipboard_data(android_clipboard_data_t clipboard_data) {|Android clipboard user32 side (GameNative)"
+      "dlls/winex11.drv/mouse.c|if (data->clipping_cursor && clipping_cursor && EqualRect( clip, &clip_rect )) return TRUE;|X11 clip re-grab skip (GameNative #82)"
+      "dlls/winex11.drv/mouse.c|if (fg_data->whole_window && fg_data->display == data->display) grab_window = fg_data->whole_window;|X11 grab on foreground window (GameNative #82)"
+      "configure.ac|enable_wmic=|wmic built for ARM64EC (GameNative #139)"
+      "dlls/win32u/vulkan.c|static BOOL readback_wanted( struct surface *surface )|other process Vulkan readback (GameNative #122, opt-in)"
+      "dlls/win32u/vulkan.c|winewayland hands the read-back|readback on by default (winex11 still refuses other process surfaces)"
+      "dlls/winex11.drv/init.c|static void android_opwr_position( HWND hwnd, UINT dpi, int *x, int *y )|other process surfaces kept behind their window (GameNative #122)"
+      "dlls/winex11.drv/init.c|disable = !e || atoi( e );|other process rendering off by default on Android"
+      "dlls/ntdll/unix/env.c|using fallback for type %u id %u|NLS section-map fallback (GameNative #122)"
+      "dlls/ntdll/unix/virtual.c|static BOOL android_large_address_report(void)|V8 sandbox address space report for Chromium children (EA app 13.836)"
+      "dlls/ntdll/unix/system.c|virtual_get_reported_system_info( &sbi, FALSE );|reported system info used for SystemBasicInformation"
+      "dlls/winewayland.drv/wayland_surface.c|BOOL wayland_xproc_send(HWND hwnd, HDC hdc)|Wayland: other process frames sent to the window owner"
+      "dlls/ntdll/loader.c|static BOOL hide_wine_exports_from_app(void)|ntdll hides wine_get_* from EA Steam/Epic launchers (EA token cut to 1024)"
+      "dlls/nsiproxy.sys/ndis.c|static void stabilize_phys_addr( const char *name, IF_PHYSICAL_ADDRESS *phys_addr )|nsiproxy fixed MAC for Android random-MAC interfaces (EA OOA licence)"
+      "dlls/win32u/winstation.c|if (desktop && !wcsicmp( desktop, defaultW ) && (!winstation|explicit WinSta0 Default desktop follows the configured desktop (GOG Galaxy)"
+      "dlls/ntdll/loader.c|static void apply_app_environment_hacks(void)|per-app environment hacks (GOG Galaxy QtWebEngine software compositing)"
+      "dlls/ntdll/unix/virtual.c|static BOOL main_exe_is_electron(void)|V8 sandbox address space report for Electron main processes (Vortex)"
+      "dlls/winewayland.drv/wayland_surface.c|void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)|Wayland: owner shows other process frames in a subsurface"
+      "dlls/winewayland.drv/window.c|case WM_WAYLAND_XPROC_FRAME:|Wayland: WM_WAYLAND_XPROC_FRAME handled"
+      "programs/explorer/desktop.c|static void mouse_down( HWND hwnd, int x, int y, WPARAM keys, BOOL right_button )|desktop icons selected by a click"
+      "programs/explorer/desktop.c|static void update_band( HWND hwnd, int x, int y )|desktop selection box"
+      "programs/explorer/desktop.c|static void show_launcher_menu( HWND hwnd, unsigned int index, LPARAM lparam )|desktop icon right-click menu"
+      "programs/explorer/desktop.c|static void show_multi_properties(void)|combined Properties for several desktop icons"
+      "programs/explorer/systray.c|static void win10_draw_task_button( HDC hdc, struct taskbar_button *win, int width, int height, BOOL down,|Windows 10 style taskbar"
+      "programs/explorer/systray.c|static HBITMAP build_win10_wallpaper( HDC ref, int width, int height, BOOL dark )|Windows 10 style desktop background"
+      "programs/explorer/startmenu.c|void do_win10_startmenu( HWND tray )|Windows 10 style start menu"
+      "programs/explorer/desktop.c|static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )|Windows 10 style desktop icon selection"
+      "dlls/win32u/defwnd.c|static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,|Windows 10 style window frames"
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"

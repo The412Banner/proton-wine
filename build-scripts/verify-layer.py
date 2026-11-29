@@ -230,6 +230,16 @@ def main():
         report(b"Star Citizen" in read(os.path.join(pe, "user32.dll")), "user32.dll: Star Citizen msgbox silence")
         report(b"EAC_LAUNCHERDIR" in ntdll_so, "ntdll.so: EAC 60101 timeout")
 
+    # v19: GameNative fixes from DroidDeck-Proton 11.0-14.1. The winebuild half of #85 is applied in
+    # build-step0.sh, so only the built DLLs can show it reached winebuild: kernel32's ~790 -import
+    # exports become fast-forward thunks.
+    print("-- GameNative fixes (v19)")
+    if arm64ec:
+        ffwd = read(os.path.join(pe, "kernel32.dll")).count(bytes.fromhex("488bc448895820555dff25"))
+        report(ffwd >= 500, "kernel32.dll: -import exports are fast-forward thunks (GameNative #85)", "%d thunks" % ffwd)
+    report(b"127.0.0.1" in read(os.path.join(pe, "user32.dll")), "user32.dll: Android clipboard socket (GameNative)")
+    report(os.path.isfile(os.path.join(pe, "win10.msstyles")), "win10.msstyles present (Windows 10 style)")
+
     print("== verify-layer: %s" % ("PASS" if fails == 0 else "%d FATAL check(s)" % fails))
     return 0 if fails == 0 else 1
 
