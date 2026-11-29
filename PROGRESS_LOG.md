@@ -3,6 +3,20 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-11-29 — Rockstar Games Launcher empty window on Wayland (`staging/proton_11.14.1-DroidDeck/rockstar-launcher`, building)
+- **Why:** user 2026-11-29 18:36 EST (Elite): Rockstar Games Launcher 1.0.110.3150 installed by hand in Bannerlator Container-1
+  (DroidDeck-Proton 11.0-14.1 v19, Wayland) opens as an empty dark-grey window. User go for the fix 18:58 EST.
+- **Evidence:** Social Club log: CEF 143 page reaches PAGE_READY (the V8 address-space fix covers CEF 143). Process tree:
+  Launcher.exe owns the toplevel, SocialClubHelper.exe (CEF browser) owns a child window in it, the CEF GPU process draws into
+  that child. Our other process frame path sent the frames to the browser process, which cannot place them on Launcher's
+  toplevel. X11 check (temp shortcut): also blank (winex11 refuses the other process surface, no software fallback).
+- **Built:** ac99d5e9: patch `dlls_winewayland_drv_other_process_frames_toplevel_owner.patch` (last in both PATCHES lists)
+  + marker. Frames go to the toplevel's owner, to the nearest ancestor it owns; the drawn window travels in the shared header.
+  Simulated: arm64ec 119/119, x86_64 105/105, markers ok.
+- **CI:** run 46325489234 (headSha ac99d5e9), cold build, started 18:50 EST.
+- **Device test:** pending (swap into the Elite's 11.0-14.1-arm64ec-19 with a backup; Rockstar on Wayland, then a game + EA app).
+- **Lesson:** this build prints no `warn:` lines even with WINEDEBUG +warn; a missing WARN in wine_debug.log proves nothing.
+
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
 - **Merged:** e4fb23e8 = squash of `staging/proton_11.14.1-DroidDeck/v19-x86` (1 commit, head 8fe94788); tree identical to the tested head (checked before push).
