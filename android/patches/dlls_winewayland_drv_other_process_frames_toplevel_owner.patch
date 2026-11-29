@@ -1,0 +1,187 @@
+Subject: winewayland: Send other process frames to the process that owns the toplevel.
+
+The other process frame path (dlls_winewayland_drv_other_process_frames.patch) hands frames to
+the owner of the window they are drawn into, and that owner places them in a subsurface of its
+toplevel. That fails when the window's owner is itself a guest in a third process's toplevel:
+Rockstar Games Launcher (Social Club, CEF 143) runs the browser in SocialClubHelper.exe with its
+window a child of Launcher.exe's toplevel, and the CEF GPU process draws into the browser window.
+The browser process has no wl_surface for Launcher's toplevel, so every frame was hidden and the
+launcher stayed an empty dark window on Wayland (the page itself loads: PAGE_READY in
+socialclub_launcher.log).
+
+The drawing process now sends such frames to the process that owns the toplevel, to the nearest
+ancestor of the drawn window it owns, and puts the drawn window in the shared header (source).
+The receiver checks that source is the target or one of its descendants and uses it for the
+visibility check and the client area position. Windows whose owner also owns the toplevel (EA
+app, Windows Steam) take the same path as before. A one-line message in the log names the
+forwarding the first time it is set up.
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 36249c0fe68..681e4c118f4 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1380,12 +1380,14 @@ struct xproc_header
+     UINT stride;
+     LONG seq;      /* odd while the drawing process writes the pixels */
+     LONG pending;  /* a WM_WAYLAND_XPROC_FRAME is queued for the owner */
+-    UINT reserved[2];
++    UINT source;   /* the window the frames are drawn into (handle value) */
++    UINT reserved;
+ };
+ 
+ struct xproc_sender
+ {
+     HWND hwnd;
++    HWND target;    /* window the frame messages go to, see xproc_target */
+     DWORD owner_pid;
+     HANDLE section;
+     struct xproc_header *view;
+@@ -1404,7 +1406,7 @@ static void xproc_sender_free(struct xproc_sender *sender)
+     memset(sender, 0, sizeof(*sender));
+ }
+ 
+-static BOOL xproc_sender_init(struct xproc_sender *sender, HWND hwnd, DWORD pid,
++static BOOL xproc_sender_init(struct xproc_sender *sender, HWND hwnd, HWND target, DWORD pid,
+                               UINT width, UINT height, UINT stride)
+ {
+     LARGE_INTEGER section_size;
+@@ -1434,6 +1436,7 @@ static BOOL xproc_sender_init(struct xproc_sender *sender, HWND hwnd, DWORD pid,
+     if (status) goto failed;
+ 
+     sender->hwnd = hwnd;
++    sender->target = target;
+     sender->owner_pid = pid;
+     sender->width = width;
+     sender->height = height;
+@@ -1442,7 +1445,12 @@ static BOOL xproc_sender_init(struct xproc_sender *sender, HWND hwnd, DWORD pid,
+     sender->view->width = width;
+     sender->view->height = height;
+     sender->view->stride = stride;
+-    TRACE("hwnd %p owner %04x %ux%u section %p\n", hwnd, (int)pid, width, height, sender->section);
++    sender->view->source = HandleToULong(hwnd);
++    TRACE("hwnd %p target %p owner %04x %ux%u section %p\n", hwnd, target, (int)pid, width, height,
++          sender->section);
++    if (target != hwnd)
++        MESSAGE("winewayland: frames drawn into window %p go to window %p of process %04x, which owns its toplevel\n",
++                hwnd, target, (int)pid);
+     return TRUE;
+ 
+ failed:
+@@ -1452,6 +1460,32 @@ failed:
+     return FALSE;
+ }
+ 
++/***********************************************************************
++ *          xproc_target
++ *
++ * The process that owns hwnd may itself be a guest in another process's toplevel: a CEF
++ * browser process whose window is a child of a launcher's window (Rockstar Games Launcher:
++ * Launcher.exe owns the toplevel, SocialClubHelper.exe the browser window, its GPU process
++ * draws). Only the toplevel's owner can put a subsurface on it, so the frames go to that
++ * process, to the nearest ancestor of hwnd it owns. *pid is the owner of hwnd on entry and
++ * the process the frames go to on return.
++ */
++static HWND xproc_target(HWND hwnd, DWORD *pid)
++{
++    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT), host = hwnd;
++    DWORD toplevel_pid = 0, host_pid;
++
++    if (!toplevel || toplevel == hwnd || !NtUserGetWindowThread(toplevel, &toplevel_pid) ||
++        toplevel_pid == *pid || toplevel_pid == GetCurrentProcessId())
++        return hwnd;
++
++    while ((host = NtUserGetAncestor(host, GA_PARENT)) && host != toplevel)
++        if (NtUserGetWindowThread(host, &host_pid) && host_pid == toplevel_pid) break;
++    if (!host) host = toplevel;
++    *pid = toplevel_pid;
++    return host;
++}
++
+ /***********************************************************************
+  *          wayland_xproc_send
+  *
+@@ -1466,9 +1500,11 @@ BOOL wayland_xproc_send(HWND hwnd, HDC hdc)
+     DIBSECTION dib;
+     DWORD pid = 0;
+     HANDLE remote;
++    HWND target;
+     BOOL post;
+ 
+     if (!NtUserGetWindowThread(hwnd, &pid) || pid == GetCurrentProcessId()) return FALSE;
++    target = xproc_target(hwnd, &pid);
+     if (!(bitmap = NtGdiGetDCObject(hdc, NTGDI_OBJ_SURF)) ||
+         NtGdiExtGetObjectW(bitmap, sizeof(dib), &dib) != sizeof(dib) ||
+         !dib.dsBm.bmBits || dib.dsBm.bmBitsPixel != 32)
+@@ -1484,10 +1520,10 @@ BOOL wayland_xproc_send(HWND hwnd, HDC hdc)
+     for (i = 0; i < ARRAY_SIZE(xproc_senders) && !sender; i++)
+         if (!xproc_senders[i].hwnd) sender = &xproc_senders[i];
+     if (!sender) xproc_sender_free((sender = &xproc_senders[0]));
+-    if (sender->hwnd && (sender->owner_pid != pid || sender->width != width ||
++    if (sender->hwnd && (sender->owner_pid != pid || sender->target != target || sender->width != width ||
+                          sender->height != height || sender->stride != stride))
+         xproc_sender_free(sender);
+-    if (!sender->section && !xproc_sender_init(sender, hwnd, pid, width, height, stride))
++    if (!sender->section && !xproc_sender_init(sender, hwnd, target, pid, width, height, stride))
+     {
+         pthread_mutex_unlock(&xproc_mutex);
+         return FALSE;
+@@ -1502,10 +1538,10 @@ BOOL wayland_xproc_send(HWND hwnd, HDC hdc)
+     post = !__atomic_exchange_n(&sender->view->pending, 1, __ATOMIC_ACQ_REL) || remote;
+     pthread_mutex_unlock(&xproc_mutex);
+ 
+-    if (post && !NtUserPostMessage(hwnd, WM_WAYLAND_XPROC_FRAME, MAKEWPARAM(width, height),
++    if (post && !NtUserPostMessage(target, WM_WAYLAND_XPROC_FRAME, MAKEWPARAM(width, height),
+                                    (LPARAM)remote))
+     {
+-        WARN("hwnd %p is gone, dropping its shared frame\n", hwnd);
++        WARN("hwnd %p (target %p) is gone, dropping its shared frame\n", hwnd, target);
+         pthread_mutex_lock(&xproc_mutex);
+         if (sender->hwnd == hwnd) xproc_sender_free(sender);
+         pthread_mutex_unlock(&xproc_mutex);
+@@ -1588,6 +1624,7 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+     struct wayland_surface *surface;
+     struct xproc_header *header;
+     int client_x, client_y, x, y, w, h;
++    HWND source;
+     LONG seq;
+     RECT rect;
+ 
+@@ -1622,9 +1659,14 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+     /* frames drawn from now on need a new message */
+     __atomic_store_n(&header->pending, 0, __ATOMIC_RELEASE);
+ 
++    /* the window the frames are drawn into: hwnd, or a descendant of it that a third process
++     * owns (see xproc_target) */
++    source = ULongToHandle(header->source);
++    if (!source || (source != hwnd && !NtUserIsChild(hwnd, source))) source = hwnd;
++
+     toplevel_data = toplevel ? wayland_win_data_get_nolock(toplevel) : NULL;
+     surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
+-    if (!surface || !NtUserIsWindowVisible(hwnd))
++    if (!surface || !NtUserIsWindowVisible(source))
+     {
+         wayland_xproc_hide(xproc);
+         goto done;
+@@ -1667,9 +1709,9 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+     wl_buffer_add_listener(shm_buffer->wl_buffer, &xproc_buffer_listener, shm_buffer);
+ 
+     /* the window's client area, relative to the toplevel window's origin */
+-    dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
+-    NtUserGetClientRect(hwnd, &rect, dpi);
+-    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, dpi);
++    dpi = NtUserGetWinMonitorDpi(source, MDT_RAW_DPI);
++    NtUserGetClientRect(source, &rect, dpi);
++    NtUserMapWindowPoints(source, toplevel, (POINT *)&rect, 2, dpi);
+     client_x = rect.left + surface->window.client_rect.left - surface->window.rect.left;
+     client_y = rect.top + surface->window.client_rect.top - surface->window.rect.top;
+     wayland_surface_coords_from_window(surface, client_x, client_y, &x, &y);
+@@ -1693,7 +1735,8 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+ 
+     if (x != xproc->x || y != xproc->y)
+     {
+-        TRACE("hwnd %p toplevel %p frame %ux%u at %d,%d+%dx%d\n", hwnd, toplevel, width, height, x, y, w, h);
++        TRACE("hwnd %p source %p toplevel %p frame %ux%u at %d,%d+%dx%d\n", hwnd, source, toplevel, width,
++              height, x, y, w, h);
+         wl_subsurface_set_position(xproc->wl_subsurface, x, y);
+         xproc->x = x;
+         xproc->y = y;

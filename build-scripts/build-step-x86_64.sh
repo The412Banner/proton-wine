@@ -451,6 +451,9 @@ do
       # v19 x86_64 (2026-11-29): the x86_64 desktop exited when a startup preset (Bannerlator default:
       # Essential) disabled RpcSs (ours, found on the Pocket FIT Elite under box64)
       "programs_services_rpc_c_rpcss_on_demand.patch"
+      # Wayland: other process frames go to the process that owns the toplevel when the drawn window's
+      # owner is a guest in it (Rockstar Games Launcher: SocialClubHelper browser inside Launcher.exe)
+      "dlls_winewayland_drv_other_process_frames_toplevel_owner.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -587,6 +590,7 @@ do
       "dlls/ntdll/loader.c|static void apply_app_environment_hacks(void)|per-app environment hacks (GOG Galaxy QtWebEngine software compositing)"
       "dlls/ntdll/unix/virtual.c|static BOOL main_exe_is_electron(void)|V8 sandbox address space report for Electron main processes (Vortex)"
       "dlls/winewayland.drv/wayland_surface.c|void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)|Wayland: owner shows other process frames in a subsurface"
+      "dlls/winewayland.drv/wayland_surface.c|static HWND xproc_target(HWND hwnd, DWORD *pid)|Wayland: other process frames go to the toplevel owner (Rockstar Games Launcher)"
       "dlls/winewayland.drv/window.c|case WM_WAYLAND_XPROC_FRAME:|Wayland: WM_WAYLAND_XPROC_FRAME handled"
       "programs/explorer/desktop.c|static void mouse_down( HWND hwnd, int x, int y, WPARAM keys, BOOL right_button )|desktop icons selected by a click"
       "programs/explorer/desktop.c|static void update_band( HWND hwnd, int x, int y )|desktop selection box"
