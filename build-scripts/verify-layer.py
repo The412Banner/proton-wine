@@ -221,6 +221,11 @@ def main():
         report(b"Star Citizen" in read(os.path.join(pe, "user32.dll")), "user32.dll: Star Citizen msgbox silence")
         report(b"EAC_LAUNCHERDIR" in ntdll_so, "ntdll.so: EAC 60101 timeout")
 
+    # v19: DroidDeck-Proton 11.0-14.1 fixes ported to Wine 10
+    print("-- DroidDeck-Proton 14.1 fixes (v19)")
+    report(b"127.0.0.1" in read(os.path.join(pe, "user32.dll")), "user32.dll: Android clipboard socket (GameNative)")
+    report(os.path.isfile(os.path.join(pe, "win10.msstyles")), "win10.msstyles present (Windows 10 style)")
+
     print("== verify-layer: %s" % ("PASS" if fails == 0 else "%d FATAL check(s)" % fails))
     return 0 if fails == 0 else 1
 
