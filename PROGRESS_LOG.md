@@ -2,6 +2,23 @@
 
 Newest entry at the top.
 
+## 2026-11-29 — v19 RELEASED (Latest): build-bionic-layers-20261129-v19 (6 layers, 10 files)
+- **Why:** user 2026-11-29 (Elite session): "make a v19 release like v18 style and layout"; Latest = yes; extra device check of the bumped files = no.
+- **Release-cut commits** (versionCode 18 -> 19 + a "v19:" line in every description; backups `refs/backup/20261129/<parent>-before-v19`):
+  14.1 d3710d85 (CI 46292048837), GE 11-14 fa630b7a (46292051860), 11.0-3 381d38d2 (46292055734), 11.0-2 15543bb7 (46292058519),
+  10.0 d2a58d78 (46292061842), 10.34-GE bbdf3060 (46292065265); all green, logs read (0 failed patches, verify-layer PASS, versionCode 19,
+  RpcSs patch on every x86_64 leg).
+- **Release:** proton-wine `build-bionic-layers-20261129-v19` = Latest (published 13:23 EST, tag -> 15543bb7c465081cd2e537a91bfe020f86f57400),
+  10 assets attached by tmp/release-v19 run 46294620903 (checks versionCode 19 + versionName inside each wcp); sha256 table in the notes ==
+  GitHub digests. Delivery copy winlator-contents `bionic-layers-20261129-v19` (not Latest, mirror run 46295009028, sha == proton-wine);
+  catalog winlator-contents main a6c9215f (10 rows v18 -> v19, backup main-before-bionic-v19 = 027f1308), raw serves it, all URLs 200,
+  one file re-downloaded end to end (sha OK).
+- **Bumped vs tested:** release files vs the device-tested v19 files: same file list and sizes; only profile.json (version) and the
+  build-time stamps in prefixPack system.reg differ (checked 11.0-2 arm64ec + 14.1 x86_64, the two with ~1 % compressed-size drift).
+- **Device test:** v19 code, all 10 files, Pocket FIT Elite (results table in the release notes). Not tested: in-app update v18 -> v19.
+- **Open / next:** temp branches tmp/release-v19 (+ tmp/release-v18) and winlator-contents tmp/mirror-v19 (+ v18, v16-dd128): delete = user
+  word. Bannerlator preset fix (Essential/Aggressive disable RpcSs), x86_64 default DXVK, x86 input in desktops.
+
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.0-2` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
 - **Merged:** 71a497ac = squash of `staging/proton_11.0-2/v19` (4 commits, head f97d09ff); tree identical to the tested head (checked before push).
