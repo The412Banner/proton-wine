@@ -3,6 +3,15 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
+- **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
+- **Merged:** e4fb23e8 = squash of `staging/proton_11.14.1-DroidDeck/v19-x86` (1 commit, head 8fe94788); tree identical to the tested head (checked before push).
+  Pushed 12:02 EST as a plain fast-forward. Backup: `refs/backup/20261129/proton_11.14.1-DroidDeck-before-v19-squash` = 4ae06fc3.
+- **Device test (Pocket FIT Elite, 2026-11-28/29):** ARM64EC (19495b99): desktop OK, Epic/Ubisoft/GOG/EA/Vortex open (Epic needs one restart after its self-update), DiRT Showdown 186.5 fps vs v18 186.2. x86_64 (8fe94788): desktop OK on the default preset, Ubisoft OK, Vortex OK, Epic black window, DiRT 67.3 vs v18 68.6.
+- **CI (parent):** run 46287328013 GREEN (12:02-12:12 EST), headSha e4fb23e8: build (aarch64, 28) + build (x86_64, 28) success, release skipped (`if: false`); logs: arm64ec 117 patches applied, x86_64 103 (incl. the RpcSs patch), 0 failed, verify-layer PASS both.
+- **Open / next:** release = user word (versionCode stays 18 until the release cut); release-note credits are in the squash
+  commit message. Staging branch kept until the user says to delete it.
+
 ## 2026-11-28 — win10 MERGED into proton_11.14.1-DroidDeck + Windows 10 style made the DEFAULT (merged, default change NOT device-tested)
 - 12:3x EST, user "merge it all": proton_11.14.1-DroidDeck fast-forwarded b53c266f -> 859f6fdd (win10 rounds 1-13 +
   logs); backup refs/backup/20261128/proton_11.14.1-DroidDeck-before-win10; parent CI 46170494803 GREEN.
