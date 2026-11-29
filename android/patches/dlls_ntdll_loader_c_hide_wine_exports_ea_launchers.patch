@@ -1,0 +1,52 @@
+
+Bannerlator 11.0-x port: this base hides the exports by renaming them in ntdll's export table
+(dlls_ntdll_loader.c_hide_wine_exports.patch, HideWineExports / WINE_HIDE_EXPORTS); the two EA
+launchers now switch that on by exe name.
+---
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 1e5dfea..760f32f 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2255,6 +2255,33 @@ static void hidden_exports_init( const WCHAR *appname )
+ }
+ 
+ 
++/* EA's Steam and Epic launchers (EA app 13.836) cut every launch environment value longer than
++ * 1024 characters when GetProcAddress( ntdll, "wine_get_version" ) succeeds. That breaks the
++ * ~4 KB EA access token handed to Origin-era games in EALaunchUserAuthToken (OOA activation fails
++ * with AUTHENTICATION_FAILED). Hide the wine_get_* exports from those launchers only, by name,
++ * which also works for x64 callers in ARM64EC processes. */
++static BOOL hide_wine_exports_from_app(void)
++{
++    static const WCHAR *apps[] = { L"easteamlauncher.exe", L"eaegslauncher.exe" };
++    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *path, *base;
++    unsigned int i, len;
++
++    if (!params || !params->ImagePathName.Buffer) return FALSE;
++    path = params->ImagePathName.Buffer;
++    len = params->ImagePathName.Length / sizeof(WCHAR);
++    for (base = path + len; base > path && base[-1] != '\\' && base[-1] != '/'; base--) ;
++    len -= base - path;
++    for (i = 0; i < ARRAY_SIZE(apps); i++)
++    {
++        if (len != wcslen( apps[i] ) || wcsnicmp( base, apps[i], len )) continue;
++        FIXME( "HACK: hiding wine_get_* exports from %s.\n", debugstr_wn( base, len ) );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *           hide_wine_exports_in_table
+  *
+@@ -2270,7 +2297,7 @@ static void hide_wine_exports_in_table( HMODULE module )
+     const DWORD *names;
+     DWORD i, j, exp_size;
+ 
+-    if (!hide_wine_exports) return;
++    if (!hide_wine_exports && !hide_wine_exports_from_app()) return;
+     if (!(exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size ))) return;
+     names = get_rva( module, exports->AddressOfNames );
+     for (i = 0; i < exports->NumberOfNames; i++)

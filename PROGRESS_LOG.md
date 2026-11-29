@@ -2,6 +2,17 @@
 
 Newest entry at the top.
 
+## 2026-11-28 — v19: up to date with DroidDeck-Proton 11.0-14.1 (staging/proton_11.0-3/v19, CI green, NOT device-tested)
+- **Why:** user 2026-11-28 (Elite session): bring every Bannerlator Wine layer up to date with DroidDeck-Proton 11.0-14.1
+  since v18 (proton_11.14.1-DroidDeck 4ae06fc3, code == 19495b99); each layer keeps its own Wine base.
+- **Built:** 0b83e661 — what went in and what was refitted: see the commit message.
+- **CI:** run 46205182901 GREEN both legs (2026-11-28 19:41 EST); arm64ec log: 117 patches applied, all MARKERS ok, verify-layer PASS
+  (kernel32 fast-forward thunks, clipboard socket, XP style; win10.msstyles where checked).
+- **Device test:** NOT yet. Plan (user): own new container on the Pocket FIT Elite, Windows 10 desktop, Epic / Ubisoft
+  Connect / GOG Galaxy / EA app / Vortex install + open + render, DiRT Showdown benchmark v18 vs this build. ARM64EC only;
+  x86_64 built, not tested (later).
+- **Open / next:** device test, then merge into the parent only on the user's word; versionCode stays 18 until the release cut.
+
 ## 2026-11-24 07:30 EST — Proton 11.0-3 line (staging/proton_11.0-3/v17, CI-green, staged, NOT device-tested)
 - **Why (user, 2026-11-24 ~05:45 EST):** "I need a new branch made and proton build for the latest 11-3 proton release" (Valve Proton 11.0-3, released 2026-11-24 01:22 EST). New line carrying everything the 11.0-2 v17 line has. No release, no tag, no install.
 - **Base:** Valve Proton 11.0-3 wine submodule = ValveSoftware/wine 957ac7cfa4f5 (checked via the proton-11.0-3 tag's `wine` gitlink; 11.0-2 = dc26e618, an ancestor: 226 Valve commits, incl. 11.0-2e e60892cc).
