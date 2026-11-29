@@ -2,6 +2,15 @@
 
 Newest entry first. The full proton-wine log is PROGRESS_LOG.md on proton_11.0-2.
 
+## 2026-11-29 — v19 SQUASH-MERGED into `proton_10.0` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
+- **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
+- **Merged:** 45f72761 = squash of `staging/proton_10.0/v19` (6 commits, head e90d6314); tree identical to the tested head (checked before push).
+  Pushed 12:02 EST as a plain fast-forward. Backup: `refs/backup/20261129/proton_10.0-before-v19-squash` = b02d4c2d.
+- **Device test (Pocket FIT Elite, 2026-11-28/29):** ARM64EC (e90d6314): Windows 10 desktop OK, 0 crashes, DiRT 178.1 fps vs v18 175.8; store apps fail exactly as on v18 (Ubisoft/Vortex black, Epic closes, GOG/EA installers fail).
+- **CI (parent):** run 46287339534 GREEN (12:02-12:24 EST), headSha 45f72761: build (aarch64, 28) success, release skipped (`if: false`); logs: same patch steps as the tested staging run 46229172930, 0 failed, verify-layer PASS.
+- **Open / next:** release = user word (versionCode stays 18 until the release cut); release-note credits are in the squash
+  commit message. Staging branch kept until the user says to delete it.
+
 ## 2026-11-23 — v17 layer, Proton 10.0-4 arm64ec (staging/proton_10.0/v17, building)
 
 **Why:** user go 2026-11-23 ~23:20 EST: build v17 layers overnight and stage them for morning tests. No release,
