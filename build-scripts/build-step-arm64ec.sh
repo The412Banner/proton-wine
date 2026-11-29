@@ -349,6 +349,53 @@ do
       # winegstreamer: skip the "Proton audio converter with rate fixup" when mediaconv is off, the same as the
       # video converter, so avdec_wmav2 decodes WMA cutscene audio (proton-wine 8956410a, never shipped before)
       "common/dlls_winegstreamer_wg_parser_c_audio_converter_skip.patch"
+      # v19 (2026-11-28): DroidDeck-Proton 11.0-14.1 fixes since v18 + the GameNative set, ported to Wine 10:
+      # EA/Epic/GOG launcher fixes, ncrypt ECDSA keys (Epic EOS login), desktop icons, Windows 10 style.
+      # Wine 11 names swapped for Wine 10 ones (host_page_* -> page_*, ReadPointerAcquire -> __atomic_load_n).
+      # Left out on Wine 10: Sleep(0) throttle (#119), readback/OPWR/Wayland other-process frames, #88,
+      # #85 fast-forward thunks, ICU backend split, WoW Forever, unixlib name fix (not needed or no base).
+      "v19/dlls_win32u_defwnd.c_win10_frames.patch"
+      "v19/dlls_shell32_control.c_window_background.patch"
+      "v19/server_file.c_android_shared_storage_owner.patch"
+      "v19/dlls_ntdll_sync.c_i386_lost_wake.patch"
+      "v19/dlls_ntdll_unix_file.c_android_case_insensitive.patch"
+      "v19/server_file.c_directory_users_ace.patch"
+      "v19/dlls_ntdll_sync.c_futex_entry_pool.patch"
+      "v19/dlls_ntdll_signal_arm64ec.c_process_breakpoint_rip.patch"
+      "v19/dlls_ntdll_signal_arm64ec.c_get_context_null.patch"
+      "v19/dlls_ws2_32_unixlib.c_gn144_dns_canonname.patch"
+      "v19/dlls_ntdll_unix_registry.c_gn117_flush_unique_tmp.patch"
+      "v19/dlls_winegstreamer_unixlib.c_gn63_audio_transcode_skip.patch"
+      "v19/dlls_icu_main.c_gn107_backend_check.patch"
+      "v19/dlls_ncrypt_main.c_ecdsa_persisted_keys.patch"
+      "v19/dlls_wintypes_main.c_gn100_border_required.patch"
+      "v19/dlls_ntdll_unix_system_c_power_cache.patch"
+      "v19/dlls_ntdll_signal_arm64ec_c_fast_continue.patch"
+      "v19/dlls_ntdll_signal_arm64_c_no_unwind_progress.patch"
+      "v19/dlls_winex11_drv_mouse_c_clip_regrab.patch"
+      "v19/dlls_winex11_drv_mouse_c_clip_grab_foreground.patch"
+      "v19/dlls_win32u_winstation_c_default_desktop_alias.patch"
+      "v19/programs_explorer_desktop.c_icon_selection.patch"
+      "v19/programs_explorer_win10_theme.patch"
+      "v19/dlls_ntdll_unix_socket_c_recv_fastpath.patch"
+      "v19/dlls_ntdll_unix_virtual_c_emulated_code_write.patch"
+      "v19/dlls_ntdll_unix_virtual_c_report_emulated_code_write.patch"
+      "v19/dlls_ntdll_signal_arm64ec_c_cross_process_work_callback.patch"
+      "v19/dlls_ntdll_ntdll.spec_arm64ec_extended_eflags.patch"
+      "v19/dlls_ntdll_signal_arm64ec.c_emulator_notifications.patch"
+      "v19/dlls_ntdll_unwind.h_emulator_notifications.patch"
+      "v19/dlls_ntdll_unix_virtual.c_arm64ec_hybrid_pointers_image_copies.patch"
+      "v19/dlls_ntdll_unix_file.c_wine_files_not_readonly.patch"
+      "v19/dlls_ntdll_signal_arm64ec.c_arm64x_import_thunk_hotpatch.patch"
+      "v19/dlls_ntdll_loader.c_gn72_stale_x64_drivers.patch"
+      "v19/dlls_ntdll_unix_virtual_c_v8_sandbox_address_space.patch"
+      "v19/dlls_ntdll_unix_virtual_c_emulated_code_write_image.patch"
+      "v19/dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
+      "v19/dlls_ntdll_loader_c_app_environment_hacks.patch"
+      "v19/dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
+      "v19/dlls_ntdll_loader_c_hide_wine_exports_ea_launchers.patch"
+      "v19/dlls_ntdll_unix_file.c_xattr_less_filesystems.patch"
+      "v19/dlls_ntdll_unix_file.c_case_folding_missing_file.patch"
     )
 
     for patch in "${PATCHES[@]}"; do
