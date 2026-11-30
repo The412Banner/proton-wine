@@ -29,6 +29,29 @@ index 370cb34c3a7..6bb48ce435b 100644
      if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
      {
          switch (rec->ExceptionInformation[0])
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 272b0b3ea3e..64a6d08ba2a 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -973,6 +973,18 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
+ 
+     TRACE("handle %p, exit_code %d, process_exiting %d.\n", handle, (int)exit_code, process_exiting);
+ 
++    /* XPROC_DIAG (temporary, Rockstar Games Launcher): who ends which process, with what code */
++    if (handle)
++    {
++        PROCESS_BASIC_INFORMATION diag_pbi = {0};
++        if (handle != GetCurrentProcess())
++            NtQueryInformationProcess( handle, ProcessBasicInformation, &diag_pbi, sizeof(diag_pbi), NULL );
++        MESSAGE( "xproc-diag: process %04x (unix %d) ends %s %04x with exit code %#x\n", (int)GetCurrentProcessId(),
++                 (int)getpid(), handle == GetCurrentProcess() ? "itself" : "process",
++                 handle == GetCurrentProcess() ? (int)GetCurrentProcessId() : (int)(ULONG_PTR)diag_pbi.UniqueProcessId,
++                 (int)exit_code );
++    }
++
+     if (handle == GetCurrentProcess())
+     {
+         if (process_termination_delay)
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
 index 3dac7eb1042..fa770174195 100644
 --- a/dlls/win32u/vulkan.c
