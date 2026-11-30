@@ -1,0 +1,167 @@
+Subject: TEMPORARY: one-shot xproc-diag log lines for other process frames (Rockstar Games Launcher)
+
+Diagnostics only, to be dropped before any merge: logs each swapchain's window/owner/toplevel and readback state (win32u), the hand-over result and the owner's subsurface placement (winewayland). WARN is compiled out in these builds, so MESSAGE is used.
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 3dac7eb1042..fa770174195 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -253,6 +253,7 @@ struct swapchain
+     HDC readback_hdc;
+     HBITMAP readback_bitmap;
+     void *readback_bits;
++    UINT readback_diag;                 /* XPROC_DIAG: one-shot log lines already written */
+ #endif
+ };
+ 
+@@ -3734,6 +3735,21 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     }
+ #endif
+ 
++#ifdef __ANDROID__
++    {
++        /* XPROC_DIAG (temporary diagnostics, Rockstar Games Launcher): every swapchain and its window */
++        HWND diag_top = surface->hwnd ? NtUserGetAncestor( surface->hwnd, GA_ROOT ) : 0;
++        DWORD diag_pid = 0, diag_top_pid = 0;
++        if (surface->hwnd) get_window_thread( surface->hwnd, &diag_pid );
++        if (diag_top) get_window_thread( diag_top, &diag_top_pid );
++        MESSAGE( "xproc-diag: win32u: swapchain for window %p (process %04x, this %04x, toplevel %p process %04x) "
++                 "%ux%u format %d usage %#x caps-usage %#x: readback %d fshack %u\n", surface->hwnd, (int)diag_pid,
++                 (int)GetCurrentProcessId(), diag_top, (int)diag_top_pid, create_info_host.imageExtent.width,
++                 create_info_host.imageExtent.height, create_info_host.imageFormat, create_info_host.imageUsage,
++                 capabilities.supportedUsageFlags, swapchain->readback, swapchain->fshack_dpi );
++    }
++#endif
++
+     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
+     {
+         free( swapchain );
+@@ -3746,8 +3762,13 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+ #ifdef __ANDROID__
+-    if (swapchain->readback) readback_init( device, swapchain, create_info_host.imageExtent );
+-    if (swapchain->readback) WARN( "window %p swapchain %p: other process readback enabled\n", surface->hwnd, swapchain );
++    if (swapchain->readback)
++    {
++        VkResult diag_res = readback_init( device, swapchain, create_info_host.imageExtent );
++        MESSAGE( "xproc-diag: win32u: window %p swapchain %p: readback_init res %d, readback %d hdc %p bits %p\n",
++                 surface->hwnd, swapchain, diag_res, swapchain->readback, swapchain->readback_hdc,
++                 swapchain->readback_bits );
++    }
+ #endif
+ 
+     if (swapchain->fshack_dpi)
+@@ -4218,6 +4239,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         if (swapchain->readback && !readback_swapchain)
+         {
+             VkCommandBuffer cmd = readback_get_cmd( queue, swapchain, present_info->pImageIndices[i] );
++            if (!cmd && !(swapchain->readback_diag & 1))
++            {
++                swapchain->readback_diag |= 1;
++                MESSAGE( "xproc-diag: win32u: swapchain %p: no readback command for image %u\n", swapchain,
++                         present_info->pImageIndices[i] );
++            }
+             if (cmd)
+             {
+                 blit_cmds[blit_count++] = cmd;
+@@ -4309,6 +4336,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+ #ifdef __ANDROID__
+         if (swapchain == readback_swapchain && readback_finish( device, swapchain ))
+         {
++            if (!(swapchain->readback_diag & 2))
++            {
++                swapchain->readback_diag |= 2;
++                MESSAGE( "xproc-diag: win32u: swapchain %p window %p: first read-back frame handed to the display driver\n",
++                         swapchain, surface->hwnd );
++            }
+             surface->client->readback_hdc = swapchain->readback_hdc;
+             client_surface_present( surface->client );
+             surface->client->readback_hdc = 0;
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 681e4c118f4..e15b7e1f73d 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1086,7 +1086,15 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
+     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+ #ifdef __ANDROID__
+     /* a frame read back from a swapchain on another process's window: hand it to the owner */
+-    if (client->readback_hdc && wayland_xproc_send(hwnd, client->readback_hdc)) return;
++    if (client->readback_hdc)
++    {
++        static LONG diag_sent, diag_fail;
++        BOOL sent = wayland_xproc_send(hwnd, client->readback_hdc);
++        if (sent ? !__atomic_exchange_n(&diag_sent, 1, __ATOMIC_RELAXED) : !__atomic_exchange_n(&diag_fail, 1, __ATOMIC_RELAXED))
++            MESSAGE("xproc-diag: winewayland: read-back frame for window %p %s\n", hwnd,
++                    sent ? "handed to its owner" : "NOT handed over (falls back to this process)");
++        if (sent) return;
++    }
+ #endif
+     ensure_window_surface_contents(toplevel);
+     set_client_surface(hwnd, surface);
+@@ -1451,6 +1459,9 @@ static BOOL xproc_sender_init(struct xproc_sender *sender, HWND hwnd, HWND targe
+     if (target != hwnd)
+         MESSAGE("winewayland: frames drawn into window %p go to window %p of process %04x, which owns its toplevel\n",
+                 hwnd, target, (int)pid);
++    else
++        MESSAGE("xproc-diag: winewayland: frames drawn into window %p go to its owner %04x (%ux%u)\n",
++                hwnd, (int)pid, width, height);
+     return TRUE;
+ 
+ failed:
+@@ -1508,7 +1519,13 @@ BOOL wayland_xproc_send(HWND hwnd, HDC hdc)
+     if (!(bitmap = NtGdiGetDCObject(hdc, NTGDI_OBJ_SURF)) ||
+         NtGdiExtGetObjectW(bitmap, sizeof(dib), &dib) != sizeof(dib) ||
+         !dib.dsBm.bmBits || dib.dsBm.bmBitsPixel != 32)
++    {
++        static LONG diag;
++        if (!__atomic_exchange_n(&diag, 1, __ATOMIC_RELAXED))
++            MESSAGE("xproc-diag: winewayland: window %p: read-back DC %p has no 32-bit DIB (bitmap %p)\n",
++                    hwnd, hdc, bitmap);
+         return FALSE;
++    }
+     width = dib.dsBm.bmWidth;
+     height = dib.dsBm.bmHeight;
+     stride = dib.dsBm.bmWidthBytes;
+@@ -1561,6 +1578,7 @@ struct wayland_xproc_surface
+     struct wp_viewport *wp_viewport;
+     int x, y, width, height;  /* last subsurface position and size, in surface coordinates */
+     BOOL mapped;
++    UINT diag;  /* XPROC_DIAG: one-shot log lines already written */
+ };
+ 
+ static void xproc_buffer_release(void *data, struct wl_buffer *buffer)
+@@ -1630,6 +1648,7 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+ 
+     if (!(data = wayland_win_data_get(hwnd)))
+     {
++        MESSAGE("xproc-diag: winewayland: frame message for window %p: no window data in this process\n", hwnd);
+         if (lp) NtClose((HANDLE)lp);
+         return;
+     }
+@@ -1668,6 +1687,12 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+     surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
+     if (!surface || !NtUserIsWindowVisible(source))
+     {
++        if (!(xproc->diag & 1))
++        {
++            xproc->diag |= 1;
++            MESSAGE("xproc-diag: winewayland: window %p (source %p, toplevel %p): hidden: toplevel data %p surface %p visible %d\n",
++                    hwnd, source, toplevel, toplevel_data, surface, NtUserIsWindowVisible(source));
++        }
+         wayland_xproc_hide(xproc);
+         goto done;
+     }
+@@ -1733,6 +1758,12 @@ void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)
+     wl_surface_commit(xproc->wl_surface);
+     xproc->mapped = TRUE;
+ 
++    if (!(xproc->diag & 2))
++    {
++        xproc->diag |= 2;
++        MESSAGE("xproc-diag: winewayland: window %p (source %p) shows a %ux%u frame in toplevel %p at %d,%d size %dx%d\n",
++                hwnd, source, width, height, toplevel, x, y, w, h);
++    }
+     if (x != xproc->x || y != xproc->y)
+     {
+         TRACE("hwnd %p source %p toplevel %p frame %ux%u at %d,%d+%dx%d\n", hwnd, source, toplevel, width,

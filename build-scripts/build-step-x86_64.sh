@@ -454,6 +454,8 @@ do
       # Wayland: other process frames go to the process that owns the toplevel when the drawn window's
       # owner is a guest in it (Rockstar Games Launcher: SocialClubHelper browser inside Launcher.exe)
       "dlls_winewayland_drv_other_process_frames_toplevel_owner.patch"
+      # TEMPORARY diagnostics for the Rockstar Games Launcher work (xproc-diag lines); drop before merging
+      "dlls_win32u_winewayland_xproc_diag.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
