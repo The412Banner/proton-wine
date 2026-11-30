@@ -15,6 +15,15 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   Simulated: arm64ec 119/119, x86_64 105/105, markers ok.
 - **CI:** run 46325489234 (headSha ac99d5e9) GREEN 19:21 EST, both legs: arm64ec 118/118 patches, marker ok, verify-layer PASS.
 - **Device test:** pending (swap into the Elite's 11.0-14.1-arm64ec-19 with a backup; Rockstar on Wayland, then a game + EA app).
+- **Device test 1 (19:20-19:40 EST, Elite):** fix ac99d5e9 swapped in (winewayland.so). Termux was LMK-killed at 19:21 (session
+  resumed in the protected cc). The grey window is the "Rockstar Games - Sign In" window (SocialClubHelper browser process, a toplevel
+  of its own), opened from the tray; opened on demand via Bannerlator's winhandler EXEC (UDP 7946) of the Desktop .lnk. Still grey.
+- **Diagnostics (b26ae5cc, CI 46330563882 green):** the other process frame path works for this window (one hop, frames handed over
+  and placed: "shows a 700x732 frame"); the frames are empty because the Sign In page's CEF renderer (--renderer-client-id=6) dies
+  ~5 s after start (crashpad "not connected" logged at each death). Not lmkd. ac99d5e9 is not what this case needs.
+- **Diag #2 (2e54180e, CI 46333269726):** logs every unhandled exception (code/address/module) in kernelbase before the program's
+  filter, to get the renderer's crash.
+
 - **Lesson:** this build prints no `warn:` lines even with WINEDEBUG +warn; a missing WARN in wine_debug.log proves nothing.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
