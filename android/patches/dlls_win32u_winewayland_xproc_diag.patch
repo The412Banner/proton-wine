@@ -2,6 +2,33 @@ Subject: TEMPORARY: one-shot xproc-diag log lines for other process frames (Rock
 
 Diagnostics only, to be dropped before any merge: logs each swapchain's window/owner/toplevel and readback state (win32u), the hand-over result and the owner's subsurface placement (winewayland). WARN is compiled out in these builds, so MESSAGE is used.
 
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+index 370cb34c3a7..6bb48ce435b 100644
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -758,6 +758,22 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
+     ULONG_PTR debug_port;
+     BOOL nested;
+ 
++    {
++        /* XPROC_DIAG (temporary, Rockstar Games Launcher): every unhandled exception, before the
++         * program's own filter (Chromium's crashpad hides the details) */
++        WCHAR diag_mod[MAX_PATH] = {0};
++        void *diag_base = NULL;
++        RtlPcToFileHeader( rec->ExceptionAddress, &diag_base );
++        if (diag_base) GetModuleFileNameW( diag_base, diag_mod, ARRAY_SIZE(diag_mod) );
++        ERR( "xproc-diag: unhandled exception %#lx flags %#lx at %p (%s+%#Ix) params %lu [%#Ix %#Ix %#Ix] pid %04lx tid %04lx\n",
++             rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, debugstr_w(diag_mod),
++             (ULONG_PTR)rec->ExceptionAddress - (ULONG_PTR)diag_base, rec->NumberParameters,
++             rec->NumberParameters > 0 ? rec->ExceptionInformation[0] : 0,
++             rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0,
++             rec->NumberParameters > 2 ? rec->ExceptionInformation[2] : 0,
++             GetCurrentProcessId(), GetCurrentThreadId() );
++    }
++
+     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+     {
+         switch (rec->ExceptionInformation[0])
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
 index 3dac7eb1042..fa770174195 100644
 --- a/dlls/win32u/vulkan.c
