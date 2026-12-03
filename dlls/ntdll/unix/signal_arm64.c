@@ -382,9 +382,13 @@ BOOL signal_take_special_apc_check( CONTEXT *context )
     if (!arm64_data->special_apc_check) return FALSE;
     if (!cpu_area || !cpu_area->SuspendDoorbell || cpu_area->InSyscallCallback || cpu_area->InSimulation)
         return FALSE;
-    /* only at an emulated instruction boundary; the doorbell is never rung again from here, since
-     * leave_syscall_callback() keeps calling NtContinue while it is set */
-    if (!is_emulated_code( context->Pc )) return FALSE;
+    /* only at an emulated instruction boundary; elsewhere the doorbell is cleared (unless a suspend
+     * needs it), since leave_syscall_callback() keeps calling NtContinue while it is set */
+    if (!is_emulated_code( context->Pc ))
+    {
+        if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        return FALSE;
+    }
     arm64_data->special_apc_check = FALSE;
     if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
     return TRUE;
@@ -1529,12 +1533,13 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         restore_context( &context, sigcontext );
     }
 
-    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next block boundary;
-     * the doorbell is only rung while emulated code runs (the emulator checks it at every block) */
+    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next block boundary, as
+     * on Windows also right after a system call or non-alertable wait returns to emulated code (the
+     * emulator checks the doorbell at every block); not inside a syscall callback */
     if (special_apc_interrupt_enabled() && (chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell)
     {
         arm64_thread_data()->special_apc_check = TRUE;
-        if (chpe->InSimulation && !chpe->InSyscallCallback) *chpe->SuspendDoorbell = -1;
+        if (!chpe->InSyscallCallback) *chpe->SuspendDoorbell = -1;
     }
 }
 
