@@ -300,6 +300,16 @@ do
 
       # programs
       "programs_explorer_desktop.c.patch"
+      # desktop icons: click / Ctrl+click selection (tinted icon, highlighted title, focus outline), a selection
+      # box dragged from an empty spot (XP translucent band) and the icon right-click menu (Open + shell file menu:
+      # Cut, Copy, Create Link, Delete to the Trash, in-place Rename, Properties; one combined Properties sheet for
+      # several icons), as on Windows
+      "programs_explorer_desktop.c_icon_selection.patch"
+      # Windows 10 style ("win10", Display Properties): taskbar, start menu, desktop background and icons
+      # (explorer), window frames (win32u); no Microsoft artwork, the Wine glass is drawn
+      "programs_explorer_win10_theme.patch"
+      "dlls_win32u_defwnd.c_win10_frames.patch"
+      "dlls_shell32_control.c_window_background.patch"
       "programs_wineboot_wineboot.c.patch"
       "programs_winebrowser_Makefile.in.patch"
       "programs_winebrowser_main.c.patch"
@@ -444,6 +454,10 @@ do
       "dlls_ntdll_unix_registry.c_gn117_flush_unique_tmp.patch"
       "dlls_winegstreamer_unixlib.c_gn63_audio_transcode_skip.patch"
       "dlls_icu_main.c_gn107_backend_check.patch"
+      # icuuc/icuin forwarders refuse to load when icu.dll cannot (completes GN #107; .NET 9 "u_charsToUChars" abort)
+      "dlls_icuuc_icuin_backend_check.patch"
+      # upstream ncrypt ECDSA (Leidekker/Caban, 2026-10) + persisted keys: Epic Online Services DPoP key (Epic launcher login)
+      "dlls_ncrypt_main.c_ecdsa_persisted_keys.patch"
       "dlls_wintypes_main.c_gn100_border_required.patch"
       "dlls_ntdll_loader.c_gn72_stale_x64_drivers.patch"
       "dlls_opengl32_unix_wgl.c_gn88_gamma_glsl140.patch"
@@ -466,6 +480,29 @@ do
       # WINE_DISABLE_VULKAN_OPWR=0 turns it on (user decision 2026-11-26). Both adapted.
       "dlls_win32u_vulkan_c_other_process_readback.patch"
       "dlls_winex11.drv_init.c_opwr_readback.patch"
+      # V8 sandbox (Chrome / CEF 128+, EA app 13.836): report a 41-bit user address space to Chromium
+      # child processes, Android gives 64-bit processes only 39 bits and V8 crashes below 1 TB
+      "dlls_ntdll_unix_virtual_c_v8_sandbox_address_space.patch"
+      # Wayland: frames a process draws into another process's window (Chromium/CEF GPU process ->
+      # browser window: EA app, Windows Steam) are read back and shown by the window's owner
+      "dlls_winewayland_drv_other_process_frames.patch"
+      # GameNative #133 extended to writable image sections (Denuvo code in an RWX exe section, NFS Heat)
+      "dlls_ntdll_unix_virtual_c_emulated_code_write_image.patch"
+      # EA app 13.836 Steam/Epic launchers cut launch env values to 1024 chars under Wine (EA token
+      # for Origin-era games, NFS Most Wanted OOA activation): hide wine_get_* from those launchers
+      "dlls_ntdll_loader_c_hide_wine_exports_ea_launchers.patch"
+      # Android: fixed MAC for interfaces Android randomizes (per-network Wi-Fi MAC, per-boot dummy0), per
+      # interface name + prefix; EA OOA licences (NFS Most Wanted) went stale on every network change
+      "dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
+      # A service's CreateProcessAsUser for the user (GOG Galaxy /deelevated) asks for WinSta0\\Default explicitly:
+      # map it to the prefix's configured desktop (Bannerlator Wayland: "shell") so it gets a display driver
+      "dlls_win32u_winstation_c_default_desktop_alias.patch"
+      # GOG Galaxy: QtWebEngine software compositing, set inside GalaxyClient.exe (its service relaunch drops
+      # outside env); its D3D11 texture sharing by NT handle fails under DXVK on Android -> all-white window
+      "dlls_ntdll_loader_c_app_environment_hacks.patch"
+      # Electron main processes (resources\\app.asar next to the exe, e.g. Vortex) run V8 too: give them the
+      # same 41-bit address space report as Chromium children (EXCEPTION_BREAKPOINT at start otherwise)
+      "dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -523,6 +560,7 @@ do
       "dlls/ntdll/signal_arm64ec.c|if (ptr >> 47) return FALSE;|RtlIsEcCode bounds guard (Denuvo / NFS Heat, in-tree)"
       "programs/explorer/systray.c|WINE_TASKBAR_STYLE|XP taskbar (in-tree)"
       "dlls/win32u/defwnd.c|WINE_XP_FRAMES|XP window frames (in-tree)"
+      "dlls/win32u/menu.c|win10_menu_colors( menu_bar|Windows 10 style menu highlight and separators"
       "dlls/ntdll/unix/esync.c|ESYNC_AUTO_EVENT|esync re-added to Wine-11 (Proton 11 dropped it upstream)"
       "server/esync.c|esync: up and running|esync server side re-added to Wine-11"
       "server/inproc_sync.c|WINENTSYNC set, no usable /dev/ntsync, using userspace ntsync|userspace ntsync, opt-in via WINENTSYNC=1 (server)"
@@ -596,6 +634,10 @@ do
       "dlls/ntdll/unix/registry.c|static const char temp_fn[] = |registry flush unique tmp file (GameNative #117)"
       "dlls/winegstreamer/unixlib.c|Ignoring protonaudioconverterbin without an audio dump database|audio-converter skip without dump db (GameNative #63)"
       "dlls/icu/main.c|BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )|icu backend check (GameNative #107)"
+      "dlls/icuuc/main.c|cannot load icu.dll|icuuc refuses to load without icu.dll"
+      "dlls/icuin/main.c|cannot load icu.dll|icuin refuses to load without icu.dll"
+      "dlls/ncrypt/main.c|case ECDSA_P256:|ncrypt ECDSA keys (upstream)"
+      "dlls/ncrypt/main.c|load_key(provider, name, keyspec, flags, &key)|ncrypt NCryptOpenKey loads persisted keys"
       "dlls/wintypes/main.c|Graphics capture border control is not implemented|IsBorderRequired absent (GameNative #100)"
       "dlls/ntdll/loader.c|if (NtReadFile( file, 0, NULL, NULL, &io, signature, sizeof(signature), &offset, NULL )) return FALSE;|stale x64 builtin drivers (GameNative #72)"
       "dlls/win32u/opengl.c|USE_GL_FUNC(glBindFragDataLocation)|gamma pass on GLSL 1.40 (GameNative #88)"
@@ -605,7 +647,7 @@ do
       "dlls/winex11.drv/mouse.c|if (fg_data->whole_window && fg_data->display == data->display) grab_window = fg_data->whole_window;|X11 grab on foreground window (GameNative #82)"
       "configure.ac|enable_wmic=|wmic built for ARM64EC (GameNative #139)"
       "dlls/win32u/vulkan.c|static BOOL readback_wanted( struct surface *surface )|other process Vulkan readback (GameNative #122, opt-in)"
-      "dlls/win32u/vulkan.c|enabled = e && !atoi( e );|readback off unless WINE_DISABLE_VULKAN_OPWR=0"
+      "dlls/win32u/vulkan.c|winewayland hands the read-back|readback on by default (winex11 still refuses other process surfaces)"
       "dlls/winex11.drv/init.c|static void android_opwr_position( HWND hwnd, UINT dpi, int *x, int *y )|other process surfaces kept behind their window (GameNative #122)"
       "dlls/winex11.drv/init.c|disable = !e || atoi( e );|other process rendering off by default on Android"
       "dlls/ntdll/signal_arm64ec.c|Lffwd_imp|arm64x_check_call follows -import fast-forward thunks (GameNative #85)"
@@ -614,6 +656,26 @@ do
       "dlls/ntdll/signal_arm64ec.c|ldr x4, [x2, #0xf8]|ARM64EC process breakpoint stepped at Rip (DroidDeck-Proton 11-12.4, xXJSONDeruloXx)"
       "dlls/ntdll/signal_arm64ec.c|arm_ctx = (ARM64_NT_CONTEXT){ .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };|ARM64EC NtGetContextThread NULL context (DroidDeck-Proton main 92b57e73, 66sam)"
       "dlls/ntdll/unix/virtual.c|copy_arm64ec_hybrid_pointers( view, nt, dir, image_info->map_addr );|ARM64EC dispatch pointers in second mappings of a loaded DLL (DroidDeck-Proton #34, Black Ops III)"
+      "dlls/ntdll/unix/virtual.c|static BOOL android_large_address_report(void)|V8 sandbox address space report for Chromium children (EA app 13.836)"
+      "dlls/ntdll/unix/system.c|virtual_get_reported_system_info( &sbi, FALSE );|reported system info used for SystemBasicInformation"
+      "dlls/winewayland.drv/wayland_surface.c|BOOL wayland_xproc_send(HWND hwnd, HDC hdc)|Wayland: other process frames sent to the window owner"
+      "dlls/ntdll/loader.c|static BOOL hide_wine_exports_from_app(void)|ntdll hides wine_get_* from EA Steam/Epic launchers (EA token cut to 1024)"
+      "dlls/nsiproxy.sys/ndis.c|static void stabilize_phys_addr( const char *name, IF_PHYSICAL_ADDRESS *phys_addr )|nsiproxy fixed MAC for Android random-MAC interfaces (EA OOA licence)"
+      "dlls/win32u/winstation.c|if (desktop && !wcsicmp( desktop, defaultW ) && (!winstation|explicit WinSta0 Default desktop follows the configured desktop (GOG Galaxy)"
+      "dlls/ntdll/loader.c|static void apply_app_environment_hacks(void)|per-app environment hacks (GOG Galaxy QtWebEngine software compositing)"
+      "dlls/ntdll/unix/virtual.c|static BOOL main_exe_is_electron(void)|V8 sandbox address space report for Electron main processes (Vortex)"
+      "dlls/winewayland.drv/wayland_surface.c|void wayland_xproc_frame(HWND hwnd, WPARAM wp, LPARAM lp)|Wayland: owner shows other process frames in a subsurface"
+      "dlls/winewayland.drv/window.c|case WM_WAYLAND_XPROC_FRAME:|Wayland: WM_WAYLAND_XPROC_FRAME handled"
+      "dlls/ntdll/unix/virtual.c|static BOOL is_writable_image_section( const struct file_view *view, const char *page )|system call writes into emulator-protected writable image sections (NFS Heat)"
+      "programs/explorer/desktop.c|static void mouse_down( HWND hwnd, int x, int y, WPARAM keys, BOOL right_button )|desktop icons selected by a click"
+      "programs/explorer/desktop.c|static void update_band( HWND hwnd, int x, int y )|desktop selection box"
+      "programs/explorer/desktop.c|static void show_launcher_menu( HWND hwnd, unsigned int index, LPARAM lparam )|desktop icon right-click menu"
+      "programs/explorer/desktop.c|static void show_multi_properties(void)|combined Properties for several desktop icons"
+      "programs/explorer/systray.c|static void win10_draw_task_button( HDC hdc, struct taskbar_button *win, int width, int height, BOOL down,|Windows 10 style taskbar"
+      "programs/explorer/systray.c|static HBITMAP build_win10_wallpaper( HDC ref, int width, int height, BOOL dark )|Windows 10 style desktop background"
+      "programs/explorer/startmenu.c|void do_win10_startmenu( HWND tray )|Windows 10 style start menu"
+      "programs/explorer/desktop.c|static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )|Windows 10 style desktop icon selection"
+      "dlls/win32u/defwnd.c|static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,|Windows 10 style window frames"
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
