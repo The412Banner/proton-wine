@@ -499,6 +499,7 @@ struct user_apc
 
 #define SERVER_USER_APC_SPECIAL               0x01
 #define SERVER_USER_APC_CALLBACK_DATA_CONTEXT 0x02
+#define SERVER_USER_APC_ASYNC                 0x04  /* special APC: interrupt the thread (WINE_SPECIAL_APC_INTERRUPT) */
 
 union apc_call
 {
@@ -1617,6 +1618,7 @@ struct select_reply
 #define SELECT_ALERTABLE           1
 #define SELECT_INTERRUPTIBLE       2
 #define SELECT_COOPERATIVE_SUSPEND 4
+#define SELECT_SPECIAL_APC         8  /* return only an async special user APC */
 
 
 

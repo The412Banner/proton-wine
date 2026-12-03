@@ -342,6 +342,12 @@ extern void virtual_fill_image_information( const struct pe_image_info *pe_info,
 extern void *get_builtin_so_handle( void *module );
 extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
 extern BOOL is_emulated_code( ULONG_PTR ptr );
+extern BOOL special_apc_interrupt_enabled(void);
+/* user_apc.flags, never sent to the server: delivered by interrupt, the dispatcher continues non-alertable */
+#define USER_APC_INTERRUPT_DELIVERY 0x80000000
+#ifdef __aarch64__
+extern BOOL signal_take_special_apc_check( CONTEXT *context );
+#endif
 
 extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
 extern void *get_native_context( CONTEXT *context );

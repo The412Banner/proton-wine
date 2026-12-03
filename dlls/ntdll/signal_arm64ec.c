@@ -1416,13 +1416,27 @@ void __attribute__((naked)) KiUserExceptionDispatcher( EXCEPTION_RECORD *rec, CO
 /*******************************************************************
  *		KiUserApcDispatcher (NTDLL.@)
  */
+/* set by the unix call_user_apc_dispatcher in the stack's align slot (WINE_SPECIAL_APC_INTERRUPT) */
+#define APC_STACK_CALLBACK_DATA_MAGIC 0x4442434350410001ull
+
 static void __attribute__((used)) dispatch_apc( void (CALLBACK *func)(ULONG_PTR,ULONG_PTR,ULONG_PTR,CONTEXT*),
                                                 ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
-                                                BOOLEAN alertable, ARM64_NT_CONTEXT *arm_ctx )
+                                                BOOLEAN alertable, ARM64_NT_CONTEXT *arm_ctx,
+                                                ULONG64 stack_flags )
 {
     struct xcontext context;
+    struct { ULONG_PTR Parameter; void *ContextRecord; ULONG_PTR Reserved0, Reserved1; } callback_data;  /* APC_CALLBACK_DATA */
 
     init_xcontext( &context, arm_ctx );
+    if (stack_flags == APC_STACK_CALLBACK_DATA_MAGIC)
+    {
+        /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT, as on x86_64: the APC gets the data and the x64 context */
+        callback_data.Parameter = arg2;
+        callback_data.ContextRecord = &context.c.AMD64_Context;
+        callback_data.Reserved0 = 0;
+        callback_data.Reserved1 = 0;
+        arg2 = (ULONG_PTR)&callback_data;
+    }
     func( arg1, arg2, arg3, &context.c.AMD64_Context );
     NtContinue( &context.c.AMD64_Context, alertable );
 }
@@ -1435,6 +1449,7 @@ __ASM_GLOBAL_FUNC( "#KiUserApcDispatcher",
                    "ldp x2, x3, [sp, #0x10]\n\t"  /* arg2, arg3 */
                    "ldr w4, [sp, #0x20]\n\t"      /* alertable */
                    "add x5, sp, #0x30\n\t"        /* context */
+                   "ldr x6, [sp, #0x28]\n\t"      /* align slot: callback data marker */
                    "bl \"#dispatch_apc\"\n\t"
                    "brk #1" )
 

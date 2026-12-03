@@ -872,6 +872,19 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
         status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, 0, NULL, &apc );
         if (status == STATUS_USER_APC) return invoke_user_apc( context, &apc, status );
     }
+#ifdef __aarch64__
+    /* WINE_SPECIAL_APC_INTERRUPT: a special APC that interrupted emulated code runs here,
+     * at the block boundary where the emulator stopped for the suspend doorbell */
+    if (signal_take_special_apc_check( context ))
+    {
+        status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_SPECIAL_APC, 0, NULL, &apc );
+        if (status == STATUS_USER_APC)
+        {
+            apc.flags |= USER_APC_INTERRUPT_DELIVERY;
+            return invoke_user_apc( context, &apc, status );
+        }
+    }
+#endif
     return signal_set_full_context( context );
 }
 

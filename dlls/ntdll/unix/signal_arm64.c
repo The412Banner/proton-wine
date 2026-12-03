@@ -68,6 +68,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 struct arm64_thread_data
 {
     BOOL suspend_pending;
+    BOOL special_apc_check;  /* WINE_SPECIAL_APC_INTERRUPT: SIGUSR1 may carry a special user APC */
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -164,6 +165,9 @@ struct exc_stack_layout
 };
 C_ASSERT( offsetof(struct exc_stack_layout, rec) == 0x3b0 );
 C_ASSERT( sizeof(struct exc_stack_layout) == 0x470 );
+
+/* apc_stack_layout.align: ARM64EC KiUserApcDispatcher passes APC_CALLBACK_DATA (same value in signal_arm64ec.c) */
+#define APC_STACK_CALLBACK_DATA_MAGIC 0x4442434350410001ull
 
 /* stack layout when calling KiUserApcDispatcher */
 struct apc_stack_layout
@@ -361,6 +365,32 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
     PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | (context->Cpsr & ~cpsr_host_mask);
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
     restore_fpu( context, sigcontext );
+}
+
+
+/***********************************************************************
+ *           signal_take_special_apc_check
+ *
+ * WINE_SPECIAL_APC_INTERRUPT: TRUE when a special user APC may be queued and the thread
+ * stopped at an emulated instruction boundary (the suspend doorbell), so NtContinueEx can run it.
+ */
+BOOL signal_take_special_apc_check( CONTEXT *context )
+{
+    struct arm64_thread_data *arm64_data = arm64_thread_data();
+    CHPE_V2_CPU_AREA_INFO *cpu_area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+
+    if (!arm64_data->special_apc_check) return FALSE;
+    if (!cpu_area || !cpu_area->SuspendDoorbell || cpu_area->InSyscallCallback || cpu_area->InSimulation)
+        return FALSE;
+    if (!is_emulated_code( context->Pc ))
+    {
+        /* not at an emulated instruction: run it at the next emulated block */
+        *cpu_area->SuspendDoorbell = -1;
+        return FALSE;
+    }
+    arm64_data->special_apc_check = FALSE;
+    if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+    return TRUE;
 }
 
 
@@ -865,7 +895,10 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     ULONG64 sp = context ? context->Sp : frame->sp;
     struct apc_stack_layout *stack;
 
-    if (flags) FIXME( "flags %#x are not supported.\n", flags );
+    BOOL callback_data = special_apc_interrupt_enabled() && (flags & SERVER_USER_APC_CALLBACK_DATA_CONTEXT);
+
+    if (flags & ~(special_apc_interrupt_enabled() ? SERVER_USER_APC_CALLBACK_DATA_CONTEXT | SERVER_USER_APC_SPECIAL |
+                  SERVER_USER_APC_ASYNC | USER_APC_INTERRUPT_DELIVERY : 0)) FIXME( "flags %#x are not supported.\n", flags );
 
     sp &= ~15;
     stack = (struct apc_stack_layout *)sp - 1;
@@ -884,7 +917,8 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->args[0]   = arg1;
     stack->args[1]   = arg2;
     stack->args[2]   = arg3;
-    stack->alertable = TRUE;
+    stack->alertable = !(flags & USER_APC_INTERRUPT_DELIVERY);
+    if (callback_data) stack->align = APC_STACK_CALLBACK_DATA_MAGIC;
 
     frame->sp = (ULONG64)stack;
     frame->pc = (ULONG64)pKiUserApcDispatcher;
@@ -1486,6 +1520,13 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         wait_suspend( &context );
         restore_context( &context, sigcontext );
     }
+
+    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next block boundary */
+    if (special_apc_interrupt_enabled() && (chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell)
+    {
+        arm64_thread_data()->special_apc_check = TRUE;
+        *chpe->SuspendDoorbell = -1;
+    }
 }
 
 
@@ -1593,6 +1634,7 @@ void signal_init_process(void)
     struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
     void *kernel_stack = (char *)thread_data->kernel_stack + kernel_stack_size;
 
+    special_apc_interrupt_enabled();  /* read WINE_SPECIAL_APC_INTERRUPT outside signal handlers */
     thread_data->syscall_frame = (struct syscall_frame *)kernel_stack - 1;
     {
         const char *env = getenv( "WINE_FORCE_SSBS" );
