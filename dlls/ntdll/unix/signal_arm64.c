@@ -69,6 +69,7 @@ struct arm64_thread_data
 {
     BOOL suspend_pending;
     BOOL special_apc_check;  /* WINE_SPECIAL_APC_INTERRUPT: SIGUSR1 may carry a special user APC */
+    UINT special_apc_retries;  /* doorbell stops outside emulated code since the last delivery */
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -382,13 +383,20 @@ BOOL signal_take_special_apc_check( CONTEXT *context )
     if (!arm64_data->special_apc_check) return FALSE;
     if (!cpu_area || !cpu_area->SuspendDoorbell || cpu_area->InSyscallCallback || cpu_area->InSimulation)
         return FALSE;
-    /* only at an emulated instruction boundary; elsewhere the doorbell is cleared (unless a suspend
-     * needs it), since leave_syscall_callback() keeps calling NtContinue while it is set */
+    /* only at an emulated instruction boundary. The emulator also stops for the doorbell when
+     * emulated code calls native code: keep it rung so the APC runs at the next emulated block,
+     * a bounded number of times, since leave_syscall_callback() calls NtContinue while it is set */
     if (!is_emulated_code( context->Pc ))
     {
-        if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        if (++arm64_data->special_apc_retries <= 64) *cpu_area->SuspendDoorbell = -1;
+        else
+        {
+            arm64_data->special_apc_retries = 0;
+            if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        }
         return FALSE;
     }
+    arm64_data->special_apc_retries = 0;
     arm64_data->special_apc_check = FALSE;
     if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
     return TRUE;
