@@ -881,6 +881,7 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
         if (status == STATUS_USER_APC)
         {
             apc.flags |= USER_APC_INTERRUPT_DELIVERY;
+            signal_special_apc_delivered();  /* check for more when the APC continues */
             return invoke_user_apc( context, &apc, status );
         }
     }

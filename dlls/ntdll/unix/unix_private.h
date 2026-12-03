@@ -347,6 +347,7 @@ extern BOOL special_apc_interrupt_enabled(void);
 #define USER_APC_INTERRUPT_DELIVERY 0x80000000
 #ifdef __aarch64__
 extern BOOL signal_take_special_apc_check( CONTEXT *context );
+extern void signal_special_apc_delivered(void);
 #endif
 
 extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
