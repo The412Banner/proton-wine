@@ -93,6 +93,8 @@ static inline BOOL enter_syscall_callback(void)
     return TRUE;
 }
 
+static BOOL special_apc_interrupt;  /* WINE_SPECIAL_APC_INTERRUPT, see ntdll/unix/thread.c */
+
 static inline void leave_syscall_callback(void)
 {
     CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
@@ -102,8 +104,15 @@ static inline void leave_syscall_callback(void)
 
     if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
     {
+        volatile BOOL continued = FALSE;
+
         RtlCaptureContext( &ctx );
-        if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
+        /* a pending special APC keeps the doorbell rung for the emulator's next stop */
+        if (*cpu_area->SuspendDoorbell && !(special_apc_interrupt && continued))
+        {
+            continued = TRUE;
+            NtContinue( &ctx, FALSE );
+        }
     }
 }
 
@@ -227,6 +236,25 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     GET_PTR( ThreadTerm );
     GET_PTR( UpdateProcessorInformation );
 #undef GET_PTR
+
+    {
+        static const WCHAR nameW[] = L"WINE_SPECIAL_APC_INTERRUPT";
+        UNICODE_STRING name = { sizeof(nameW) - sizeof(WCHAR), sizeof(nameW), (WCHAR *)nameW }, value;
+        WCHAR buffer[16];
+
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
+        value.Buffer = buffer;
+        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
+        {
+            /* same rule as the unix side, atoi() > 0 */
+            const WCHAR *p = buffer, *end = buffer + value.Length / sizeof(WCHAR);
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            if (p < end && *p == '+') p++;
+            while (p < end && *p == '0') p++;
+            special_apc_interrupt = p < end && *p >= '1' && *p <= '9';
+        }
+    }
 
     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
     info->NativeMachineType = IMAGE_FILE_MACHINE_ARM64;

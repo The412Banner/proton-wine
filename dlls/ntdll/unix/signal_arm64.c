@@ -61,6 +61,7 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(seh);
+WINE_DECLARE_DEBUG_CHANNEL(specialapc);
 
 #define NTDLL_DWARF_H_NO_UNWINDER
 #include "dwarf.h"
@@ -392,23 +393,28 @@ BOOL signal_take_special_apc_check( CONTEXT *context )
     CHPE_V2_CPU_AREA_INFO *cpu_area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
 
     if (!arm64_data->special_apc_check) return FALSE;
-    if (!cpu_area || !cpu_area->SuspendDoorbell || cpu_area->InSyscallCallback || cpu_area->InSimulation)
-        return FALSE;
+    if (!cpu_area || !cpu_area->SuspendDoorbell) return FALSE;
     /* Safe points, as on Windows: an emulated instruction, or the emulator resuming a call from
      * emulated into native code (the x64 context conversion keeps the x9/sp it needs). Anywhere
-     * else (the emulator's own code, leave_syscall_callback()) keep the doorbell rung for the next
-     * emulator stop, a bounded number of times since leave_syscall_callback() calls NtContinue
-     * while it is set. */
-    if (!is_emulated_code( context->Pc ) && !is_emulator_call_resume_point( context->Pc ))
+     * else (the emulator's own code, leave_syscall_callback(), a syscall callback) keep the doorbell
+     * rung for the emulator's next stop; leave_syscall_callback() then continues only once. The
+     * limit only guards against a thread that never stops in the emulator. */
+    if (cpu_area->InSyscallCallback || cpu_area->InSimulation ||
+        (!is_emulated_code( context->Pc ) && !is_emulator_call_resume_point( context->Pc )))
     {
-        if (++arm64_data->special_apc_retries <= 64) *cpu_area->SuspendDoorbell = -1;
+        TRACE_(specialapc)( "not a safe point: pc %p sim %u cb %u retries %u\n", (void *)context->Pc,
+                            cpu_area->InSimulation, cpu_area->InSyscallCallback, arm64_data->special_apc_retries );
+        if (++arm64_data->special_apc_retries <= 4096) *cpu_area->SuspendDoorbell = -1;
         else
         {
+            WARN_(specialapc)( "no emulator stop after %u tries, pc %p\n", arm64_data->special_apc_retries - 1,
+                               (void *)context->Pc );
             arm64_data->special_apc_retries = 0;
             if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
         }
         return FALSE;
     }
+    TRACE_(specialapc)( "safe point: pc %p retries %u\n", (void *)context->Pc, arm64_data->special_apc_retries );
     arm64_data->special_apc_retries = 0;
     arm64_data->special_apc_check = FALSE;
     if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
@@ -445,6 +451,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         arm64_data->suspend_pending = FALSE;
         wait_suspend( context );
         status = NtSetContextThread( GetCurrentThread(), context );
+        if (arm64_data->special_apc_check) *cpu_area->SuspendDoorbell = -1;  /* still waits for a stop */
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
     else status = NtSetContextThread( GetCurrentThread(), context );
@@ -1554,13 +1561,14 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         restore_context( &context, sigcontext );
     }
 
-    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next block boundary, as
-     * on Windows also right after a system call or non-alertable wait returns to emulated code (the
-     * emulator checks the doorbell at every block); not inside a syscall callback */
+    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next stop, as on Windows
+     * also right after a system call or non-alertable wait returns to emulated code (the emulator
+     * checks the doorbell at every block); inside a syscall callback leave_syscall_callback() stops */
     if (special_apc_interrupt_enabled() && (chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell)
     {
+        TRACE_(specialapc)( "SIGUSR1: sim %u cb %u\n", chpe->InSimulation, chpe->InSyscallCallback );
         arm64_thread_data()->special_apc_check = TRUE;
-        if (!chpe->InSyscallCallback) *chpe->SuspendDoorbell = -1;
+        *chpe->SuspendDoorbell = -1;
     }
 }
 

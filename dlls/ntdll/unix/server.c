@@ -87,6 +87,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(server);
 WINE_DECLARE_DEBUG_CHANNEL(syscall);
 WINE_DECLARE_DEBUG_CHANNEL(client);
 WINE_DECLARE_DEBUG_CHANNEL(ftrace);
+WINE_DECLARE_DEBUG_CHANNEL(specialapc);
 
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0
@@ -878,6 +879,8 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     if (signal_take_special_apc_check( context ))
     {
         status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_SPECIAL_APC, 0, NULL, &apc );
+        TRACE_(specialapc)( "pc %p status %#x func %s\n", (void *)context->Pc, status,
+                            status == STATUS_USER_APC ? wine_dbgstr_longlong( apc.func ) : "-" );
         if (status == STATUS_USER_APC)
         {
             apc.flags |= USER_APC_INTERRUPT_DELIVERY;
