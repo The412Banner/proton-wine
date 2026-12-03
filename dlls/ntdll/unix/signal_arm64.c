@@ -69,6 +69,7 @@ struct arm64_thread_data
 {
     BOOL suspend_pending;
     BOOL special_apc_check;  /* WINE_SPECIAL_APC_INTERRUPT: SIGUSR1 may carry a special user APC */
+    UINT special_apc_retries;  /* doorbell stops in native code since the last delivery */
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -368,6 +369,17 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 }
 
 
+/* FEX's ExitFunctionSuspendResumePoint, where it resumes a call from emulated into native code
+ * after stopping for the suspend doorbell: mov x17, x9; mov w16, #0x200; movk w16, #0xd63f, lsl #16 */
+static BOOL is_emulator_call_resume_point( ULONG_PTR pc )
+{
+    const UINT32 *insn = (const UINT32 *)pc;
+
+    if (pc & 3 || !virtual_check_buffer_for_read( insn, 3 * sizeof(*insn) )) return FALSE;
+    return insn[0] == 0xaa0903f1 && insn[1] == 0x52804010 && insn[2] == 0x72bac7f0;
+}
+
+
 /***********************************************************************
  *           signal_take_special_apc_check
  *
@@ -382,15 +394,22 @@ BOOL signal_take_special_apc_check( CONTEXT *context )
     if (!arm64_data->special_apc_check) return FALSE;
     if (!cpu_area || !cpu_area->SuspendDoorbell || cpu_area->InSyscallCallback || cpu_area->InSimulation)
         return FALSE;
-    /* The emulator clears the doorbell itself when it stops for it, at an emulated block or at a
-     * call into native code (the context then resumes that call); both are safe points, as on
-     * Windows. leave_syscall_callback() instead calls NtContinue with the doorbell still rung and
-     * keeps doing so while it is set: clear it there, the APC waits for the next stop. */
-    if (*cpu_area->SuspendDoorbell && !is_emulated_code( context->Pc ))
+    /* Safe points, as on Windows: an emulated instruction, or the emulator resuming a call from
+     * emulated into native code (the x64 context conversion keeps the x9/sp it needs). Anywhere
+     * else (the emulator's own code, leave_syscall_callback()) keep the doorbell rung for the next
+     * emulator stop, a bounded number of times since leave_syscall_callback() calls NtContinue
+     * while it is set. */
+    if (!is_emulated_code( context->Pc ) && !is_emulator_call_resume_point( context->Pc ))
     {
-        if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        if (++arm64_data->special_apc_retries <= 64) *cpu_area->SuspendDoorbell = -1;
+        else
+        {
+            arm64_data->special_apc_retries = 0;
+            if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        }
         return FALSE;
     }
+    arm64_data->special_apc_retries = 0;
     arm64_data->special_apc_check = FALSE;
     if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
     return TRUE;
