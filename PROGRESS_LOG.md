@@ -1,5 +1,27 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 13:40 EST — build 12 DEVICE-TESTED on the Pocket FIT: esync/ntsync fast, v19 set complete (wine-12-rc1)
+- Built: 67894e5a (= build 11 ee0f1193 + v19 sysparams modelist), Nightlies run 47681489071 GREEN: 121 applied +
+  1 fuzzed (ntsync_userspace, same result as the reference tree), GE 14/14, make_requests ran; CI gates esync +
+  userspace ntsync + DirectAudio + FEX search present. wcp sha256 dabf76b5..., staged
+  /sdcard/Download/Bannerlator-Wine-12.0-rc1-arm64ec-67894e5a.wcp (+ .sha256, host == device).
+- Device test (BL 3.3.x pubg flavour, Container-2, X11):
+  - Desktop: Windows 10 look by default (dark taskbar, Start, search, clock, Win10 wallpaper); wfm "Computer" opens
+    with drives C D E F Z; caption buttons now drawn; Windows 10 Start menu with app list and tiles. Minor: the
+    active window's taskbar button shows no icon (not compared with v19 yet). XP style switch: NOT tested.
+  - AIO (avg / 1% low fps): vk 2138/558, gl 2203/570, dx12 3324/729, dx11 2778/590, dx10 2736/560, dx9 3131/748,
+    dx8 3024/681 (rerun; first run invalid: BL was in the background), dx7 1702/514. All within 2 % of build 5,
+    dx12 +6 %. 0 FATAL/ANR.
+  - DiRT Showdown benchmark: esync av 128.0 / min 81.3, ntsync (userspace, "no usable /dev/ntsync") av 121.8 /
+    min 74.6; build 5 (wineserver sync) 40.9 / 28.1; DD-Proton 14.1 v19 esync reference 129.3 / 79.4.
+    The FIRST esync launch hung on a black screen for 3.5 min (game process alive, no result); the next two launches
+    (ntsync, esync) were fine. Cause unknown, not reproduced (a third esync run was skipped: the user had Discord open).
+  - DirectAudio: the game process opened an AAudio output stream (48 kHz stereo, usage game) = DirectAudio driver in
+    use; sound not checked by ear.
+- Open: first-launch esync hang (watch for it), taskbar task-button icon, XP style switch, winewayland/Wayland mode
+  not ported (v19's Wayland is a large in-tree port; Wine 12 has upstream winewayland only).
+- Resume: nothing running. Container-2 back on esync. Rollback layer copy files/w12-prev-124939 (build 5).
+
 ## 2026-12-06 12:45 EST — builds 8-11: rest of the v19 patch set, GE game fixes, GN #85 tools (wine-12-rc1, CI)
 - Why: user wants every v19 patch on Wine 12 ("do them all until finished").
 - Build 8 (run 47678204481) failed: programs_explorer_win10_theme.patch uses IDI_SHELL_CONTROL_PANEL_ID, which v19
