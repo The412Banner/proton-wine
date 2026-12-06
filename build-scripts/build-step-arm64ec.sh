@@ -51,6 +51,7 @@ export CROSSCFLAGS="-g0 -O2"
 export LDFLAGS="-L$deps/lib -Wl,-rpath=$RUNTIME_PATH/lib"
 
 export FREETYPE_CFLAGS="-I$deps/include/freetype2"
+export FONTCONFIG_LIBS="-L$deps/lib -lfontconfig -lfreetype -lexpat"
 export PULSE_CFLAGS="-I$deps/include/pulse"
 export PULSE_LIBS="-L$deps/lib/pulseaudio -lpulse"
 export SDL2_CFLAGS="-I$deps/include/SDL2"
