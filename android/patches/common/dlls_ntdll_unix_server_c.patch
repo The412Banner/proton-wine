@@ -1,8 +1,8 @@
 diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
-index 578e0be158e..d9ca8bd0499 100644
+index 17848a112cc..ad5247ac3f7 100644
 --- a/dlls/ntdll/unix/server.c
 +++ b/dlls/ntdll/unix/server.c
-@@ -1351,9 +1351,16 @@ static int setup_config_dir(void)
+@@ -1349,9 +1349,16 @@ static int setup_config_dir(void)
  
      if (!mkdir( "dosdevices", 0777 ))
      {

@@ -1,5 +1,15 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 06:57 EST — build 5: esync removed (Bannerlator falls back to wineserver sync) (wine-12-rc1)
+- DiRT Showdown benchmark on build 4: esync (Bannerlator's default) = race at ~3 fps, GPU 3-5 %, CPU ~25 %; with
+  Container-2 sync set to wineserver = 34 fps in the race and the benchmark completes: av 39.2 / min 20.2 fps
+  (game defaults 1024x768 2xMSAA, X11). Thread probe (esync): 80 threads, 6 job workers ~33 % CPU each, dxvk-cs
+  nearly idle, 50 threads in read(). The esync port onto Wine 12's inproc sync framework is not usable for real
+  multi-threaded games; Bannerlator offers esync and makes it the default whenever ntdll.so has "WINEESYNC".
+- Build 5 drops android/patches/sync (17 patches; the other 47 apply unchanged) and the CI gate now FAILS if
+  "WINEESYNC" is in ntdll.so/wineserver. Faster sync (esync fix or the userspace ntsync of proton_11.14.1-DroidDeck)
+  = follow-up.
+
 ## 2026-12-06 06:31 EST — build 4 on the FIT: SD-card programs run, DiRT Showdown launches (wine-12-rc1)
 - CI: Nightlies run 47643177796 (source 9705f334 = code 63e53620, 64/64 applied, verify PASS, wcp sha256 954e0612).
 - oalinst.exe /s straight from the SD card (F:, noexec FUSE) now runs and installs OpenAL into system32 + syswow64
