@@ -1,6 +1,6 @@
 # wine-12-rc1 progress log (newest first)
 
-## 2026-12-06 05:50 EST — build 2: preloader + GLX fixes (wine-12-rc1)
+## 2026-12-06 05:35 EST — build 2: preloader + GLX fixes (wine-12-rc1)
 - Device test build 1 (FIT, Container-2): "The game exited before rendering, exit code 139". wineboot segfaulted
   in 10 ms; dmesg: wine-preloader instruction abort at pc 0x7d40016c. ROOT CAUSE: upstream configure links the
   Android preloader at -Ttext=0x7d400000 and Wine 12 (f8da67d3, "Reserve the entire low 8G on 64-bit") makes the
