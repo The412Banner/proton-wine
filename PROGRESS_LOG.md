@@ -1,5 +1,19 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 14:24 EST — builds 13-14: full v19 Wayland (wine-12-rc1, CI-green, NOT device-tested yet)
+- Why: user asked for the full v19 Wayland work (Bannerlator compositor), not just Wine 12's built-in driver.
+- Correction: I first told the user v19's Wayland was bigger than all of today's work. The code is ~2,200 lines on top of
+  winewayland; the 110k+ lines in the v19 port commit are vendored libraries and xkb data.
+- Built: android/wayland-deps from proton_11.14.1-DroidDeck, --with-wayland, v19 bundling (8 Wayland Turnips, Mesa EGL +
+  Zink, xkb data). 8 patches (android/patches/w12/wayland_*): v8 port refit (banner_desktop_v1 desktop mode, HDR10 EDID +
+  virtual desktop monitor, bundled driver select, xkb root, keyboard without registry, winevulkan pin, vkDestroyDevice
+  ordering), GE 11-9 cursor/constraint fixes, touch + lparam, animated cursors, desktop pointer input, server capture
+  cursor, other process frames (GN #122 readback refit for Wine 12's swapchain + winewayland handoff to the owner).
+  Not needed on Wine 12: ClipClientSurfaces hook (surfaces always kept), desktop close grace (upstream 1 s), amd_ags rule.
+- CI: build 13 (run 47689499726) failed at link (two v19-only helpers); fixed. Build 14 = run 47690186088 GREEN, source
+  14af513f, Wayland verify step passed. wcp sha256 40476c83...
+- Device test: pending (user playing Ninja Gaiden in Bannerlator, asked to wait).
+
 ## 2026-12-06 13:40 EST — build 12 DEVICE-TESTED on the Pocket FIT: esync/ntsync fast, v19 set complete (wine-12-rc1)
 - Built: 67894e5a (= build 11 ee0f1193 + v19 sysparams modelist), Nightlies run 47681489071 GREEN: 121 applied +
   1 fuzzed (ntsync_userspace, same result as the reference tree), GE 14/14, make_requests ran; CI gates esync +
