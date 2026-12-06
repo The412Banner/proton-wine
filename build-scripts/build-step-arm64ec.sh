@@ -328,6 +328,7 @@ do
       "w12/dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
       "w12/dlls_ntdll_loader_c_hide_wine_exports_ea_launchers.patch"
       "w12/dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
+      "w12/dlls_win32u_sysparams.c_modelist.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's
