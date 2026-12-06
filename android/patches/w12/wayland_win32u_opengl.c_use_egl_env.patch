@@ -1,0 +1,24 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) Wayland: win32u_opengl.c_use_egl_env.patch
+Our Android win32u keeps EGL off (X11 uses GLX); v19 turned it on with WINE_USE_EGL=1, which winewayland sets
+on the Bannerlator compositor. Without it OpenGL had no driver on Wayland (AIO OpenGL/DX7: no pixel format).
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 799d02930de251eb54263e10f9d392901c62a662..f2381f11c05ed2d5e042cb25c01a278666a0a3c4 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -3711,6 +3711,15 @@ static void display_funcs_init(void)
+ 
+     init_enabled_extensions();
+ 
++#ifdef __ANDROID__
++    {
++        /* as v19: winewayland.drv sets WINE_USE_EGL=1 when it runs on the Bannerlator compositor
++         * (Mesa EGL + Zink bundled in the layer); the X11 path keeps GLX ("UseEGL" still works) */
++        const char *env = getenv( "WINE_USE_EGL" );
++        if (env && *env) use_egl = atoi( env ) != 0;
++    }
++#endif
++
+     if (!use_egl) WARN( "EGL is disabled, skipping initialization\n" );
+     else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
+ 
