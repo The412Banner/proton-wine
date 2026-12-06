@@ -1,0 +1,1641 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) Wayland: winewayland_bannerlator_port.patch
+v19 wayland v8 port refitted: banner_desktop_v1 desktop mode, HDR10 EDID, bundled Turnip/EGL/xkb, keyboard without registry, vulkan pins; no ClipClientSurfaces hook
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 466265b2333a96dee4ad34d97fd088b6cda3c69b..922049081e74324a95bf734217bbbf086fba5ea3 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1066,6 +1066,12 @@ struct device_manager_ctx
+     /* for the virtual desktop settings */
+     BOOL is_primary;
+     DEVMODEW primary;
++    /* the EDID of the primary screen's monitor, which the virtual desktop monitor shares */
++    unsigned char *primary_edid;
++    UINT primary_edid_len;
++    char primary_monitor_path[MAX_PATH];
++    /* and whether that monitor reports advanced colour (HDR), which it shares too */
++    BOOL primary_hdr_enabled;
+ };
+ 
+ static void link_device( const char *instance, const char *class )
+@@ -2019,6 +2025,37 @@ static BOOL write_monitor_to_registry( struct monitor *monitor, const BYTE *edid
+     return TRUE;
+ }
+ 
++/* Whether an EDID describes an HDR screen: a CTA-861 extension block carrying an HDR Static
++ * Metadata Data Block (extended tag 0x06) that advertises the PQ transfer function (SMPTE
++ * ST 2084). Only such a monitor may claim advanced colour, whatever a driver says: a driver that
++ * reads the switch alone (winex11.drv reads DXVK_HDR) would otherwise let an SDR screen claim it. */
++static BOOL edid_describes_hdr_screen( const unsigned char *edid, UINT edid_len )
++{
++    UINT block, offset, pos, len;
++
++    if (!edid || edid_len < 256) return FALSE;
++
++    for (block = 1; (block + 1) * 128 <= edid_len; block++)
++    {
++        const unsigned char *ext = edid + block * 128;
++
++        if (ext[0] != 0x02) continue; /* not a CTA-861 extension block */
++        offset = ext[2]; /* where the detailed timings start, i.e. the end of the data blocks */
++        if (offset < 4 || offset > 127) continue;
++
++        for (pos = 4; pos < offset; pos += len + 1)
++        {
++            len = ext[pos] & 0x1f;
++            if (!len || pos + len >= offset) break;
++            if ((ext[pos] >> 5) != 7) continue; /* not an extended tag block */
++            if (len < 2 || ext[pos + 1] != 0x06) continue; /* not HDR static metadata */
++            if (ext[pos + 2] & 0x04) return TRUE; /* EOTF: SMPTE ST 2084 */
++        }
++    }
++
++    return FALSE;
++}
++
+ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
+ {
+     struct device_manager_ctx *ctx = param;
+@@ -2061,6 +2098,21 @@ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
+         TRACE( "created monitor %p for source %p\n", monitor, source );
+         source->monitor_count++;
+         ctx->monitor_count++;
++
++        /* Remember the primary screen's description: a virtual desktop is shown on that
++         * screen, and add_virtual_source gives its monitor the same EDID, and with it the
++         * advanced colour (HDR) state - but only when this EDID really describes an HDR screen,
++         * so a driver that turns the flag on from an environment variable alone cannot make the
++         * virtual desktop claim HDR on a screen that has no HDR description. */
++        if (ctx->is_primary && !ctx->primary_edid && gdi_monitor->edid && gdi_monitor->edid_len &&
++            (ctx->primary_edid = malloc( gdi_monitor->edid_len )))
++        {
++            memcpy( ctx->primary_edid, gdi_monitor->edid, gdi_monitor->edid_len );
++            ctx->primary_edid_len = gdi_monitor->edid_len;
++            strcpy( ctx->primary_monitor_path, monitor->path );
++            ctx->primary_hdr_enabled = gdi_monitor->hdr_enabled &&
++                edid_describes_hdr_screen( gdi_monitor->edid, gdi_monitor->edid_len );
++        }
+     }
+ }
+ 
+@@ -2322,6 +2374,11 @@ static void release_display_manager_ctx( struct device_manager_ctx *ctx )
+ 
+     free_gpu_infos( &ctx->vulkan_gpus );
+     free_gpu_infos( &ctx->opengl_gpus );
++
++    free( ctx->primary_edid );
++    ctx->primary_edid = NULL;
++    ctx->primary_edid_len = 0;
++    ctx->primary_hdr_enabled = FALSE;
+ }
+ 
+ static BOOL is_monitor_active( struct monitor *monitor )
+@@ -2887,6 +2944,12 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
+     monitor.rc_monitor.bottom = current.dmPelsHeight;
+     monitor.rc_work.right = current.dmPelsWidth;
+     monitor.rc_work.bottom = current.dmPelsHeight;
++    /* The virtual desktop is shown on the primary screen, and its monitor is the only active
++     * one: DisplayConfig and DXGI (DXVK reads the EDID of the monitor on the active path) must
++     * find that screen's description here, not on the detached physical monitor. */
++    monitor.edid = ctx->primary_edid;
++    monitor.edid_len = ctx->primary_edid_len;
++    monitor.hdr_enabled = ctx->primary_hdr_enabled;
+     add_monitor( &monitor, ctx );
+ 
+     /* Expose the virtual source display modes as physical modes, to avoid DPI scaling */
+@@ -2949,6 +3012,55 @@ void reset_monitor_update_serial(void)
+     pthread_mutex_unlock( &display_lock );
+ }
+ 
++/* After a display update in which the driver described the primary screen with an EDID, say
++ * what the active monitors (the ones DisplayConfig and DXGI report) now hold in the registry:
++ * one line per process, repeated only when it changes. display_lock must be held. */
++static void report_monitor_edids( const char *screen_path, UINT screen_edid_len )
++{
++    static char last_line[1024];
++    const WCHAR *p, *appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    char buffer[4096], line[1024], process[64];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    struct monitor *monitor;
++    HKEY hkey, subkey;
++    UINT i, pos, active = 0;
++    ULONG size;
++
++    if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
++    if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
++    for (i = 0; appname[i] && i < sizeof(process) - 1; i++) process[i] = appname[i] < 0x80 ? appname[i] : '?';
++    process[i] = 0;
++
++    pos = snprintf( line, sizeof(line), "win32u: display update in %s (pid %04x)%s: the screen's EDID (%u bytes) "
++                    "is on %s;", process, (UINT)GetCurrentProcessId(),
++                    is_virtual_desktop() ? " on a virtual desktop" : "", screen_edid_len, screen_path );
++
++    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
++    {
++        if (!monitor->source || !is_monitor_active( monitor )) continue;
++        active++;
++        size = 0;
++        if ((hkey = reg_open_ascii_key( enum_key, monitor->path )))
++        {
++            if ((subkey = reg_open_ascii_key( hkey, "Device Parameters" )))
++            {
++                size = query_reg_ascii_value( subkey, "EDID", value, sizeof(buffer) );
++                NtClose( subkey );
++            }
++            NtClose( hkey );
++        }
++        if (pos < sizeof(line))
++            pos += snprintf( line + pos, sizeof(line) - pos, " active monitor %s: Device Parameters\\EDID %s%u bytes, "
++                             "advanced colour %s;", monitor->path, size ? "" : "MISSING, ", (UINT)size,
++                             monitor->hdr_enabled ? "on" : "off" );
++    }
++    if (!active && pos < sizeof(line)) snprintf( line + pos, sizeof(line) - pos, " no active monitor;" );
++
++    if (!strcmp( line, last_line )) return;
++    strcpy( last_line, line );
++    MESSAGE( "%s\n", line );
++}
++
+ static BOOL lock_display_devices( BOOL force )
+ {
+     static const WCHAR wine_service_station_name[] =
+@@ -2959,8 +3071,10 @@ static BOOL lock_display_devices( BOOL force )
+         .vulkan_gpus = LIST_INIT(ctx.vulkan_gpus),
+     };
+     UINT64 serial;
+-    UINT status;
++    UINT status, screen_edid_len = 0;
+     WCHAR name[MAX_PATH];
++    char screen_path[MAX_PATH];
++    const char *env;
+     BOOL ret = TRUE;
+ 
+     init_display_driver(); /* make sure to load the driver before anything else */
+@@ -2984,12 +3098,20 @@ static BOOL lock_display_devices( BOOL force )
+     if (force)
+     {
+         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
+-        if (!get_opengl_gpus( &ctx.opengl_gpus )) WARN( "Failed to find any OpenGL GPU\n" );
++        /* The OpenGL list only fills in what Vulkan did not report. With EGL on the Wayland
++         * driver the probe builds a Zink context in every process, and doing that here, under
++         * the display lock in the desktop owner, stalls every other process opening a display
++         * DC. winewayland asks us to leave it to the first real OpenGL use instead. */
++        if ((env = getenv( "WINE_SKIP_OPENGL_GPU_PROBE" )) && atoi( env ))
++            TRACE( "Skipping the OpenGL GPU probe at the driver's request\n" );
++        else if (!get_opengl_gpus( &ctx.opengl_gpus )) WARN( "Failed to find any OpenGL GPU\n" );
+         if (!(status = update_display_devices( &ctx ))) commit_display_devices( &ctx );
+         else WARN( "Failed to update display devices, status %#x\n", status );
++        if ((screen_edid_len = ctx.primary_edid_len)) strcpy( screen_path, ctx.primary_monitor_path );
+         release_display_manager_ctx( &ctx );
+ 
+         ret = update_display_cache_from_registry( serial );
++        if (ret && screen_edid_len) report_monitor_edids( screen_path, screen_edid_len );
+     }
+ 
+     if (!ret)
+@@ -8067,12 +8189,81 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
+         unlock_display_devices();
+         return ret;
+     }
++    case DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL:
++    {
++        DISPLAYCONFIG_SDR_WHITE_LEVEL *white_level = (DISPLAYCONFIG_SDR_WHITE_LEVEL *)packet;
++        struct monitor *monitor;
++
++        TRACE( "DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL.\n" );
++
++        if (packet->size < sizeof(*white_level))
++            return STATUS_INVALID_PARAMETER;
++
++        if (!lock_display_devices( FALSE )) return STATUS_UNSUCCESSFUL;
++
++        LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
++        {
++            if (white_level->header.id != monitor->output_id) continue;
++            if (memcmp( &white_level->header.adapterId, &monitor->source->gpu->luid,
++                        sizeof(monitor->source->gpu->luid) ))
++                continue;
++
++            /* In thousandths of the 80-nit SDR reference white, so 1000 is 80 nits: Windows' own
++             * default, and the only honest answer for a screen whose SDR content we do not tone
++             * map ourselves. An app that asks this right after GET_ADVANCED_COLOR_INFO used to
++             * get ERROR_INVALID_PARAMETER and could read the pair as "no HDR after all". */
++            white_level->SDRWhiteLevel = 1000;
++            ret = STATUS_SUCCESS;
++            break;
++        }
++
++        unlock_display_devices();
++        return ret;
++    }
++    case DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE:
++    {
++        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE *color_state = (DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE *)packet;
++        struct monitor *monitor;
++        BOOL enable;
++
++        TRACE( "DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE.\n" );
++
++        if (packet->size < sizeof(*color_state))
++            return STATUS_INVALID_PARAMETER;
++
++        enable = !!color_state->enableAdvancedColor;
++
++        if (!lock_display_devices( FALSE )) return STATUS_UNSUCCESSFUL;
++
++        LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
++        {
++            if (color_state->header.id != monitor->output_id) continue;
++            if (memcmp( &color_state->header.adapterId, &monitor->source->gpu->luid,
++                        sizeof(monitor->source->gpu->luid) ))
++                continue;
++
++            /* The session's HDR state is decided before any of this runs - the driver reads it
++             * once, while it describes the screen - so this can only agree or refuse. Claiming a
++             * switch that did not happen is the worse failure of the two: an app told it turned
++             * HDR on would render HDR into a screen still showing SDR. */
++            if (enable == !!monitor->hdr_enabled)
++                ret = STATUS_SUCCESS;
++            else
++            {
++                FIXME( "Cannot turn advanced colour %s for monitor %s.\n",
++                       enable ? "on" : "off", debugstr_a(monitor->path) );
++                ret = STATUS_NOT_SUPPORTED;
++            }
++            break;
++        }
++
++        unlock_display_devices();
++        return ret;
++    }
+     case DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE:
+     case DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE:
+     case DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION:
+     case DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION:
+-    case DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE:
+-    case DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL:
+     default:
+         FIXME( "Unimplemented packet type %u.\n", packet->type );
+         return STATUS_INVALID_PARAMETER;
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index a71436c625e0f7fb96d2f1a4c2940db8f31fe1f1..1104bc17ea1217c070002a393a34ee782392db31 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -365,7 +365,13 @@ static void vulkan_instance_insert_object( struct vulkan_instance *instance, str
+     if (impl->objects.compare)
+     {
+         pthread_rwlock_wrlock( &impl->objects_lock );
+-        rb_put( &impl->objects, &obj->host_handle, &obj->entry );
++        /* rb_put refuses a duplicate key and inserts nothing, so a stale entry would keep
++         * shadowing the new object and host-to-client lookups would hand out a freed handle.
++         * The driver reuses host handles as soon as an object is destroyed, so this is reachable
++         * whenever something is torn down and rebuilt. Say so rather than fail silently; evicting
++         * the stale entry here is not safe, its owner still expects to remove it later. */
++        if (rb_put( &impl->objects, &obj->host_handle, &obj->entry ))
++            ERR( "host handle 0x%s is already registered, the new object is not\n", wine_dbgstr_longlong( obj->host_handle ) );
+         pthread_rwlock_unlock( &impl->objects_lock );
+     }
+ }
+@@ -826,11 +832,17 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
+ 
+     if (!device) return;
+ 
+-    device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
++    /* Drop our bookkeeping before the driver frees the host device: it reuses host handles
++     * immediately, so a device created right afterwards can land on the same handle while these
++     * entries are still in the table. */
+     for (i = 0; i < device->queue_count; i++)
+         instance->p_remove_object( instance, &device->queues[i].obj );
+     instance->p_remove_object( instance, &device->obj );
+ 
++    ERR( "destroying device %p, host_device %p\n", device, device->host.device );
++    device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
++    ERR( "destroyed device %p\n", device );
++
+     free( device );
+ }
+ 
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index 864328e3f4f4c41d5ac8c7737067aed6872cc046..589ffb87f786a8c9233eb545844dd5cac1bf2209 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -772,6 +772,24 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, void *reserved)
+         case DLL_PROCESS_ATTACH:
+             hinstance = hinst;
+             DisableThreadLibraryCalls(hinst);
++            /* winewayland.drv keeps the bundled Vulkan driver resident (RTLD_NODELETE), so tearing
++             * this module down leaves that driver's globals behind while our own side is destroyed,
++             * and the next load comes up against them. DiRT Rally 2.0 creates a probe device, frees
++             * vulkan-1 and loads it again a moment later: on X11 the second load succeeds, here it
++             * never returns. Pin ourselves so the two sides live and die together. WAYLAND_DISPLAY
++             * marks a Wayland container; an X11 one never has it, so that path is unchanged. */
++            if (GetEnvironmentVariableA("WAYLAND_DISPLAY", NULL, 0) ||
++                GetEnvironmentVariableA("XDG_RUNTIME_DIR", NULL, 0))
++            {
++                HMODULE pinned;
++                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN |
++                                       GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                                       (const WCHAR *)hinst, &pinned))
++                    TRACE("winevulkan: pinned for the Wayland driver\n");
++                else
++                    WARN("winevulkan: failed to pin, err %lu\n", GetLastError());
++            }
++            else TRACE("winevulkan: not pinning, no Wayland environment\n");
+             break;
+     }
+     return TRUE;
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index 411d045f55705b984b812c299c690f5d16051f0d..43bac810a435bcdb7f07f4d91c8fcf71a3adbdec 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -8,6 +8,7 @@ VER_FILEDESCRIPTION_STR = "Wine Wayland driver"
+ 
+ SOURCES = \
+ 	alpha-modifier-v1.xml \
++	banner-desktop-v1.xml \
+ 	color-management-v1.xml \
+ 	cursor-shape-v1.xml \
+ 	display.c \
+@@ -22,6 +23,7 @@ SOURCES = \
+ 	vulkan.c \
+ 	wayland.c \
+ 	wayland_data_device.c \
++	wayland_edid.c \
+ 	wayland_keyboard.c \
+ 	wayland_output.c \
+ 	wayland_pointer.c \
+diff --git a/dlls/winewayland.drv/banner-desktop-v1.xml b/dlls/winewayland.drv/banner-desktop-v1.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c62b2a2e2e915839752ba1304ae72b23f95716a
+--- /dev/null
++++ b/dlls/winewayland.drv/banner-desktop-v1.xml
+@@ -0,0 +1,65 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="banner_desktop_v1">
++  <copyright>
++    Copyright 2026 The412Banner
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="banner_desktop_v1" version="1">
++    <description summary="Windows virtual desktop layout">
++      Each Wine process is a separate Wayland client, so a Windows virtual
++      desktop can't be built from subsurfaces. Instead the process that owns
++      the desktop window marks one surface as the desktop, and every process
++      reports where its top-level windows sit on that desktop and the global
++      window stacking order. The compositor draws the desktop at the bottom,
++      the windows at the reported positions, and sends pointer and keyboard
++      input to the desktop surface; Wine routes it to the right window.
++    </description>
++
++    <request name="destroy" type="destructor"/>
++
++    <request name="set_desktop">
++      <description summary="mark a surface as the virtual desktop">
++        The surface is drawn at the origin, below every window, and sets the
++        size of the desktop.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"/>
++    </request>
++
++    <request name="set_window">
++      <description summary="place a top-level window on the desktop">
++        Position of the top-left corner of the surface in desktop
++        coordinates, and the window handle used by set_zorder.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"/>
++      <arg name="hwnd" type="uint"/>
++      <arg name="x" type="int"/>
++      <arg name="y" type="int"/>
++    </request>
++
++    <request name="set_zorder">
++      <description summary="report the desktop's window stacking order">
++        Visible top-level window handles as 32-bit values, topmost first.
++      </description>
++      <arg name="hwnds" type="array"/>
++    </request>
++  </interface>
++</protocol>
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index 1d46d64df6f343ce8ea7afa604038753fa094957..160ea128a46b6bb79804960f2fe7e8c700ad42e6 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -26,15 +26,100 @@
+ 
+ #include "ntstatus.h"
+ #include "waylanddrv.h"
++#include "wayland_edid.h"
+ 
+ #include "wine/debug.h"
+ 
+ #include "ntuser.h"
+ 
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
++/* The screen's luminance, from the Bannerlator app (per session). With none of the three
++ * variables set the monitor gets no EDID, as before. */
++static struct wayland_edid_hdr edid_hdr = {-1, -1, -1};
++static BOOL edid_hdr_given;
++/* DXVK_HDR=1: the app switched HDR output on for this session, read exactly as Proton's X11
++ * driver reads it, so both drivers gate Windows advanced colour on the same thing. */
++static BOOL hdr_output_enabled;
++/* The EDID names a real peak luminance, so it describes an HDR10 screen. An SDR screen gets no
++ * EDID from us at all, and must never be able to claim advanced colour. */
++static BOOL edid_hdr_has_peak;
++
++static void edid_hdr_init(void)
++{
++    static const char *names[] =
++    {
++        "BANNER_WAYLAND_HDR_MAX_NITS", "BANNER_WAYLAND_HDR_MAX_AVG_NITS", "BANNER_WAYLAND_HDR_MIN_NITS"
++    };
++    double *values[] = {&edid_hdr.max_nits, &edid_hdr.max_avg_nits, &edid_hdr.min_nits};
++    unsigned char max_code, avg_code, min_code;
++    char said[3][48];
++    const char *env;
++    int i;
++
++    hdr_output_enabled = (env = getenv("DXVK_HDR")) && *env == '1';
++
++    for (i = 0; i < 3; i++)
++    {
++        if (!(env = getenv(names[i]))) continue;
++        if (wayland_edid_parse_nits(env, values[i])) edid_hdr_given = TRUE;
++        else MESSAGE("winewayland: %s=%s is not a number of nits, ignoring it\n", names[i], env);
++    }
++    if (!edid_hdr_given) return;
++
++    max_code = wayland_edid_max_luminance_code(edid_hdr.max_nits);
++    edid_hdr_has_peak = max_code != 0;
++    avg_code = wayland_edid_max_luminance_code(edid_hdr.max_avg_nits);
++    min_code = wayland_edid_min_luminance_code(edid_hdr.min_nits, max_code);
++    if (max_code) snprintf(said[0], sizeof(said[0]), "%.4g (EDID %.1f)", edid_hdr.max_nits,
++                           wayland_edid_max_luminance_value(max_code));
++    else strcpy(said[0], "not given");
++    if (avg_code) snprintf(said[1], sizeof(said[1]), "%.4g (EDID %.1f)", edid_hdr.max_avg_nits,
++                           wayland_edid_max_luminance_value(avg_code));
++    else strcpy(said[1], "not given");
++    if (min_code) snprintf(said[2], sizeof(said[2]), "%.4g (EDID %.4f)", edid_hdr.min_nits,
++                           wayland_edid_min_luminance_value(min_code, max_code));
++    else if (edid_hdr.min_nits >= 0) snprintf(said[2], sizeof(said[2]), "%.4g (EDID: not given%s)",
++                                              edid_hdr.min_nits, max_code ? "" : ", needs a max");
++    else strcpy(said[2], "not given");
++    MESSAGE("winewayland: HDR10 monitor description (EDID) for Windows: max %s, max frame-average %s, "
++            "min %s nits\n", said[0], said[1], said[2]);
++}
++
++static const struct wayland_edid_hdr *get_edid_hdr(void)
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++
++    pthread_once(&once, edid_hdr_init);
++    return edid_hdr_given ? &edid_hdr : NULL;
++}
++
++/* Which process described the screen, and what win32u was handed: once per process, and again
++ * if it changes. win32u serializes display updates, so no lock is needed here. */
++static void report_edid_handoff(const char *output_name, const struct wayland_output_mode *mode,
++                                UINT edid_len, BOOL hdr_enabled)
++{
++    static UINT last_len = ~0u;
++    static int last_width, last_height, last_hdr = -1;
++
++    if (edid_len == last_len && mode->width == last_width && mode->height == last_height &&
++        last_hdr == (int)hdr_enabled) return;
++    last_len = edid_len;
++    last_width = mode->width;
++    last_height = mode->height;
++    last_hdr = hdr_enabled;
++
++    MESSAGE("winewayland: %s (pid %04x) built the screen's EDID for output %s (%dx%d) and hands "
++            "win32u %u bytes, advanced colour %s\n", process_name ? process_name : "?",
++            (UINT)GetCurrentProcessId(), output_name ? output_name : "?", mode->width, mode->height,
++            edid_len, hdr_enabled ? "on (DXVK_HDR=1, HDR10 EDID)" :
++            hdr_output_enabled ? "off (the EDID names no peak luminance)" : "off (DXVK_HDR is not 1)");
++}
++
+ struct output_info
+ {
+     int x, y;
+@@ -208,7 +293,10 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
+                                        void *param, struct output_info *output_info,
+                                        struct output_info *primary)
+ {
++    struct wayland_output_mode *mode = output_info->output->current_mode;
++    const struct wayland_edid_hdr *hdr = get_edid_hdr();
+     struct gdi_monitor monitor = {0};
++    unsigned char edid[WAYLAND_EDID_SIZE];
+ 
+     SetRect(&monitor.rc_monitor, output_info->x, output_info->y,
+             output_info->x + output_info->output->current_mode->width,
+@@ -218,8 +306,22 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
+     /* We don't have a direct way to get the work area in Wayland. */
+     monitor.rc_work = monitor.rc_monitor;
+ 
+-    TRACE("name=%s rc_monitor=rc_work=%s\n",
+-          output_info->output->name, wine_dbgstr_rect(&monitor.rc_monitor));
++    /* An HDR10 screen whose luminance the app handed over: describe it, so DXGI reports its
++     * real peak, frame-average and black level instead of DXVK's stand-in values. */
++    if (hdr)
++    {
++        monitor.edid_len = wayland_edid_build(edid, hdr, mode->width, mode->height, mode->refresh);
++        monitor.edid = edid;
++        /* And tell Windows the screen is in HDR, so a game's own HDR option stops being greyed
++         * out: DisplayConfig reports advanced colour for this monitor. Both halves are needed -
++         * the session's HDR switch is on, and this monitor really is described as HDR10. */
++        monitor.hdr_enabled = hdr_output_enabled && edid_hdr_has_peak;
++        report_edid_handoff(output_info->output->name, mode, monitor.edid_len, monitor.hdr_enabled);
++    }
++
++    TRACE("name=%s rc_monitor=rc_work=%s edid_len=%u hdr_enabled=%d\n",
++          output_info->output->name, wine_dbgstr_rect(&monitor.rc_monitor), monitor.edid_len,
++          monitor.hdr_enabled);
+ 
+     device_manager->add_monitor(&monitor, param);
+ }
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d6945d4c0fe29d2c500c8a191afc7bfc6a..0a17bea69ca1fa2a2ea6d97ccb9ec7add88776cb 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -200,6 +200,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+             wl_registry_bind(registry, id, &wp_cursor_shape_manager_v1_interface,
+                              version < 2 ? version : 2);
+     }
++    else if (strcmp(interface, "banner_desktop_v1") == 0)
++    {
++        process_wayland.banner_desktop_v1 =
++            wl_registry_bind(registry, id, &banner_desktop_v1_interface, 1);
++    }
+     else if (strcmp(interface, "wp_pointer_warp_v1") == 0)
+     {
+         process_wayland.wp_pointer_warp_v1 =
+diff --git a/dlls/winewayland.drv/wayland_edid.c b/dlls/winewayland.drv/wayland_edid.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c749132e5d4d711d1ecdba7aad78b48b77d0083
+--- /dev/null
++++ b/dlls/winewayland.drv/wayland_edid.c
+@@ -0,0 +1,227 @@
++/*
++ * Wayland driver: the monitor description (EDID) given to Windows
++ *
++ * Copyright 2026 The412Banner
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <math.h>
++#include <string.h>
++
++#include "wayland_edid.h"
++
++/* An EDID 1.4 base block with one CTA-861 extension block. Two readers matter: win32u
++ * (sysparams.c get_monitor_info_from_edid: vendor, product, name, preferred mode) and, through the
++ * monitor's "EDID" registry value, DXVK's DXGI (libdisplay-info: the base block's chromaticity and
++ * the CTA Colorimetry and HDR Static Metadata Data Blocks -> DXGI_OUTPUT_DESC1). */
++
++/* "WAY", a PnP vendor id nobody has been assigned. */
++#define EDID_VENDOR ((('W' - '@') << 10) | (('A' - '@') << 5) | ('Y' - '@'))
++#define EDID_PRODUCT 0x0001
++#define EDID_NAME "Wayland"
++
++int wayland_edid_parse_nits(const char *str, double *nits)
++{
++    double value = 0, scale = 1;
++    int digits = 0;
++
++    if (!str) return 0;
++    while (*str == ' ' || *str == '\t') str++;
++    for (; *str >= '0' && *str <= '9'; str++, digits++) value = value * 10 + (*str - '0');
++    if (*str == '.')
++        for (str++; *str >= '0' && *str <= '9'; str++, digits++) value += (*str - '0') * (scale /= 10);
++    while (*str == ' ' || *str == '\t') str++;
++    if (*str || !digits || !(value <= 1e6)) return 0;
++    *nits = value;
++    return 1;
++}
++
++/* CTA-861.3: max = 50 * 2^(code / 32), min = max * (code / 255)^2 / 100, code 0 = not given. */
++double wayland_edid_max_luminance_value(unsigned char code)
++{
++    return code ? 50.0 * pow(2.0, code / 32.0) : 0.0;
++}
++
++double wayland_edid_min_luminance_value(unsigned char code, unsigned char max_code)
++{
++    if (!code || !max_code) return 0.0;
++    return wayland_edid_max_luminance_value(max_code) * (code / 255.0) * (code / 255.0) / 100.0;
++}
++
++unsigned char wayland_edid_max_luminance_code(double nits)
++{
++    double code;
++
++    if (!(nits > 0)) return 0;
++    code = floor(32.0 * log2(nits / 50.0) + 0.5);
++    if (code < 1) return 1; /* 51 nits, the least the coding can say */
++    if (code > 255) return 255;
++    return code;
++}
++
++unsigned char wayland_edid_min_luminance_code(double nits, unsigned char max_code)
++{
++    double code;
++
++    if (!max_code || !(nits > 0)) return 0;
++    code = floor(255.0 * sqrt(nits * 100.0 / wayland_edid_max_luminance_value(max_code)) + 0.5);
++    if (code < 1) return 1; /* a real, tiny black level rather than "not given" */
++    if (code > 255) return 255;
++    return code;
++}
++
++static unsigned int chromaticity(double value)
++{
++    return floor(value * 1024 + 0.5);
++}
++
++/* Display P3 primaries and D65 white: the panel DXVK itself assumes for HDR when it finds no EDID. */
++static void put_chromaticity(unsigned char *base)
++{
++    const unsigned int rx = chromaticity(0.680), ry = chromaticity(0.320);
++    const unsigned int gx = chromaticity(0.265), gy = chromaticity(0.690);
++    const unsigned int bx = chromaticity(0.150), by = chromaticity(0.060);
++    const unsigned int wx = chromaticity(0.3127), wy = chromaticity(0.3290);
++
++    base[25] = ((rx & 3) << 6) | ((ry & 3) << 4) | ((gx & 3) << 2) | (gy & 3);
++    base[26] = ((bx & 3) << 6) | ((by & 3) << 4) | ((wx & 3) << 2) | (wy & 3);
++    base[27] = rx >> 2;
++    base[28] = ry >> 2;
++    base[29] = gx >> 2;
++    base[30] = gy >> 2;
++    base[31] = bx >> 2;
++    base[32] = by >> 2;
++    base[33] = wx >> 2;
++    base[34] = wy >> 2;
++}
++
++/* The preferred mode, with CVT reduced blanking proportions (160 pixels of horizontal blanking,
++ * at least 460 us of vertical blanking). Only the active size matters to Windows. */
++static void put_detailed_timing(unsigned char *desc, int width, int height, int refresh_mhz)
++{
++    const unsigned int h_blank = 160, h_front = 48, h_sync = 32, v_front = 3, v_sync = 5, v_back = 6;
++    unsigned int h_active = width < 1 ? 1 : width > 4095 ? 4095 : width;
++    unsigned int v_active = height < 1 ? 1 : height > 4095 ? 4095 : height;
++    unsigned int v_blank = v_front + v_sync + v_back, clock_code;
++    double refresh = (refresh_mhz > 0 ? refresh_mhz : 60000) / 1000.0, frame = 1.0 / refresh, clock;
++
++    if (frame > 460e-6)
++    {
++        double lines = ceil(460e-6 * v_active / (frame - 460e-6));
++        if (lines > v_blank) v_blank = lines > 4095 ? 4095 : lines;
++    }
++    clock = (double)(h_active + h_blank) * (v_active + v_blank) * refresh / 10000.0; /* 10 kHz units */
++    clock_code = clock < 1 ? 1 : clock > 65535 ? 65535 : floor(clock + 0.5);
++
++    desc[0] = clock_code & 0xff;
++    desc[1] = clock_code >> 8;
++    desc[2] = h_active & 0xff;
++    desc[3] = h_blank & 0xff;
++    desc[4] = ((h_active >> 8) << 4) | (h_blank >> 8);
++    desc[5] = v_active & 0xff;
++    desc[6] = v_blank & 0xff;
++    desc[7] = ((v_active >> 8) << 4) | (v_blank >> 8);
++    desc[8] = h_front & 0xff;
++    desc[9] = h_sync & 0xff;
++    desc[10] = ((v_front & 0xf) << 4) | (v_sync & 0xf);
++    desc[11] = ((h_front >> 8) << 6) | ((h_sync >> 8) << 4) | ((v_front >> 4) << 2) | (v_sync >> 4);
++    /* 12-16: image size unknown, no borders */
++    desc[17] = 0x1e; /* digital separate sync, positive polarities */
++}
++
++static void put_name(unsigned char *desc, const char *name)
++{
++    size_t i, len = strlen(name);
++
++    desc[3] = 0xfc;
++    for (i = 0; i < 13; i++) desc[5 + i] = i < len ? name[i] : i == len ? 0x0a : 0x20;
++}
++
++static void put_checksum(unsigned char *block)
++{
++    unsigned char sum = 0;
++    unsigned int i;
++
++    for (i = 0; i < 127; i++) sum += block[i];
++    block[127] = -sum;
++}
++
++size_t wayland_edid_build(unsigned char edid[WAYLAND_EDID_SIZE], const struct wayland_edid_hdr *hdr,
++                          int width, int height, int refresh_mhz)
++{
++    static const unsigned char header[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
++    unsigned char max_code = wayland_edid_max_luminance_code(hdr->max_nits);
++    unsigned char avg_code = wayland_edid_max_luminance_code(hdr->max_avg_nits);
++    unsigned char min_code = wayland_edid_min_luminance_code(hdr->min_nits, max_code);
++    unsigned char *base = edid, *cta = edid + 128, *block;
++    unsigned int i, count;
++
++    memset(edid, 0, WAYLAND_EDID_SIZE);
++
++    memcpy(base, header, sizeof(header));
++    base[8] = EDID_VENDOR >> 8;
++    base[9] = EDID_VENDOR & 0xff;
++    base[10] = EDID_PRODUCT & 0xff;
++    base[11] = EDID_PRODUCT >> 8;
++    /* 12-16: no serial number, week of manufacture not given */
++    base[17] = 2026 - 1990;
++    base[18] = 1; /* EDID 1.4 */
++    base[19] = 4;
++    base[20] = 0x80 | (3 << 4) | 0x05; /* digital, 10 bits per primary, DisplayPort */
++    /* 21-22: screen size unknown */
++    base[23] = 220 - 100; /* gamma 2.2 */
++    base[24] = 0x02; /* RGB 4:4:4; the preferred timing is the native mode */
++    put_chromaticity(base);
++    /* 35-37: no established timings */
++    for (i = 38; i < 54; i++) base[i] = 0x01; /* no standard timings */
++    put_detailed_timing(base + 54, width, height, refresh_mhz);
++    put_name(base + 72, EDID_NAME);
++    base[90 + 3] = 0x10; /* dummy descriptors */
++    base[108 + 3] = 0x10;
++    base[126] = 1; /* one extension block */
++    put_checksum(base);
++
++    cta[0] = 0x02; /* CTA-861, revision 3 */
++    cta[1] = 0x03;
++    /* cta[3]: RGB only, no audio, no native detailed timings */
++    block = cta + 4;
++    /* Colorimetry Data Block: BT.2020 RGB. */
++    *block++ = (7 << 5) | 3;
++    *block++ = 0x05;
++    *block++ = 0x80;
++    *block++ = 0x00;
++    /* HDR Static Metadata Data Block: traditional SDR gamma and SMPTE ST 2084, Static Metadata
++     * Type 1, then the desired content max luminance, max frame-average luminance and min
++     * luminance; trailing values that were not given are left out, and the min only goes with a max. */
++    count = min_code && max_code ? 3 : avg_code ? 2 : max_code ? 1 : 0;
++    *block++ = (7 << 5) | (3 + count);
++    *block++ = 0x06;
++    *block++ = 0x05;
++    *block++ = 0x01;
++    if (count >= 1) *block++ = max_code;
++    if (count >= 2) *block++ = avg_code;
++    if (count >= 3) *block++ = min_code;
++    cta[2] = block - cta; /* no detailed timings after the data blocks */
++    put_checksum(cta);
++
++    return WAYLAND_EDID_SIZE;
++}
+diff --git a/dlls/winewayland.drv/wayland_edid.h b/dlls/winewayland.drv/wayland_edid.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e06a65b4bf7d09b51fc43a99322496690027eb3
+--- /dev/null
++++ b/dlls/winewayland.drv/wayland_edid.h
+@@ -0,0 +1,54 @@
++/*
++ * Wayland driver: the monitor description (EDID) given to Windows
++ *
++ * Copyright 2026 The412Banner
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WAYLAND_EDID_H
++#define __WINE_WAYLAND_EDID_H
++
++#include <stddef.h>
++
++/* Base block + one CTA-861 extension block. */
++#define WAYLAND_EDID_SIZE 256
++
++/* The screen's luminance as the app measured it, in nits (cd/m2); a negative value means the
++ * app gave none. BANNER_WAYLAND_HDR_MAX_NITS / _MAX_AVG_NITS / _MIN_NITS. */
++struct wayland_edid_hdr
++{
++    double max_nits;
++    double max_avg_nits;
++    double min_nits;
++};
++
++/* A plain decimal number of nits ("1351", "0.05", surrounding blanks allowed); 0 if it is not one. */
++int wayland_edid_parse_nits(const char *str, double *nits);
++
++/* CTA-861.3 luminance coding, as used in the HDR Static Metadata Data Block. A code of 0 means
++ * "not given"; max_code is the desired content max luminance code the minimum is relative to. */
++unsigned char wayland_edid_max_luminance_code(double nits);
++unsigned char wayland_edid_min_luminance_code(double nits, unsigned char max_code);
++double wayland_edid_max_luminance_value(unsigned char code);
++double wayland_edid_min_luminance_value(unsigned char code, unsigned char max_code);
++
++/* Fills edid with a WAYLAND_EDID_SIZE byte EDID 1.4 describing an HDR10-capable screen with the
++ * given luminances (SMPTE ST 2084 and BT.2020 RGB in a CTA-861 extension block) whose preferred
++ * mode is width x height at refresh_mhz. Returns the number of bytes written. */
++size_t wayland_edid_build(unsigned char edid[WAYLAND_EDID_SIZE], const struct wayland_edid_hdr *hdr,
++                          int width, int height, int refresh_mhz);
++
++#endif /* __WINE_WAYLAND_EDID_H */
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 81a8cb2c3d6864a61cb4d4f15cb2b2e2f6a0e357..1305bb1822a322400c11703463cc008b41006a84 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -649,6 +649,9 @@ static BOOL find_xkb_layout_variant(const char *name, const char **layout, const
+ {
+     struct rxkb_layout *iter;
+ 
++    /* No registry (see wayland_keyboard_init): the caller falls back to "us". */
++    if (!rxkb_context) return FALSE;
++
+     for (iter = rxkb_layout_first(rxkb_context); iter; iter = rxkb_layout_next(iter))
+     {
+         const char *desc = rxkb_layout_get_description(iter);
+@@ -945,11 +948,17 @@ void wayland_keyboard_init(struct wl_keyboard *wl_keyboard)
+     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
+     struct xkb_context *xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+ 
++    /* The registry only names layouts for the HKL (find_xkb_layout_variant); the keymap itself
++     * comes from the compositor (xkb_keymap_new_from_string). On the Bannerlator imagefs the
++     * bundled libxkbregistry's default include path is Termux's private xkeyboard-config dir,
++     * unreadable by the app, so parsing the ruleset fails every time; returning here left the
++     * wl_keyboard listener uninstalled and no key ever reached Wine. Go on without a registry. */
+     if (!(rxkb_context = rxkb_context_new(RXKB_CONTEXT_NO_FLAGS))
+             || !rxkb_context_parse_default_ruleset(rxkb_context))
+     {
+-        ERR("Failed to parse default Xkb ruleset\n");
+-        return;
++        WARN("Xkb registry unavailable, layout names default to us\n");
++        if (rxkb_context) rxkb_context_unref(rxkb_context);
++        rxkb_context = NULL;
+     }
+ 
+     if (!xkb_context)
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b213eacc7cb9ea7b98d97ca86a3e6e51d0..f5cb002e59b1e2e80901ca368e839b50adb6b7f1 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -29,6 +29,7 @@
+ #include <wayland-client.h>
+ #include <xkbcommon/xkbcommon.h>
+ #include <xkbcommon/xkbregistry.h>
++#include "banner-desktop-v1-client-protocol.h"
+ #include "cursor-shape-v1-client-protocol.h"
+ #include "pointer-constraints-unstable-v1-client-protocol.h"
+ #include "relative-pointer-unstable-v1-client-protocol.h"
+@@ -184,6 +185,7 @@ struct wayland
+     struct wl_data_device_manager *wl_data_device_manager;
+     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
+     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
++    struct banner_desktop_v1 *banner_desktop_v1;
+     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
+     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
+     struct wp_color_manager_v1 *wp_color_manager_v1;
+@@ -394,6 +396,7 @@ struct wayland_win_data
+     BOOL layered_attribs_set;
+ };
+ 
++BOOL wayland_desktop_mode(void);
+ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+ void wayland_win_data_release(struct wayland_win_data *data);
+ 
+@@ -461,6 +464,7 @@ RGNDATA *get_region_data(HRGN region);
+ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
+ LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
++void WAYLAND_SetDesktopWindow(HWND hwnd);
+ void WAYLAND_DestroyWindow(HWND hwnd);
+ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect);
+ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 275a3907f9290ca4693ede587b7d9961683a0f82..2606e559d0c3ca293f9ad6a53d6ff0d23fc5ada7 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -24,12 +24,21 @@
+ 
+ #include "config.h"
+ 
++#include <dlfcn.h>
++#include <limits.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include "ntstatus.h"
+ 
+ #include "waylanddrv.h"
+ 
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
++
+ char *process_name = NULL;
+ 
+ static const struct user_driver_funcs waylanddrv_funcs =
+@@ -43,6 +52,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
+     .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
+     .pSetCursor = WAYLAND_SetCursor,
+     .pSetCursorPos = WAYLAND_SetCursorPos,
++    .pSetDesktopWindow = WAYLAND_SetDesktopWindow,
+     .pSetLayeredWindowAttributes = WAYLAND_SetLayeredWindowAttributes,
+     .pSetWindowIcons = WAYLAND_SetWindowIcons,
+     .pSetWindowStyle = WAYLAND_SetWindowStyle,
+@@ -87,6 +97,178 @@ static void wayland_init_process_name(void)
+     }
+ }
+ 
++/* Keep a Vulkan driver resident for the life of the process. The Vulkan loader unloads the
++ * driver when a program destroys its last instance, and a later call still reaching into it
++ * then jumps into unmapped code (DiRT Rally 2.0 probes a device, releases it, and spins on
++ * that fault). The library is the manifest's library_path, relative to the manifest's dir.
++ * Keeping the driver resident leaves its globals alive across a winevulkan unload, so
++ * winevulkan pins itself too on a Wayland desktop and the two stay in step
++ * (see dlls/winevulkan/loader.c). */
++static void pin_icd_library(const char *json)
++{
++    char lib[PATH_MAX], buf[4096], *p, *q;
++    const char *slash;
++    size_t n, dir;
++    FILE *f;
++
++    if (!(f = fopen(json, "r"))) return;
++    n = fread(buf, 1, sizeof(buf) - 1, f);
++    fclose(f);
++    buf[n] = 0;
++    if (!(p = strstr(buf, "\"library_path\"")) || !(p = strchr(p + 14, ':')) ||
++        !(p = strchr(p, '"')) || !(q = strchr(++p, '"')))
++    {
++        MESSAGE("winewayland: no library_path in %s, driver not pinned\n", json);
++        return;
++    }
++    *q = 0;
++    slash = p[0] == '/' ? NULL : strrchr(json, '/');
++    dir = slash ? slash - json + 1 : 0;
++    if (dir + strlen(p) >= sizeof(lib)) return;
++    memcpy(lib, json, dir);
++    strcpy(lib + dir, p);
++    if (!dlopen(lib, RTLD_NOW | RTLD_NODELETE))
++        MESSAGE("winewayland: could not pin %s: %s\n", lib, dlerror());
++}
++
++/* <wine>/lib/wine/aarch64-unix/winewayland.so -> <wine>, the installed Proton tree that this
++ * build's bundled drivers and data live under. */
++static BOOL bundled_root(char *wine, size_t size)
++{
++    Dl_info info;
++    char *p;
++    int i;
++
++    if (!dladdr((void *)bundled_root, &info) || !info.dli_fname) return FALSE;
++    if (strlen(info.dli_fname) >= size - 96) return FALSE;
++    strcpy(wine, info.dli_fname);
++    for (i = 0; i < 4; i++)
++    {
++        if (!(p = strrchr(wine, '/'))) return FALSE;
++        *p = 0;
++    }
++    return TRUE;
++}
++
++/* The bundled libxkbregistry / libxkbcommon are Termux builds whose compiled-in xkeyboard-config
++ * root is Termux's private directory, unreadable from the app, so parsing the default ruleset
++ * failed in every container and layouts could only be named "us" (wayland_keyboard.c). This
++ * build ships xkeyboard-config's data under share/X11/xkb; point the libraries at it unless the
++ * environment already chose a root. Must run before the compositor hands us a wl_keyboard. */
++static void use_bundled_xkb(void)
++{
++    static const char rules[] = "/rules/evdev.xml";
++    char wine[PATH_MAX], path[PATH_MAX];
++
++    if (getenv("XKB_CONFIG_ROOT")) return;
++    if (!bundled_root(wine, sizeof(wine))) return;
++    snprintf(path, sizeof(path), "%s/share/X11/xkb%s", wine, rules);
++    if (access(path, R_OK)) return;
++    path[strlen(path) - (sizeof(rules) - 1)] = 0;
++    setenv("XKB_CONFIG_ROOT", path, 1);
++    MESSAGE("winewayland: Xkb config root %s\n", path);
++}
++
++/* Containers on the Bannerlator compositor point VK_ICD_FILENAMES at a wrapper driver that
++ * can only present to X11, and their OpenGL is GLX-only. This build ships Wayland-capable
++ * Turnips and Mesa's EGL + Zink next to Wine, so use those when we're on that compositor.
++ *
++ * Which Vulkan driver the game renders on is the app's call, through the environment:
++ *   BANNER_WAYLAND_VK_ICD=<absolute path>   the ICD manifest of a driver the app manages (an
++ *                                           imported one); taken when it is readable.
++ *   BANNER_WAYLAND_VK_VARIANT=a7xx|a8xx|a8xx-perf|a8xx-gen8|a8xx-smxz|a8xx-white|a8xx-upstream
++ *                                           one of the bundled Turnip variants
++ *                                           (share/vulkan/icd.d/banner_wayland_turnip_<v>.json,
++ *                                           a8xx-perf -> _a8xx_perf, a8xx-gen8 -> _a8xx_gen8,
++ *                                           a8xx-smxz -> _a8xx_smxz, a8xx-white -> _a8xx_white,
++ *                                           a8xx-upstream -> _a8xx_upstream).
++ *   neither                                 the plain bundled Turnip (banner_wayland_turnip.json).
++ * A value that cannot be honoured is reported (ERR) and falls through to the next line. Every
++ * outcome is logged as "winewayland: Vulkan driver <manifest>", the app greps for that. */
++static void use_bundled_drivers(void)
++{
++    static const char icd_base[] = "/share/vulkan/icd.d/banner_wayland_turnip";
++    static const char egl[] = "/lib/libEGL.so.1";
++    char wine[PATH_MAX], path[PATH_MAX], icd[PATH_MAX];
++    const char *env;
++    BOOL app_selected = FALSE;
++
++    if (!bundled_root(wine, sizeof(wine))) return;
++
++    icd[0] = 0;
++    if ((env = getenv("BANNER_WAYLAND_VK_ICD")) && *env)
++    {
++        if (env[0] == '/' && strlen(env) < sizeof(icd) && !access(env, R_OK))
++        {
++            strcpy(icd, env);
++            app_selected = TRUE;
++        }
++        else ERR("winewayland: BANNER_WAYLAND_VK_ICD=%s is not a readable absolute path, ignoring it\n", env);
++    }
++    if (!icd[0] && (env = getenv("BANNER_WAYLAND_VK_VARIANT")) && *env)
++    {
++        const char *suffix = !strcmp(env, "a7xx") ? "_a7xx" :
++                             !strcmp(env, "a8xx") ? "_a8xx" :
++                             !strcmp(env, "a8xx-perf") ? "_a8xx_perf" :
++                             !strcmp(env, "a8xx-gen8") ? "_a8xx_gen8" :
++                             !strcmp(env, "a8xx-smxz") ? "_a8xx_smxz" :
++                             !strcmp(env, "a8xx-white") ? "_a8xx_white" :
++                             !strcmp(env, "a8xx-upstream") ? "_a8xx_upstream" : NULL;
++        if (suffix)
++        {
++            snprintf(path, sizeof(path), "%s%s%s.json", wine, icd_base, suffix);
++            if (!access(path, R_OK)) strcpy(icd, path);
++            else ERR("winewayland: bundled Vulkan driver variant %s is missing (%s), using the plain one\n", env, path);
++        }
++        else if (strcmp(env, "plain"))
++            ERR("winewayland: unknown BANNER_WAYLAND_VK_VARIANT=%s, using the plain driver\n", env);
++    }
++    if (!icd[0])
++    {
++        snprintf(path, sizeof(path), "%s%s.json", wine, icd_base);
++        if (!access(path, R_OK)) strcpy(icd, path);
++    }
++
++    if (icd[0])
++    {
++        setenv("VK_ICD_FILENAMES", icd, 1);
++        if (app_selected) ERR("winewayland: Vulkan driver %s (app-selected)\n", icd);
++        else MESSAGE("winewayland: Vulkan driver %s\n", icd);
++        pin_icd_library(icd);
++    }
++
++    /* OpenGL through EGL on Zink. On by default: Wine's builtin opengl32 and ddraw have nowhere
++     * else to go, so native GL and DirectDraw titles are unavailable without it.
++     * No fps number belongs here. This comment used to cite "the AIO Graphics Test runs OpenGL at
++     * ~230 fps" as proof the path worked; that test presents every one of its backends - its
++     * OpenGL one included - through a Vulkan swapchain (its queues are all {mesa vk ...}, never a
++     * {mesa egl ...}), so it never touched EGL at all. What this path actually did until the
++     * versionCode 7 layer was put every Zink display on Mesa's software Wayland backend, which
++     * this gallium build has no rasteriser for (zink only, no LLVM): a native GL window committed
++     * never-written buffers and came out solid black, with no GPU frame reaching the compositor.
++     * The layer's Mesa now takes EGL's Wayland DRM path, where it reads the compositor's dma-buf
++     * feedback for a render node and runs on zink + kopper: GL renders on the Turnip below and
++     * presents through its Vulkan WSI, like every other game.
++     * BANNER_WAYLAND_GL=0 turns it off. win32u's startup GPU probe stays skipped (below); that probe
++     * in the desktop process used to deadlock every other process opening a display DC. */
++    strcpy(path, wine);
++    strcat(path, egl);
++    if (!access(path, R_OK) && (!(env = getenv("BANNER_WAYLAND_GL")) || atoi(env)))
++    {
++        setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
++        /* NOT LIBGL_ALWAYS_SOFTWARE: that makes Zink demand a CPU Vulkan device, of which there is
++         * none here - the game dies with "No matching GL pixel format available". The bundled Mesa
++         * needs no such push: MESA_LOADER_DRIVER_OVERRIDE alone puts it on zink + kopper through
++         * EGL's Wayland DRM path. */
++        setenv("WINE_USE_EGL", "1", 1);
++        /* win32u's display-cache update would now build a Zink context in every process, and
++         * in the desktop owner that stalls everyone else's display DC. Vulkan already reports
++         * the GPU, so let OpenGL initialise on first real use instead (win32u/sysparams.c). */
++        setenv("WINE_SKIP_OPENGL_GPU_PROBE", "1", 1);
++        MESSAGE("winewayland: OpenGL through %s (Zink)\n", path);
++    }
++}
++
+ static NTSTATUS waylanddrv_unix_init(void *arg)
+ {
+     /* Set the user driver functions now so that they are available during
+@@ -94,9 +276,12 @@ static NTSTATUS waylanddrv_unix_init(void *arg)
+     __wine_set_user_driver(&waylanddrv_funcs, WINE_GDI_DRIVER_VERSION);
+ 
+     wayland_init_process_name();
++    use_bundled_xkb();
+ 
+     if (!wayland_process_init()) goto err;
+ 
++    if (process_wayland.banner_desktop_v1) use_bundled_drivers();
++
+     return 0;
+ 
+ err:
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd341471428cf53 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -32,6 +32,7 @@
+ #include "waylanddrv.h"
+ 
+ #include "wine/debug.h"
++#include "wine/server.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
+@@ -132,6 +133,36 @@ void wayland_win_data_release(struct wayland_win_data *data)
+     pthread_mutex_unlock(&win_data_mutex);
+ }
+ 
++/* -1 until checked, then sticky once a virtual desktop is seen: helper threads can sit
++ * on the process's non-virtual startup desktop (explorer's clipboard thread does) and
++ * must not switch the whole process back to rootless mode. */
++static int virtual_desktop_state = -1;
++
++static BOOL is_virtual_desktop(void)
++{
++    USEROBJECTFLAGS flags = {0};
++    HANDLE desktop = NtUserGetThreadDesktop(GetCurrentThreadId());
++
++    if (!desktop || !NtUserGetObjectInformation(desktop, UOI_FLAGS, &flags, sizeof(flags), NULL))
++        return FALSE;
++    return !!(flags.dwFlags & DF_WINE_VIRTUAL_DESKTOP);
++}
++
++/***********************************************************************
++ *           wayland_desktop_mode
++ *
++ * Whether windows live on a Windows virtual desktop laid out by the
++ * compositor (banner_desktop_v1), like winex11's virtual desktop mode.
++ * In this mode Win32 owns all window geometry and stacking; the compositor
++ * only places surfaces where we report them.
++ */
++BOOL wayland_desktop_mode(void)
++{
++    if (!process_wayland.banner_desktop_v1) return FALSE;
++    if (virtual_desktop_state != 1) virtual_desktop_state = is_virtual_desktop();
++    return virtual_desktop_state == 1;
++}
++
+ static void wayland_win_data_get_config(struct wayland_win_data *data,
+                                         struct wayland_window_config *conf)
+ {
+@@ -158,6 +189,10 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
+         window_state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+     }
+ 
++    /* On the virtual desktop maximized and fullscreen are plain Win32 window
++     * sizes; don't negotiate them with the compositor. */
++    if (wayland_desktop_mode()) window_state = 0;
++
+     conf->resizeable = data->resizeable;
+     conf->state = window_state;
+     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
+@@ -364,6 +399,208 @@ static inline HWND get_active_window(void)
+     return NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) ? info.hwndActive : 0;
+ }
+ 
++/***********************************************************************
++ *           wayland_desktop_report_window
++ *
++ * Tell the compositor where a top-level window sits on the virtual desktop.
++ */
++static void wayland_desktop_report_window(struct wayland_win_data *data)
++{
++    struct wayland_surface *surface = data->wayland_surface;
++
++    if (!surface || surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL || !surface->xdg_toplevel)
++        return;
++
++    TRACE("hwnd=%p pos=%d,%d\n", data->hwnd, (int)data->rects.window.left, (int)data->rects.window.top);
++    banner_desktop_v1_set_window(process_wayland.banner_desktop_v1, surface->wl_surface,
++                                 HandleToUlong(data->hwnd),
++                                 data->rects.window.left, data->rects.window.top);
++    wl_display_flush(process_wayland.wl_display);
++}
++
++/***********************************************************************
++ *           wayland_desktop_report_zorder
++ *
++ * Send the stacking order of every visible top-level window on the desktop.
++ * The list comes from the server, so any process can report it for all.
++ */
++static void wayland_desktop_report_zorder(void)
++{
++    struct wl_array hwnds;
++    uint32_t *entry;
++    HWND *list;
++    UINT i;
++
++    if (!(list = build_hwnd_list())) return;
++
++    wl_array_init(&hwnds);
++    for (i = 0; list[i] != HWND_BOTTOM; i++)
++    {
++        if (!NtUserIsWindowVisible(list[i])) continue;
++        if ((entry = wl_array_add(&hwnds, sizeof(*entry)))) *entry = HandleToUlong(list[i]);
++    }
++    free(list);
++
++    banner_desktop_v1_set_zorder(process_wayland.banner_desktop_v1, &hwnds);
++    wl_array_release(&hwnds);
++    wl_display_flush(process_wayland.wl_display);
++}
++
++/* Fill the desktop surface; the wallpaper is drawn by user32, which the
++ * unix side can't reach, so use the desktop colour. */
++static void wayland_desktop_fill(struct wayland_shm_buffer *shm_buffer)
++{
++    COLORREF color = NtUserGetSysColor(COLOR_BACKGROUND);
++    uint32_t pixel = 0xff000000 | (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
++    uint32_t *pixels = shm_buffer->map_data;
++    size_t i, count = (size_t)shm_buffer->width * shm_buffer->height;
++
++    for (i = 0; i < count; i++) pixels[i] = pixel;
++}
++
++/***********************************************************************
++ *           wayland_desktop_init
++ *
++ * Give the desktop window a surface in the process that owns it and mark it
++ * as the virtual desktop. Pointer and keyboard input arrive on this surface
++ * in desktop coordinates, and the server routes them to the window under
++ * the pointer (or the focus window) in whichever process owns it.
++ */
++static void wayland_desktop_init(HWND hwnd)
++{
++    RECT rect = NtUserGetVirtualScreenRect(MDT_DEFAULT);
++    int width = rect.right - rect.left, height = rect.bottom - rect.top;
++    struct wayland_shm_buffer *shm_buffer;
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++
++    if (width <= 0 || height <= 0) return;
++
++    /* Only winex11 initializes the desktop rect; mirror X11DRV_SetDesktopWindow
++     * so window coordinates and hit testing match the X11 virtual desktop. */
++    SERVER_START_REQ(get_window_rectangles)
++    {
++        req->handle = wine_server_user_handle(hwnd);
++        req->relative = COORDS_CLIENT;
++        if (!wine_server_call(req) && !reply->window.right && !reply->window.bottom)
++            width = -width;  /* not initialized yet */
++    }
++    SERVER_END_REQ;
++
++    if (width < 0)
++    {
++        width = -width;
++        SERVER_START_REQ(set_window_pos)
++        {
++            req->handle    = wine_server_user_handle(hwnd);
++            req->previous  = 0;
++            req->swp_flags = SWP_NOZORDER;
++            req->window    = wine_server_rectangle(rect);
++            req->client    = req->window;
++            wine_server_call(req);
++        }
++        SERVER_END_REQ;
++    }
++
++    if (!(shm_buffer = wayland_shm_buffer_create(width, height, WL_SHM_FORMAT_XRGB8888))) return;
++    wayland_desktop_fill(shm_buffer);
++
++    if (!(data = calloc(1, sizeof(*data))))
++    {
++        wayland_shm_buffer_unref(shm_buffer);
++        return;
++    }
++    data->hwnd = hwnd;
++    data->rects.window = data->rects.client = data->rects.visible = rect;
++
++    pthread_mutex_lock(&win_data_mutex);
++    if (rb_get(&win_data_rb, hwnd) || !(surface = wayland_surface_create(hwnd)))
++    {
++        pthread_mutex_unlock(&win_data_mutex);
++        wayland_shm_buffer_unref(shm_buffer);
++        free(data);
++        return;
++    }
++    rb_put(&win_data_rb, hwnd, &data->entry);
++
++    surface->window.rect = rect;
++    surface->window.visible = TRUE;
++    surface->window.managed = FALSE;
++    data->wayland_surface = surface;
++    data->window_contents = shm_buffer;
++
++    banner_desktop_v1_set_desktop(process_wayland.banner_desktop_v1, surface->wl_surface);
++    shm_buffer->busy = TRUE;
++    wl_surface_attach(surface->wl_surface, shm_buffer->wl_buffer, 0, 0);
++    wl_surface_damage_buffer(surface->wl_surface, 0, 0, width, height);
++    wl_surface_commit(surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++
++    pthread_mutex_unlock(&win_data_mutex);
++
++    MESSAGE("winewayland: virtual desktop %p %s on the compositor\n", hwnd, wine_dbgstr_rect(&rect));
++}
++
++/***********************************************************************
++ *           wayland_desktop_resize
++ *
++ * Follow the desktop window: explorer applies the requested desktop size
++ * only after creating the window, and display changes resize it later.
++ */
++static void wayland_desktop_resize(HWND hwnd, const RECT *rect)
++{
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    struct wayland_shm_buffer *shm_buffer, *old;
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++
++    if (width <= 0 || height <= 0) return;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (!(surface = data->wayland_surface) ||
++        (EqualRect(&data->rects.window, rect) && data->window_contents))
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++    if (!(shm_buffer = wayland_shm_buffer_create(width, height, WL_SHM_FORMAT_XRGB8888)))
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++    wayland_desktop_fill(shm_buffer);
++
++    data->rects.window = data->rects.client = data->rects.visible = *rect;
++    surface->window.rect = *rect;
++    old = data->window_contents;
++    data->window_contents = shm_buffer;
++
++    shm_buffer->busy = TRUE;
++    wl_surface_attach(surface->wl_surface, shm_buffer->wl_buffer, 0, 0);
++    wl_surface_damage_buffer(surface->wl_surface, 0, 0, width, height);
++    wl_surface_commit(surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++    wayland_win_data_release(data);
++
++    if (old) wayland_shm_buffer_unref(old);
++    MESSAGE("winewayland: virtual desktop resized to %dx%d\n", width, height);
++}
++
++/***********************************************************************
++ *           WAYLAND_SetDesktopWindow
++ */
++void WAYLAND_SetDesktopWindow(HWND hwnd)
++{
++    DWORD pid;
++
++    /* Check this thread's own desktop, not the process-wide answer. */
++    if (!process_wayland.banner_desktop_v1 || !is_virtual_desktop()) return;
++    virtual_desktop_state = 1;
++    /* Only the process that owns the desktop window provides its surface. */
++    if (!NtUserGetWindowThread(hwnd, &pid) || pid != GetCurrentProcessId()) return;
++
++    wayland_desktop_init(hwnd);
++}
++
+ /***********************************************************************
+  *		is_window_managed
+  *
+@@ -428,6 +665,7 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+     return TRUE;
+ }
+ 
++
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
+@@ -438,13 +676,24 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_surface *owner_surface;
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    BOOL desktop_mode = wayland_desktop_mode(), report_zorder = FALSE, keep_toplevel = FALSE;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
++    /* The desktop surface is ours; its window has no Win32 surface, only a size. */
++    if (desktop_mode && hwnd == NtUserGetDesktopWindow())
++    {
++        wayland_desktop_resize(hwnd, &new_rects->window);
++        return;
++    }
++
+     /* Get the managed state with win_data unlocked, as is_window_managed
+      * may need to query win_data information about other HWNDs and thus
+-     * acquire the lock itself internally. */
+-    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface) owner = owner_hint;
++     * acquire the lock itself internally. On the virtual desktop even
++     * unmanaged popups are placed and stacked as top-level windows, since a
++     * subsurface of their owner can't rise above other processes' windows. */
++    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface && !desktop_mode)
++        owner = owner_hint;
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+@@ -455,7 +704,14 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
+     data->managed = managed;
+ 
+-    if (!surface)
++    /* A window drawn only through Vulkan or OpenGL may have no window surface. On the virtual
++     * desktop it still needs a placed toplevel for that client surface to live in, or its
++     * frames never show. */
++    if (!surface && desktop_mode && data->client_surface && owner == hwnd &&
++        NtUserIsWindowVisible(hwnd))
++        keep_toplevel = TRUE;
++
++    if (!surface && !keep_toplevel)
+     {
+         if (data->wayland_surface)
+         {
+@@ -463,13 +719,30 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+             data->wayland_surface = NULL;
+         }
+     }
+-    else if (wayland_win_data_create_wayland_surface(data, owner_surface))
++    else
+     {
+-        wayland_win_data_update_wayland_state(data);
++        struct wayland_surface *old_surface = data->wayland_surface;
++        enum wayland_surface_role old_role = old_surface ? old_surface->role : WAYLAND_SURFACE_ROLE_NONE;
++
++        if (wayland_win_data_create_wayland_surface(data, owner_surface))
++        {
++            wayland_win_data_update_wayland_state(data);
++            if (desktop_mode)
++            {
++                wayland_desktop_report_window(data);
++                /* A new top-level needs a place in the compositor's stack. */
++                report_zorder = data->wayland_surface != old_surface ||
++                                data->wayland_surface->role != old_role;
++            }
++        }
+     }
+ 
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
++
++    if (desktop_mode && (report_zorder || !(swp_flags & SWP_NOZORDER) ||
++                         (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))))
++        wayland_desktop_report_zorder();
+ }
+ 
+ static void wayland_configure_window(HWND hwnd)
+@@ -509,6 +782,16 @@ static void wayland_configure_window(HWND hwnd)
+     surface->processing = surface->requested;
+     memset(&surface->requested, 0, sizeof(surface->requested));
+ 
++    if (wayland_desktop_mode())
++    {
++        /* Win32 owns window geometry on the virtual desktop: acknowledge the
++         * configure without resizing, restyling or re-stacking the window. */
++        surface->processing.processed = TRUE;
++        wayland_win_data_release(data);
++        ensure_window_surface_contents(hwnd);
++        return;
++    }
++
+     state = surface->processing.state;
+     /* Ignore size hints if we don't have a state that requires strict
+      * size adherence, in order to avoid spurious resizes. */
+@@ -755,6 +1038,10 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+     TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
+           (long)command, hwnd, (long)wparam, lparam);
+ 
++    /* On the virtual desktop the default Win32 move/size loop moves windows,
++     * exactly as with winex11's virtual desktop. */
++    if (wayland_desktop_mode()) return -1;
++
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+     if (process_wayland.pointer.focused_hwnd == hwnd)
+         button_serial = process_wayland.pointer.button_serial;
+@@ -813,7 +1100,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+     RECT rect = new_client->client.monitor_rect;
+     struct wayland_client_surface *old_client;
+     struct wayland_win_data *data;
+-    BOOL visible = FALSE;
++    BOOL visible = FALSE, desktop_mode = wayland_desktop_mode(), placed = FALSE;
+ 
+     /* ownership is shared with the callers, the last caller to release
+      * its reference will also destroy it and clear our pointer. */
+@@ -827,6 +1114,15 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ 
+         if ((data->client_surface = new_client))
+         {
++            /* On the virtual desktop a top-level window drawn only through the new client
++             * surface may have no surface of its own yet; give it one to live in. */
++            if (desktop_mode && toplevel == hwnd && !data->wayland_surface && visible &&
++                wayland_win_data_create_wayland_surface(data, NULL))
++            {
++                wayland_win_data_update_wayland_state(data);
++                wayland_desktop_report_window(data);
++                placed = TRUE;
++            }
+             if (toplevel && visible)
+                 wayland_client_surface_attach(new_client, toplevel, &rect);
+             else
+@@ -835,6 +1131,8 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+     }
+ 
+     wayland_win_data_release(data);
++
++    if (placed) wayland_desktop_report_zorder();
+ }
+ 
+ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
+@@ -875,6 +1173,7 @@ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd)
+ {
+     struct wayland_shm_buffer *shm_buffer;
+     struct wayland_win_data *data;
++    BOOL desktop_mode = wayland_desktop_mode(), placed = FALSE;
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return NULL;
+     if ((shm_buffer = data->window_contents)) wayland_shm_buffer_ref(shm_buffer);
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index 019e35e105f86660fda2539f0ebb77607a8dd52d..dcf443949a8f02f0a4159224d9647ba023523de8 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -43,7 +43,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+ #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
+ #define DESKTOP_ALL_ACCESS 0x01ff
+ 
+-static const WCHAR default_driver[] = L"mac,x11,wayland";
++static const WCHAR default_driver[] = L"wayland,x11";
+ 
+ static BOOL using_root = TRUE;
+ 
+diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
+index 185414417c90807d50ecdb0b7a545e866ae342d6..f732c9137f990001670e5d356c4f2184ea5d6eba 100644
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -393,7 +393,16 @@ static void make_explorer_window(parameters_struct *params)
+     CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER,
+             &IID_IShellWindows, (void **)&sw);
+ 
+-    if (params->root[0])
++    if (params->root[0] == ':' && params->root[1] == ':')
++    {
++        /* a shell namespace name like "::{CLSID}\::{CLSID}" (what ShellExecute passes for the
++         * Control Panel or My Computer) is not a file path: GetFullPathName would read it as a
++         * path relative to a drive ':' ("::\{CLSID}...") that the shell can no longer parse */
++        size = wcslen(params->root) + 1;
++        path = malloc( size * sizeof(WCHAR) );
++        memcpy( path, params->root, size * sizeof(WCHAR) );
++    }
++    else if (params->root[0])
+     {
+         size = GetFullPathNameW(params->root, 0, NULL, NULL);
+         path = malloc( size * sizeof(WCHAR) );
