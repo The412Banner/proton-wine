@@ -277,6 +277,11 @@ do
       "w12/dlls_ntdll_sync.c_i386_lost_wake.patch"
       "w12/dlls_ntdll_unix_sync_c_sleep0_yield_throttle.patch"
       "w12/dlls_ntdll_unix_sync.c_sleep0_work_reset.patch"
+      "p141/programs_explorer_desktop.c_icon_selection.patch"
+      "p141/programs_explorer_win10_theme.patch"
+      "p141/dlls_win32u_defwnd.c_win10_frames.patch"
+      "p141/dlls_shell32_control.c_window_background.patch"
+      "w12/dlls_ntdll_unix_sync.c_sleep0_reset_placement.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's

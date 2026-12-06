@@ -1,5 +1,17 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 12:12 EST — build 7: + DirectAudio, XP + Windows 10 desktop (wine-12-rc1)
+- Build 6 (run 47676654664) failed to compile: the Sleep(0) throttle hunk landed (fuzz 3) inside NtDelayExecution's
+  else-if chain; fixed by w12/dlls_ntdll_unix_sync.c_sleep0_reset_placement (one reset before the non-alertable sleeps).
+- DirectAudio v1.4.1 as submodule dlls/winedirectaudio.drv + configure.ac (AAudio, WINE_MMDEVAPI_SYSTEM_THREADS:
+  Wine 12 mmdevapi has main_loop_start/stop) — v19 pins 1.3.2, which predates the system-thread ABI. Opt-in like v19.
+- XP desktop + in-tree Windows 10 theme: the 26 theme commits of proton_11.14.1-DroidDeck cherry-picked (-x) in
+  order (conflicts: systray.c WM_MEASUREITEM kept + XP cases; wine.inf.in aero (Wine 12's renamed light) +
+  winexp; configure.ac win10.msstyles without win32k.sys; overlay patch files and build-step lines dropped);
+  explorer falls back to aero.msstyles. Backup ref refs/backup/20261206/wine-12-rc1-before-themes (e96f74ef).
+- v19 Windows 10 patches on top: desktop icon selection, explorer win10 theme (Windows 10 default), win32u win10
+  frames, Control Panel background. 80 patches, all apply in order on the themed base.
+
 ## 2026-12-06 12:02 EST — build 6: v19 feature set part 1: esync fixed, userspace ntsync, sync fixes, quick fixes (wine-12-rc1)
 - User: Wine 12 must have esync + ntsync like Proton and the v19 feature set ("debug stripped, arihany fixes, randr,
   winemaxdll, esync, ntsync user space, unixlibs, directaudio, win10 theme and xp"); "do them all until finished".

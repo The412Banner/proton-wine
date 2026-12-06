@@ -1,8 +1,8 @@
 diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
-index ce70c5dd79d..644445adb9b 100644
+index b3b54fdef8e..c9c1047f93d 100644
 --- a/programs/explorer/desktop.c
 +++ b/programs/explorer/desktop.c
-@@ -1261,6 +1261,16 @@ void manage_desktop( WCHAR *arg )
+@@ -1280,6 +1280,16 @@ void manage_desktop( WCHAR *arg )
          }
          SetThreadDesktop( desktop );
      }

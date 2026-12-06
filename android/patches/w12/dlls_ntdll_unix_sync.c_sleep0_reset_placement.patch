@@ -1,0 +1,22 @@
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 82724308bf1..b3061a42462 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2991,6 +2991,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+         return status;
+     }
+ 
++    sleep0_reset( timeout );  /* a real sleep ends a Sleep(0) run */
++
+     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
+     {
+         for (;;) select( 0, NULL, NULL, NULL, NULL );
+@@ -3000,8 +3002,6 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+         return NtYieldExecution();
+     }
+     else if (timeout->QuadPart < 0)
+-        sleep0_reset( timeout );
+-
+     {
+         struct timespec ts, rem;
+         timeout_t diff = -timeout->QuadPart;

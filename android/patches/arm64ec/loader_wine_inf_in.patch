@@ -1,5 +1,5 @@
 diff --git a/loader/wine.inf.in b/loader/wine.inf.in
-index 3ca8f7b6adc..32ab3e452fc 100644
+index 026d78e088b..5f258afe86d 100644
 --- a/loader/wine.inf.in
 +++ b/loader/wine.inf.in
 @@ -401,9 +401,9 @@ HKLM,%CurrentVersion%,"ProgramFilesDir (x86)",,"%16426%"

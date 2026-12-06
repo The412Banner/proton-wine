@@ -1,0 +1,693 @@
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index 49fcf3e3011..7e71351b5b0 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -1640,9 +1640,77 @@ static const struct xp_frame_colors xp_frame_schemes[6][2] =
+ 
+ #define XP_FRAME_SCHEMES  3  /* the ones picked in the registry, each has a dark twin */
+ 
++/*
++ * Windows 10 style frames (HKCU\Software\Wine\Explorer\Taskbar: Style "win10"): a flat title bar,
++ * dark grey ("Dark", on by default) or white, a one pixel border in the accent color ("Accent",
++ * dark grey by default) and flat caption buttons. Same sizes as the other frames.
++ */
++#define WIN10_DEFAULT_ACCENT RGB(0x33,0x33,0x33)
++static const struct xp_stop win10_light_caption[] = { { 0, RGB(0xff,0xff,0xff) }, { 100, RGB(0xff,0xff,0xff) } };
++static const struct xp_stop win10_dark_caption[] = { { 0, RGB(0x20,0x20,0x20) }, { 100, RGB(0x20,0x20,0x20) } };
++static const struct xp_stop win10_dark_caption_inactive[] = { { 0, RGB(0x2b,0x2b,0x2b) }, { 100, RGB(0x2b,0x2b,0x2b) } };
++
++#define WIN10_FRAME( caption, back, border, text ) \
++    { caption, ARRAY_SIZE(caption), { border, back, back }, { border, back, back }, back, \
++      text, CLR_INVALID, back, back, back, text }
++#define WIN10_LIGHT( accent ) \
++    { WIN10_FRAME( win10_light_caption, RGB(0xff,0xff,0xff), accent, RGB(0x00,0x00,0x00) ), \
++      WIN10_FRAME( win10_light_caption, RGB(0xff,0xff,0xff), RGB(0xaa,0xaa,0xaa), RGB(0x6d,0x6d,0x6d) ) }
++#define WIN10_DARK( accent ) \
++    { WIN10_FRAME( win10_dark_caption, RGB(0x20,0x20,0x20), accent, RGB(0xff,0xff,0xff) ), \
++      WIN10_FRAME( win10_dark_caption_inactive, RGB(0x2b,0x2b,0x2b), RGB(0x44,0x44,0x44), RGB(0xb4,0xb4,0xb4) ) }
++
++/* light and dark, active and inactive; the active border takes the accent color when it is read */
++static struct xp_frame_colors win10_frames[2][2] =
++{
++    WIN10_LIGHT( WIN10_DEFAULT_ACCENT ), WIN10_DARK( WIN10_DEFAULT_ACCENT ),
++};
++
++static BOOL is_win10_frame( const struct xp_frame_colors *colors )
++{
++    return colors >= &win10_frames[0][0] && colors < &win10_frames[0][0] + 4;
++}
++
+ static UINT xp_frame_scheme = ~0u;  /* ~0u: plain Wine frames */
++static BOOL xp_frame_win10;         /* the Windows 10 style frames */
++static BOOL xp_frame_win10_dark = TRUE;
++
++/* the Windows 10 style caption button under the pointer (HTMINBUTTON, HTMAXBUTTON or HTCLOSE) */
++static HWND win10_hot_hwnd;
++static UINT win10_hot_ht;
++
++static BOOL win10_is_hot( HWND hwnd, UINT ht )
++{
++    return hwnd && hwnd == win10_hot_hwnd && ht == win10_hot_ht;
++}
++
++static const struct xp_frame_colors *get_xp_window_colors( HWND hwnd, DWORD style, DWORD ex_style );
++
++/* the caption buttons are 46 x 30 on Windows 10: as wide as one and a half caption heights.
++ * Returns the width of the close button and of the other two; the classic sizes otherwise. */
++static BOOL caption_button_widths( HWND hwnd, DWORD style, DWORD ex_style, int *close_w, int *button_w )
++{
++    const struct xp_frame_colors *colors;
++
++    if (!(ex_style & WS_EX_TOOLWINDOW) && (colors = get_xp_window_colors( hwnd, style, ex_style )) &&
++        is_win10_frame( colors ))
++    {
++        *close_w = *button_w = muldiv( get_system_metrics( SM_CYCAPTION ), 46, 30 );
++        return TRUE;
++    }
++    *close_w = get_system_metrics( SM_CYCAPTION );
++    *button_w = get_system_metrics( SM_CXSIZE );
++    return FALSE;
++}
+ 
+ /* the settings are read again at most once a second, so a change reaches every process */
++/* WINE_TASKBAR_STYLE value, any case, against a lower case name */
++static BOOL style_is( const char *value, const char *name )
++{
++    while (*value && *name && (*value | 0x20) == *name) { value++; name++; }
++    return !*value && !*name;
++}
++
+ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
+ {
+     static DWORD last_check;
+@@ -1652,10 +1720,13 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
+     if (!last_check || now - last_check > 1000)
+     {
+         static const WCHAR classicW[] = {'c','l','a','s','s','i','c',0};
++        static const WCHAR win10W[] = {'w','i','n','1','0',0};
+         char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[64] )];
+         KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
+-        const char *env = getenv( "WINE_XP_FRAMES" );
++        const char *env = getenv( "WINE_XP_FRAMES" ), *style_env = getenv( "WINE_TASKBAR_STYLE" );
+         UINT scheme = ~0u, frames = 1;
++        COLORREF accent = WIN10_DEFAULT_ACCENT;
++        BOOL win10 = TRUE, dark = TRUE;  /* the Windows 10 style unless XP or Classic was picked */
+         HKEY hkey;
+ 
+         if ((hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Taskbar" )))
+@@ -1663,27 +1734,70 @@ static const struct xp_frame_colors *get_xp_frame_colors( BOOL active )
+             if (query_reg_ascii_value( hkey, "Frames", info, sizeof(buffer) ) == sizeof(DWORD) &&
+                 info->Type == REG_DWORD)
+                 frames = *(DWORD *)info->Data;
+-            if (frames && query_reg_ascii_value( hkey, "Style", info, sizeof(buffer) ) &&
+-                info->Type == REG_SZ && !wcsicmp( (const WCHAR *)info->Data, classicW ))
+-                frames = 0;
++            if (frames && query_reg_ascii_value( hkey, "Style", info, sizeof(buffer) ) && info->Type == REG_SZ)
++            {
++                if (!wcsicmp( (const WCHAR *)info->Data, classicW )) frames = 0;
++                else win10 = !wcsicmp( (const WCHAR *)info->Data, win10W );
++            }
+             if (query_reg_ascii_value( hkey, "Scheme", info, sizeof(buffer) ) == sizeof(DWORD) &&
+                 info->Type == REG_DWORD && *(DWORD *)info->Data < XP_FRAME_SCHEMES)
+                 scheme = *(DWORD *)info->Data;
++            if (win10 && query_reg_ascii_value( hkey, "Accent", info, sizeof(buffer) ) == sizeof(DWORD) &&
++                info->Type == REG_DWORD)
++                accent = *(DWORD *)info->Data & 0xffffff;
++            if (win10 && query_reg_ascii_value( hkey, "Dark", info, sizeof(buffer) ) == sizeof(DWORD) &&
++                info->Type == REG_DWORD)
++                dark = *(DWORD *)info->Data != 0;
+             NtClose( hkey );
+         }
++        /* the same switch as explorer's taskbar: classic, xp or win10 */
++        if (style_env && style_is( style_env, "classic" )) frames = 0;
++        else if (style_env && *style_env) win10 = style_is( style_env, "win10" );
+         if (env) frames = atoi( env );
+         xp_frame_scheme = !frames ? ~0u : scheme == ~0u ? 0 : scheme;
++        xp_frame_win10 = win10;
++        xp_frame_win10_dark = dark;
++        win10_frames[0][0].outer[0] = win10_frames[0][0].shade[0] = accent;
++        win10_frames[1][0].outer[0] = win10_frames[1][0].shade[0] = accent;
+         last_check = now ? now : 1;
+     }
+     if (xp_frame_scheme >= XP_FRAME_SCHEMES) return NULL;
+ 
+-    /* dark window colours turn Blue to navy, Olive Green to moss and Silver to graphite */
++    /* dark window colours turn Blue to navy, Olive Green to moss and Silver to graphite,
++     * and the Windows 10 style title bars dark */
+     window = get_sys_color( COLOR_WINDOW );
+     if ((GetRValue(window) * 299 + GetGValue(window) * 587 + GetBValue(window) * 114) / 1000 < 128)
++    {
++        if (xp_frame_win10) return &win10_frames[1][active ? 0 : 1];
+         return &xp_frame_schemes[xp_frame_scheme + XP_FRAME_SCHEMES][active ? 0 : 1];
++    }
++    if (xp_frame_win10) return &win10_frames[xp_frame_win10_dark ? 1 : 0][active ? 0 : 1];
+     return &xp_frame_schemes[xp_frame_scheme][active ? 0 : 1];
+ }
+ 
++/* the Windows 10 style menu colours: a grey highlight and separators on dark menus, light blue
++ * highlight and light grey separators on light ones */
++BOOL win10_menu_colors( BOOL menu_bar, COLORREF *fill, COLORREF *text, COLORREF *separator )
++{
++    COLORREF menu;
++
++    if (!get_xp_frame_colors( TRUE ) || !xp_frame_win10) return FALSE;
++    menu = get_sys_color( menu_bar ? COLOR_MENUBAR : COLOR_MENU );
++    if ((GetRValue(menu) * 299 + GetGValue(menu) * 587 + GetBValue(menu) * 114) / 1000 < 128)
++    {
++        *fill = RGB(0x41,0x41,0x41);
++        *text = RGB(0xff,0xff,0xff);
++        *separator = RGB(0x80,0x80,0x80);
++    }
++    else
++    {
++        *fill = menu_bar ? RGB(0xcc,0xe8,0xff) : RGB(0x91,0xc9,0xf7);
++        *text = RGB(0x00,0x00,0x00);
++        *separator = RGB(0xd7,0xd7,0xd7);
++    }
++    return TRUE;
++}
++
+ /* windows with a caption get the XP frame, but not regular child windows */
+ static BOOL has_xp_frame( DWORD style, DWORD ex_style )
+ {
+@@ -1767,9 +1881,100 @@ static void xp_draw_line( HDC hdc, int x1, int y1, int x2, int y2, int width, CO
+     NtGdiDeleteObjectApp( pen );
+ }
+ 
++/* a flat Windows 10 style caption button over the full height of the title bar, with a thin glyph;
++ * pressed, the close button turns red */
++static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,
++                                       const struct xp_frame_colors *colors, BOOL hot )
++{
++    BOOL down = (flags & DFCS_PUSHED) != 0, grayed = (flags & DFCS_INACTIVE) != 0;
++    BOOL dark = GetRValue( colors->fill ) < 0x80;
++    UINT type = flags & 0xff;
++    DWORD style = get_window_long( hwnd, GWL_STYLE ), ex_style = get_window_long( hwnd, GWL_EXSTYLE );
++    int width, height, size, x, y, t = max( 1, muldiv( 1, get_dpi_for_window( hwnd ), 96 ));
++    COLORREF back = colors->fill, glyph = colors->glyph;
++    HBITMAP bitmap, prev_bitmap;
++    RECT caption, box;
++    HDC mem;
++
++    get_inside_rect( hwnd, COORDS_WINDOW, &caption, style, ex_style );
++    caption.bottom = caption.top + get_system_metrics( (ex_style & WS_EX_TOOLWINDOW) ? SM_CYSMCAPTION : SM_CYCAPTION );
++    /* the classic button rectangles leave a two pixel gap on their right, the flat buttons fill it */
++    box.left = rect->left;
++    box.right = min( rect->right + 2, caption.right );
++    box.top = caption.top;
++    box.bottom = caption.bottom;
++    width = box.right - box.left;
++    height = box.bottom - box.top;
++    if (width <= 4 || height <= 4) return;
++
++    /* under the pointer: light grey, or red for close; pressed: a step lighter */
++    if (down || (hot && !grayed))
++    {
++        if (type == DFCS_CAPTIONCLOSE)
++        {
++            back = down ? RGB(0xf1,0x70,0x7a) : RGB(0xe8,0x11,0x23);
++            glyph = RGB(0xff,0xff,0xff);
++        }
++        else if (down) back = dark ? RGB(0x55,0x55,0x55) : RGB(0xcc,0xcc,0xcc);
++        else back = dark ? RGB(0x3a,0x3a,0x3a) : RGB(0xe5,0xe5,0xe5);
++    }
++    if (grayed) glyph = RGB( (GetRValue( glyph ) + 2 * GetRValue( back )) / 3, (GetGValue( glyph ) + 2 * GetGValue( back )) / 3,
++                             (GetBValue( glyph ) + 2 * GetBValue( back )) / 3 );
++
++    if (!(mem = NtGdiCreateCompatibleDC( hdc ))) return;
++    if (!(bitmap = NtGdiCreateCompatibleBitmap( hdc, width, height )))
++    {
++        NtGdiDeleteObjectApp( mem );
++        return;
++    }
++    prev_bitmap = NtGdiSelectBitmap( mem, bitmap );
++    xp_fill( mem, 0, 0, width, height, back );
++
++    size = max( 8, min( width, height ) * 2 / 5 );
++    size -= size % 2;
++    x = (width - size) / 2;
++    y = (height - size) / 2;
++    switch (type)
++    {
++    case DFCS_CAPTIONCLOSE:
++        xp_draw_line( mem, x, y, x + size, y + size, t, glyph );
++        xp_draw_line( mem, x + size, y, x, y + size, t, glyph );
++        break;
++    case DFCS_CAPTIONMIN:
++        xp_fill( mem, x, y + size / 2, size, t, glyph );
++        break;
++    case DFCS_CAPTIONMAX:
++        xp_fill( mem, x, y, size, t, glyph );
++        xp_fill( mem, x, y + size - t, size, t, glyph );
++        xp_fill( mem, x, y, t, size, glyph );
++        xp_fill( mem, x + size - t, y, t, size, glyph );
++        break;
++    case DFCS_CAPTIONRESTORE:
++    {
++        int s = size * 4 / 5, d = size - s;
++
++        /* the back window, then the front one */
++        xp_fill( mem, x + d, y, s, t, glyph );
++        xp_fill( mem, x + size - t, y, t, s, glyph );
++        xp_fill( mem, x, y + d, s, t, glyph );
++        xp_fill( mem, x, y + size - t, s, t, glyph );
++        xp_fill( mem, x, y + d, t, s, glyph );
++        xp_fill( mem, x + s - t, y + d, t, s, glyph );
++        xp_fill( mem, x + d, y, t, d, glyph );
++        xp_fill( mem, x + s, y + s - t, d, t, glyph );
++        break;
++    }
++    }
++
++    NtGdiBitBlt( hdc, box.left, box.top, width, height, mem, 0, 0, SRCCOPY, 0, 0 );
++    NtGdiSelectBitmap( mem, prev_bitmap );
++    NtGdiDeleteObjectApp( bitmap );
++    NtGdiDeleteObjectApp( mem );
++}
++
+ /* draw a rounded caption button with its glyph, flags are the DFCS_CAPTION* values */
+ static void xp_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,
+-                                    const struct xp_frame_colors *colors )
++                                    const struct xp_frame_colors *colors, BOOL hot )
+ {
+     int size = min( rect->right - rect->left, rect->bottom - rect->top ), extent, x, y, t, radius;
+     BOOL down = (flags & DFCS_PUSHED) != 0, grayed = (flags & DFCS_INACTIVE) != 0;
+@@ -1782,6 +1987,11 @@ static void xp_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT f
+     RECT box, caption;
+     HDC mem;
+ 
++    if (is_win10_frame( colors ))
++    {
++        win10_draw_caption_button( hwnd, hdc, rect, flags, colors, hot );
++        return;
++    }
+     if (size <= 4) return;
+     /* square buttons on the right side of the classic button rectangle */
+     box.right = rect->right;
+@@ -1911,7 +2121,12 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+     }
+     else
+     {
+-        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++        int close_w, button_w;
++
++        if (caption_button_widths( hwnd, style, ex_style, &close_w, &button_w ))
++            rect.left = rect.right - close_w;
++        else
++            rect.left = rect.right - get_system_metrics( SM_CXSIZE );
+         rect.bottom = rect.top + get_system_metrics( SM_CYSIZE ) - 2;
+         rect.top += 2;
+         rect.right -= 2;
+@@ -1920,13 +2135,14 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+     if (down) flags |= DFCS_PUSHED;
+     if (grayed) flags |= DFCS_INACTIVE;
+     if ((colors = get_xp_window_colors( hwnd, style, ex_style )))
+-        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors );
++        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors, win10_is_hot( hwnd, HTCLOSE ));
+     else
+         draw_frame_caption( hdc, &rect, flags );
+ }
+ 
+ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+ {
++    int close_w, button_w;
+     const struct xp_frame_colors *colors;
+     RECT rect;
+     UINT flags;
+@@ -1939,21 +2155,30 @@ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+     flags = (style & WS_MAXIMIZE) ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONMAX;
+ 
+     get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
+-    if (style & WS_SYSMENU) rect.right -= get_system_metrics( SM_CXSIZE );
+-    rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++    if (caption_button_widths( hwnd, style, ex_style, &close_w, &button_w ))
++    {
++        if (style & WS_SYSMENU) rect.right -= close_w;
++        rect.left = rect.right - button_w;
++    }
++    else
++    {
++        if (style & WS_SYSMENU) rect.right -= get_system_metrics( SM_CXSIZE );
++        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++    }
+     rect.bottom = rect.top + get_system_metrics( SM_CYSIZE ) - 2;
+     rect.top += 2;
+     rect.right -= 2;
+     if (down) flags |= DFCS_PUSHED;
+     if (grayed) flags |= DFCS_INACTIVE;
+     if ((colors = get_xp_window_colors( hwnd, style, ex_style )))
+-        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors );
++        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors, win10_is_hot( hwnd, HTMAXBUTTON ));
+     else
+         draw_frame_caption( hdc, &rect, flags );
+ }
+ 
+ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+ {
++    int close_w, button_w;
+     const struct xp_frame_colors *colors;
+     RECT rect;
+     UINT flags;
+@@ -1966,22 +2191,105 @@ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
+     flags = (style & WS_MINIMIZE) ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONMIN;
+ 
+     get_inside_rect( hwnd, COORDS_WINDOW, &rect, style, ex_style );
+-    if (style & WS_SYSMENU)
+-        rect.right -= get_system_metrics( SM_CXSIZE );
+-    if (style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX))
+-        rect.right -= get_system_metrics( SM_CXSIZE ) - 2;
+-    rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++    if (caption_button_widths( hwnd, style, ex_style, &close_w, &button_w ))
++    {
++        /* the buttons touch: close, maximize, minimize */
++        if (style & WS_SYSMENU) rect.right -= close_w;
++        if (style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX)) rect.right -= button_w;
++        rect.left = rect.right - button_w;
++    }
++    else
++    {
++        if (style & WS_SYSMENU)
++            rect.right -= get_system_metrics( SM_CXSIZE );
++        if (style & (WS_MAXIMIZEBOX|WS_MINIMIZEBOX))
++            rect.right -= get_system_metrics( SM_CXSIZE ) - 2;
++        rect.left = rect.right - get_system_metrics( SM_CXSIZE );
++    }
+     rect.bottom = rect.top + get_system_metrics( SM_CYSIZE ) - 2;
+     rect.top += 2;
+     rect.right -= 2;
+     if (down) flags |= DFCS_PUSHED;
+     if (grayed) flags |= DFCS_INACTIVE;
+     if ((colors = get_xp_window_colors( hwnd, style, ex_style )))
+-        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors );
++        xp_draw_caption_button( hwnd, hdc, &rect, flags, colors, win10_is_hot( hwnd, HTMINBUTTON ));
+     else
+         draw_frame_caption( hdc, &rect, flags );
+ }
+ 
++/* draw one caption button again, for its hover state */
++static void redraw_caption_button( HWND hwnd, UINT ht )
++{
++    DWORD style = get_window_long( hwnd, GWL_STYLE );
++    HMENU sys_menu;
++    UINT state;
++    HDC hdc;
++
++    if (!(style & WS_SYSMENU) || !(hdc = NtUserGetWindowDC( hwnd ))) return;
++    switch (ht)
++    {
++    case HTCLOSE:
++        sys_menu = NtUserGetSystemMenu( hwnd, FALSE );
++        state = sys_menu ? get_menu_state( sys_menu, SC_CLOSE, MF_BYCOMMAND ) : 0xffffffff;
++        draw_close_button( hwnd, hdc, FALSE, (state & (MF_DISABLED | MF_GRAYED)) || state == 0xffffffff );
++        break;
++    case HTMAXBUTTON:
++        if (style & (WS_MAXIMIZEBOX | WS_MINIMIZEBOX)) draw_max_button( hwnd, hdc, FALSE, !(style & WS_MAXIMIZEBOX) );
++        break;
++    case HTMINBUTTON:
++        if (style & (WS_MAXIMIZEBOX | WS_MINIMIZEBOX)) draw_min_button( hwnd, hdc, FALSE, !(style & WS_MINIMIZEBOX) );
++        break;
++    }
++    NtUserReleaseDC( hwnd, hdc );
++}
++
++/* light the button under the pointer and put out the one before; a system timer checks the
++ * pointer while one is lit, so that leaving the button, or the window, puts it out too */
++static void set_caption_hot( HWND hwnd, UINT ht )
++{
++    HWND old_hwnd = win10_hot_hwnd;
++    UINT old_ht = win10_hot_ht;
++
++    if (!ht) hwnd = 0;
++    if (hwnd == old_hwnd && ht == old_ht) return;
++    win10_hot_hwnd = hwnd;
++    win10_hot_ht = ht;
++    if (old_hwnd && is_window( old_hwnd )) redraw_caption_button( old_hwnd, old_ht );
++    if (hwnd)
++    {
++        redraw_caption_button( hwnd, ht );
++        NtUserSetSystemTimer( hwnd, SYSTEM_TIMER_CAPTION_HOT, 100 );
++    }
++}
++
++static void track_caption_hot( HWND hwnd, WPARAM ht )
++{
++    DWORD style = get_window_long( hwnd, GWL_STYLE ), ex_style = get_window_long( hwnd, GWL_EXSTYLE );
++    const struct xp_frame_colors *colors;
++
++    if (ht != HTCLOSE && ht != HTMAXBUTTON && ht != HTMINBUTTON) ht = 0;
++    else if (!(colors = get_xp_window_colors( hwnd, style, ex_style )) || !is_win10_frame( colors )) ht = 0;
++    if (ht || hwnd == win10_hot_hwnd) set_caption_hot( hwnd, ht );
++}
++
++/* SYSTEM_TIMER_CAPTION_HOT */
++void check_caption_hot( HWND hwnd )
++{
++    POINT pt;
++
++    if (hwnd != win10_hot_hwnd)
++    {
++        NtUserKillSystemTimer( hwnd, SYSTEM_TIMER_CAPTION_HOT );
++        return;
++    }
++    if (!NtUserGetCursorPos( &pt ) || NtUserWindowFromPoint( pt.x, pt.y ) != hwnd ||
++        handle_nc_hit_test( hwnd, pt ) != win10_hot_ht)
++    {
++        set_caption_hot( 0, 0 );
++        NtUserKillSystemTimer( hwnd, SYSTEM_TIMER_CAPTION_HOT );
++    }
++}
++
+ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+                              DWORD  ex_style, BOOL active )
+ {
+@@ -1992,7 +2300,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+     BOOL gradient = FALSE;
+     UINT pen_color = COLOR_3DFACE;
+     const struct xp_frame_colors *xp = has_xp_frame( style, ex_style ) ? get_xp_frame_colors( active ) : NULL;
+-    int len;
++    int len, close_w, button_w;
++    BOOL wide;
+ 
+     if (xp)
+     {
+@@ -2030,15 +2339,16 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+         /* Draw a grayed close button if disabled or if SC_CLOSE is not there */
+         draw_close_button( hwnd, hdc, FALSE,
+                            (state & (MF_DISABLED | MF_GRAYED)) || (state == 0xFFFFFFFF) );
+-        r.right -= get_system_metrics( SM_CYCAPTION ) - 1;
++        wide = caption_button_widths( hwnd, style, ex_style, &close_w, &button_w );
++        r.right -= wide ? close_w : get_system_metrics( SM_CYCAPTION ) - 1;
+ 
+         if ((style & WS_MAXIMIZEBOX) || (style & WS_MINIMIZEBOX))
+         {
+             draw_max_button( hwnd, hdc, FALSE, !(style & WS_MAXIMIZEBOX) );
+-            r.right -= get_system_metrics( SM_CXSIZE ) + 1;
++            r.right -= wide ? button_w : get_system_metrics( SM_CXSIZE ) + 1;
+ 
+             draw_min_button( hwnd, hdc, FALSE, !(style & WS_MINIMIZEBOX) );
+-            r.right -= get_system_metrics( SM_CXSIZE ) + 1;
++            r.right -= wide ? button_w : get_system_metrics( SM_CXSIZE ) + 1;
+         }
+     }
+ 
+@@ -2052,7 +2362,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
+         nclm.cbSize = sizeof(nclm);
+         NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &nclm, 0 );
+         lf = (ex_style & WS_EX_TOOLWINDOW) ? nclm.lfSmCaptionFont : nclm.lfCaptionFont;
+-        lf.lfWeight = FW_BOLD;
++        /* bold Luna titles, regular Windows 10 ones */
++        lf.lfWeight = is_win10_frame( xp ) ? FW_NORMAL : FW_BOLD;
+         font = NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
+         prev_font = NtGdiSelectFont( hdc, font );
+         NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
+@@ -2313,11 +2624,15 @@ static void nc_paint( HWND hwnd, HRGN clip )
+     if ((style & WS_VSCROLL) && (style & WS_HSCROLL))
+     {
+         RECT r = rect;
++        /* the Windows 10 style fills the whole corner; one pixel less left a line of old
++         * pixels along its top and left */
++        int edge = get_xp_frame_colors( TRUE ) && xp_frame_win10 ? 0 : 1;
++
+         if ((ex_style & WS_EX_LEFTSCROLLBAR) != 0)
+-            r.right = r.left + get_system_metrics( SM_CXVSCROLL ) + 1;
++            r.right = r.left + get_system_metrics( SM_CXVSCROLL ) + edge;
+         else
+-            r.left = r.right - get_system_metrics( SM_CXVSCROLL ) + 1;
+-        r.top  = r.bottom - get_system_metrics( SM_CYHSCROLL ) + 1;
++            r.left = r.right - get_system_metrics( SM_CXVSCROLL ) + edge;
++        r.top  = r.bottom - get_system_metrics( SM_CYHSCROLL ) + edge;
+         fill_rect( hdc, &r, get_sys_color_brush( COLOR_BTNFACE ) );
+     }
+ 
+@@ -2520,6 +2835,9 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+         if (!PtInRect( &rects.window, pt ))
+         {
+             BOOL min_or_max_box = (style & WS_SYSMENU) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
++            int close_w, button_w;
++
++            caption_button_widths( hwnd, style, ex_style, &close_w, &button_w );
+             if (ex_style & WS_EX_LAYOUTRTL)
+             {
+                 /* Check system menu */
+@@ -2533,18 +2851,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+                 /* Check close button */
+                 if (style & WS_SYSMENU)
+                 {
+-                    rects.window.left += get_system_metrics( SM_CYCAPTION );
++                    rects.window.left += close_w;
+                     if (pt.x < rects.window.left) return HTCLOSE;
+                 }
+ 
+                 if (min_or_max_box && !(ex_style & WS_EX_TOOLWINDOW))
+                 {
+                     /* Check maximize box */
+-                    rects.window.left += get_system_metrics( SM_CXSIZE );
++                    rects.window.left += button_w;
+                     if (pt.x < rects.window.left) return HTMAXBUTTON;
+ 
+                     /* Check minimize box */
+-                    rects.window.left += get_system_metrics( SM_CXSIZE );
++                    rects.window.left += button_w;
+                     if (pt.x < rects.window.left) return HTMINBUTTON;
+                 }
+             }
+@@ -2561,18 +2879,18 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
+                 /* Check close button */
+                 if (style & WS_SYSMENU)
+                 {
+-                    rects.window.right -= get_system_metrics( SM_CYCAPTION );
++                    rects.window.right -= close_w;
+                     if (pt.x > rects.window.right) return HTCLOSE;
+                 }
+ 
+                 if (min_or_max_box && !(ex_style & WS_EX_TOOLWINDOW))
+                 {
+                     /* Check maximize box */
+-                    rects.window.right -= get_system_metrics( SM_CXSIZE );
++                    rects.window.right -= button_w;
+                     if (pt.x > rects.window.right) return HTMAXBUTTON;
+ 
+                     /* Check minimize box */
+-                    rects.window.right -= get_system_metrics( SM_CXSIZE );
++                    rects.window.right -= button_w;
+                     if (pt.x > rects.window.right) return HTMINBUTTON;
+                 }
+             }
+@@ -2897,6 +3215,7 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
+ 
+     TRACE( "hwnd=%p wparam=%#lx lparam=%#lx\n", hwnd, (long)wparam, lparam );
+ 
++    track_caption_hot( hwnd, wparam );
+     if (wparam != HTHSCROLL && wparam != HTVSCROLL)
+         return 0;
+ 
+diff --git a/dlls/win32u/menu.c b/dlls/win32u/menu.c
+index 3d3c608b6a6..af1e58bcc50 100644
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -2413,7 +2413,8 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
+ {
+     UINT arrow_width = 0, arrow_height = 0;
+     HRGN old_clip = NULL, clip;
+-    BOOL flat_menu = FALSE;
++    BOOL flat_menu = FALSE, win10;
++    COLORREF win10_fill, win10_text, win10_separator;
+     RECT rect, bmprc;
+     int bkgnd;
+ 
+@@ -2443,8 +2444,16 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
+     NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
+     bkgnd = (menu_bar && flat_menu) ? COLOR_MENUBAR : COLOR_MENU;
+ 
++    win10 = win10_menu_colors( menu_bar, &win10_fill, &win10_text, &win10_separator );
++
+     /* Setup colors */
+-    if (item->fState & MF_HILITE)
++    if ((item->fState & MF_HILITE) && win10)
++    {
++        NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
++                               (item->fState & MF_GRAYED) ? get_sys_color( COLOR_GRAYTEXT ) : win10_text, NULL );
++        NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, win10_fill, NULL );
++    }
++    else if (item->fState & MF_HILITE)
+     {
+         if (menu_bar && !flat_menu)
+         {
+@@ -2523,7 +2532,14 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
+ 
+     if (menu_bar && (item->fType & MF_SEPARATOR)) goto done;
+ 
+-    if (item->fState & MF_HILITE)
++    if ((item->fState & MF_HILITE) && win10)
++    {
++        HBRUSH brush = NtGdiCreateSolidBrush( win10_fill, 0 );
++
++        fill_rect( hdc, &rect, brush );
++        NtGdiDeleteObjectApp( brush );
++    }
++    else if (item->fState & MF_HILITE)
+     {
+         if (flat_menu)
+         {
+@@ -2573,7 +2589,17 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
+ 
+         InflateRect( &rc, -1, 0 );
+         rc.top = ( rc.top + rc.bottom) / 2;
+-        if (flat_menu)
++        if (win10)
++        {
++            HPEN pen = NtGdiCreatePen( PS_SOLID, 1, win10_separator, NULL );
++
++            oldPen = NtGdiSelectPen( hdc, pen );
++            NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
++            NtGdiLineTo( hdc, rc.right, rc.top );
++            NtGdiSelectPen( hdc, oldPen );
++            NtGdiDeleteObjectApp( pen );
++        }
++        else if (flat_menu)
+         {
+             oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
+             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index b6abebb4298..0911037e953 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -4076,6 +4076,10 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+             case SYSTEM_TIMER_TRACK_MOUSE:
+                 update_mouse_tracking_info( msg->hwnd );
+                 return 0;
++
++            case SYSTEM_TIMER_CAPTION_HOT:
++                check_caption_hot( msg->hwnd );
++                return 0;
+         }
+     }
+ 
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 3a9dfa2f392..efe302e15b1 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -34,6 +34,7 @@
+ 
+ enum system_timer_id
+ {
++    SYSTEM_TIMER_CAPTION_HOT = 0xfff9,
+     SYSTEM_TIMER_TRACK_MOUSE = 0xfffa,
+     SYSTEM_TIMER_CARET = 0xffff,
+ };
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 5ae00478c56..46fd59a1892 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -71,9 +71,11 @@ extern void draw_menu_button( HWND hwnd, HDC dc, RECT *r, enum NONCLIENT_BUTTON_
+ extern BOOL draw_frame_menu( HDC dc, RECT *r, UINT flags );
+ extern BOOL draw_nc_sys_button( HWND hwnd, HDC hdc, BOOL down );
+ extern BOOL draw_rect_edge( HDC hdc, RECT *rc, UINT uType, UINT uFlags, UINT width );
++extern BOOL win10_menu_colors( BOOL menu_bar, COLORREF *fill, COLORREF *text, COLORREF *separator );
+ extern void fill_rect( HDC dc, const RECT *rect, HBRUSH hbrush );
+ extern void get_sys_popup_pos( HWND hwnd, RECT *rect );
+ extern LRESULT handle_nc_hit_test( HWND hwnd, POINT pt );
++extern void check_caption_hot( HWND hwnd );
+ 
+ /* hook.c */
+ extern LRESULT call_current_hook( HHOOK hhook, INT code, WPARAM wparam, LPARAM lparam );
