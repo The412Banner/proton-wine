@@ -12,7 +12,7 @@ index 8e1b57af322..52a36cb2194 100644
 +#include <sys/eventfd.h>
 +#endif
 +
- #ifdef HAVE_LINUX_NTSYNC_H
+ #if defined(HAVE_LINUX_NTSYNC_H) && !defined(__ANDROID__)
  # include <linux/ntsync.h>
  #else
 @@ -49,6 +55,8 @@

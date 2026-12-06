@@ -1,0 +1,34 @@
+Wine 12.0-rc1: GE-Proton game fix from v19
+
+
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index ab604316a064caf8e65dad6dfb36b543e8404c51..a210586a46f1dc084b0f47e23f1b03bc72ba9158 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3374,6 +3374,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+     struct stat st;
+     char *unix_name = *buffer;
+     const WCHAR *ptr, *end;
++    static const char *skip_search;
++    static int skip_search_initialized;
+ 
+     /* check syntax of individual components */
+ 
+@@ -3420,6 +3422,16 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+     if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
++    if (!skip_search_initialized)
++    {
++        skip_search = getenv("WINE_NO_OPEN_FILE_SEARCH");
++        skip_search_initialized = 1;
++        if (skip_search)
++            WARN( "Disabling case insensitive search for paths containing %s.\n",
++                  debugstr_a(skip_search) );
++    }
++    if (skip_search && strcasestr(unix_name, skip_search) && disposition == FILE_OPEN)
++        return STATUS_OBJECT_NAME_NOT_FOUND;
+     /* now do it component by component */
+ 
+     while (name_len)

@@ -1,0 +1,155 @@
+Source: GameNative/proton-wine PR #85 by Utkarsh Dalal (utkarshdalal) (merged into GameNative proton_11.0-2 63a44331). LGPL-2.1.
+Refitted for Wine 12.0-rc1 (v19 tools_winebuild_spec32_c_import_thunks.patch): the ARM64EC export block
+now also outputs relay debug info, so the import thunks follow it. The companion x86_64-assembly
+backport (upstream ae2433e6) is already in Wine 12.
+
+winebuild: Give ARM64EC -import exports a fast-forward prolog.
+
+Functions a DLL re-exports from another DLL (-import in the .spec, about 790
+in kernel32) were exported as lld's x64 import thunk, a bare
+jmp *__imp_X(%rip). x64 hook checks (Age of Empires IV's Aegis) read a
+function that starts with FF 25 as an inline hook. Emit an x64 thunk per
+-import entry that starts with the fast-forward sequence and jumps through
+the same IAT slot, and point the export at it. Needs
+tools_winebuild_arm64ec_x86_64_asm.patch; ntdll follows the sequence in
+arm64ec/dlls_ntdll_signal_arm64ec_c_ffwd_import.patch.
+
+
+diff --git a/tools/winebuild/spec32.c b/tools/winebuild/spec32.c
+index a9e547b7bc0..499f3b3e89a 100644
+--- a/tools/winebuild/spec32.c
++++ b/tools/winebuild/spec32.c
+@@ -407,6 +407,66 @@ static void output_relay_debug( struct exports *exports )
+     }
+ }
+ 
++/*******************************************************************
++ *         output_import_thunks
++ *
++ * Output the thunks for functions re-exported from another dll.
++ */
++static void output_import_thunks( struct exports *exports )
++{
++    const char *name, *label;
++    int i;
++
++    output( "\t.text\n" );
++    for (i = exports->base; i <= exports->limit; i++)
++    {
++        ORDDEF *odp = exports->ordinals[i];
++        if (!odp) continue;
++        if (!(odp->flags & FLAG_IMPORT)) continue;
++
++        name = odp->name ? odp->name : odp->export_name;
++        if (name) label = strmake( "%s_%s", asm_name("__wine_spec_imp"), name );
++        else label = strmake( "%s_%u", asm_name("__wine_spec_imp"), i );
++
++        if (target.cpu == CPU_ARM64EC)
++        {
++            output( "\t.def %s\n\t.scl 2\n\t.type 32\n\t.endef\n", label );
++            output( "\t.balign 16\n" );
++        }
++        else
++        {
++            output( "\t.balign 4\n" );
++            output( "\t.long 0x90909090,0x90909090\n" );
++        }
++        output( "%s:\n", label );
++
++        switch (target.cpu)
++        {
++        case CPU_i386:
++            output( "\t.byte 0x8b,0xff,0x55,0x8b,0xec,0x5d\n" );  /* hotpatch prolog */
++            if (UsePIC)
++            {
++                output( "\tcall %s\n", asm_name("__wine_spec_get_pc_thunk_eax") );
++                output( "1:\tjmp *__imp_%s-1b(%%eax)\n", asm_name( get_link_name( odp )));
++                needs_get_pc_thunk = 1;
++            }
++            else output( "\tjmp *__imp_%s\n", asm_name( get_link_name( odp )));
++            break;
++        case CPU_x86_64:
++            output( "\t.byte 0x48,0x8d,0xa4,0x24,0x00,0x00,0x00,0x00\n" );  /* hotpatch prolog */
++            output( "\tjmp *__imp_%s(%%rip)\n", asm_name( get_link_name( odp )));
++            break;
++        case CPU_ARM64EC:
++            output( "\t.byte 0x48,0x8b,0xc4,0x48,0x89,0x58,0x20,0x55,0x5d\n" );  /* fast-forward sequence */
++            output( "\tjmp *__imp_%s(%%rip)\n", asm_name( get_link_name( odp )));
++            break;
++        default:
++            assert(0);
++        }
++    }
++}
++
++
+ /*******************************************************************
+  *         output_exports
+  *
+@@ -440,6 +500,13 @@ void output_exports( DLLSPEC *spec )
+                 symbol = odp->link_name;
+             else if (odp->flags & FLAG_EXT_LINK)
+                 symbol = strmake( "%s_%s", asm_name("__wine_spec_ext_link"), odp->link_name );
++            else if (odp->flags & FLAG_IMPORT)
++            {
++                name = odp->name ? odp->name : odp->export_name;
++                if (name) symbol = strmake( "%s_%s", asm_name("__wine_spec_imp"), name );
++                else symbol = strmake( "%s_%u", asm_name("__wine_spec_imp"), i );
++                needs_imports = 1;
++            }
+             else
+                 symbol = asm_name( get_link_name( odp ));
+ 
+@@ -450,6 +517,7 @@ void output_exports( DLLSPEC *spec )
+                     odp->type == TYPE_EXTERN ? ",DATA" : "" );
+         }
+         if (needs_relay) output_relay_debug( exports );
++        if (needs_imports) output_import_thunks( exports );
+         return;
+     }
+ 
+@@ -572,43 +640,7 @@ void output_exports( DLLSPEC *spec )
+     }
+     if (needs_relay) output_relay_debug( exports );
+ 
+-    /* output import thunks */
+-
+-    if (!needs_imports) return;
+-    output( "\t.text\n" );
+-    for (i = exports->base; i <= exports->limit; i++)
+-    {
+-        ORDDEF *odp = exports->ordinals[i];
+-        if (!odp) continue;
+-        if (!(odp->flags & FLAG_IMPORT)) continue;
+-
+-        name = odp->name ? odp->name : odp->export_name;
+-
+-        output( "\t.balign 4\n" );
+-        output( "\t.long 0x90909090,0x90909090\n" );
+-        if (name) output( "%s_%s:\n", asm_name("__wine_spec_imp"), name );
+-        else output( "%s_%u:\n", asm_name("__wine_spec_imp"), i );
+-
+-        switch (target.cpu)
+-        {
+-        case CPU_i386:
+-            output( "\t.byte 0x8b,0xff,0x55,0x8b,0xec,0x5d\n" );  /* hotpatch prolog */
+-            if (UsePIC)
+-            {
+-                output( "\tcall %s\n", asm_name("__wine_spec_get_pc_thunk_eax") );
+-                output( "1:\tjmp *__imp_%s-1b(%%eax)\n", asm_name( get_link_name( odp )));
+-                needs_get_pc_thunk = 1;
+-            }
+-            else output( "\tjmp *__imp_%s\n", asm_name( get_link_name( odp )));
+-            break;
+-        case CPU_x86_64:
+-            output( "\t.byte 0x48,0x8d,0xa4,0x24,0x00,0x00,0x00,0x00\n" );  /* hotpatch prolog */
+-            output( "\tjmp *__imp_%s(%%rip)\n", asm_name( get_link_name( odp )));
+-            break;
+-        default:
+-            assert(0);
+-        }
+-    }
++    if (needs_imports) output_import_thunks( exports );
+ }
+ 
+ 

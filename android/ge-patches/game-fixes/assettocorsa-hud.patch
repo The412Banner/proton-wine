@@ -1,0 +1,33 @@
+Wine 12.0-rc1: GE-Proton game fix from v19
+
+From 0b242db6d63ec466c09d47020596ba941ce7cdf2 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sat, 16 May 2020 20:05:38 -0600
+Subject: [PATCH] Revert "dwrite: Release file streams when building
+ collections."
+
+This reverts commit d19e34d8f072514cb903bda89767996ba078bae4.
+
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index 0fff265515d4828b45649bb93462e80a4bd44b33..c439d1692665031fba1f5d6b08c54798c2bb2c26 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -4774,6 +4774,7 @@ HRESULT create_font_collection_from_set(IDWriteFactory7 *factory, IDWriteFontSet
+     struct dwrite_fontcollection *collection;
+     HRESULT hr = S_OK;
+     size_t i;
++    const char *sgi = getenv("SteamGameId");
+ 
+     *ret = NULL;
+ 
+@@ -4814,7 +4815,9 @@ HRESULT create_font_collection_from_set(IDWriteFactory7 *factory, IDWriteFontSet
+         if (FAILED(hr = collection_add_font_entry(collection, &desc)))
+             WARN("Failed to add font collection element, hr %#lx.\n", hr);
+ 
+-        IDWriteFontFileStream_Release(stream);
++        if ((!sgi) | (sgi && strcmp(sgi, "244210"))) {
++            IDWriteFontFileStream_Release(stream);
++        }
+     }
+ 
+     if (family_model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE)

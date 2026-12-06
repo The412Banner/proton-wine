@@ -354,6 +354,13 @@ do
     echo "----------------------------------------"
     echo "Patch summary: applied=$applied fuzzed=$fuzzed skipped=$skipped"
 
+    # GE-Proton game-fixes tier from v19, after the bionic patches (apply-ge-patches.sh
+    # hard-fails on any reject and checks one source marker per patch).
+    if [ -d ./android/ge-patches/game-fixes ]; then
+      echo "Applying GE-Proton patches..."
+      ./build-scripts/apply-ge-patches.sh || exit $?
+    fi
+
     # SYNC PORT: the fsync patches add a new wineserver protocol request
     # (fsync_free_shm_idx) + enum fsync_type to server/protocol.def. The build does
     # NOT auto-regenerate the protocol, so regenerate it explicitly from the patched

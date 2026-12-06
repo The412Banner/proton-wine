@@ -1,0 +1,26 @@
+Wine 12.0-rc1: GE-Proton game fix from v19
+
+
+
+diff --git a/dlls/user32/msgbox.c b/dlls/user32/msgbox.c
+index 009f3858c608d0915a3c8fa451832a32c8f23fc3..37956f146d29f024a0e1d0c15cb49c7366b2a5d9 100644
+--- a/dlls/user32/msgbox.c
++++ b/dlls/user32/msgbox.c
+@@ -400,6 +400,7 @@ INT WINAPI MessageBoxW( HWND hwnd, LPCWSTR text, LPCWSTR title, UINT type )
+     return MessageBoxExW(hwnd, text, title, type, LANG_NEUTRAL);
+ }
+ 
++const char *sc_unsupported = "You're trying to run the game on an unsupported Windows OS. This will likely result in undefined behavior.";
+ 
+ /**************************************************************************
+  *		MessageBoxExA (USER32.@)
+@@ -409,6 +410,9 @@ INT WINAPI MessageBoxExA( HWND hWnd, LPCSTR text, LPCSTR title,
+ {
+     MSGBOXPARAMSA msgbox;
+ 
++    if (title && text && strcmp(title, "Star Citizen") == 0 && strcmp(text, sc_unsupported) == 0)
++            return 0;
++
+     msgbox.cbSize = sizeof(msgbox);
+     msgbox.hwndOwner = hWnd;
+     msgbox.hInstance = 0;
