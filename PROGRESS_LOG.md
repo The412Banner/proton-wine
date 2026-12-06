@@ -1,5 +1,25 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 17:06 EST — build 16 DEVICE-TESTED on the Elite: GE fix tiers work, nothing regressed (wine-12-rc1)
+- Device: Pocket FIT Elite (SM8750P), Bannerlator pubg, new test Container-2 on Wine 12.0-1 made in the Bannerlator UI with
+  Container-1's settings (DXVK 3.2 arm64ec + VKD3D 3.1, FEX 2611+99, Banners-AIO 20261127-r2, DirectAudio, esync); fan held at
+  max during tests. Container-1 (the user's) unchanged (checked byte for byte).
+- Desktop + file manager PASS on X11 and Wayland (Windows 10 look, all drives). lsass.exe now runs at desktop start (ace14
+  wineboot SamSs patch).
+- AIO avg / 1% low, X11: vk 3191/1163, gl 4892/1389, dx12 6008/1781, dx11 4766/1392, dx10 4769/1425, dx9 4889/1618,
+  dx7 3461/1149. Wayland: vk 3790/1621, gl 6723/2163, dx12 8391/2028, dx11 5878/1777, dx10 5815/1778, dx9 6241/2161,
+  dx7 9381/2022 (Wayland 19-40 % above X11, dx7 2.7x). DX8: "Could not create a Direct3D 8 device" with DXVK 3.2 on both =
+  the known Elite DXVK 3.2 D3D8 issue (same on v19); with DXVK 2.4.1 dx8 4779/1658 = all 8 APIs work.
+- Games: DiRT Showdown benchmark X11 187.7/111.5 and 190.3/118.1 (avg/min), Wayland 198.7/93.9; Megabonk (Unity) to its first
+  screen; FlatOut (SD copy) intro video + title screen. 0 FATAL / ANR in 24 checks. (A fresh container lacks OpenAL32.dll:
+  DiRT's first launch failed on that, copied from Container-1 - container setup, not Wine.)
+- Not tested: games the ported fixes name (Le Mans Ultimate, Helldivers 2, Warcraft III, Ghost of Tsushima, Richard Burns
+  Rally, Godfather, ...) are not installed; Rockstar Games Launcher only exists in Container-1's C: drive.
+- Staged: /sdcard/Download/Bannerlator-Wine-12.0-rc1-arm64ec-85906079.wcp (+ .sha256 54bedc8f..., host == device) on the Elite.
+- Device state: Container-2 back on X11 + DXVK 3.2, fan restored, Bannerlator closed, Termux in front.
+- Open: merge/release = user word (plan step 2: user plays own games 1-2 days; step 3: test prerelease). Not done: winedevice
+  win32k.sys/dxgkrnl.sys/dxgmms1.sys stubs (need configure).
+
 ## 2026-12-06 16:27 EST — build 16: v19's in-tree GE-Proton fix tiers ported (wine-12-rc1, CI-green, device test on the Elite next)
 - Why: user picked step 1 of the Wine 12 plan: bring over v19's GE game fixes that Wine 12 lacked (handed from the Pocket
   FIT session to the Elite session).
