@@ -121,7 +121,7 @@ do
       --without-cups \
       --without-dbus \
       --without-ffmpeg \
-      --without-fontconfig \
+      --with-fontconfig \
       --with-freetype \
       --without-gcrypt \
       --without-gettext \
@@ -154,8 +154,8 @@ do
       --without-xcomposite \
       --without-xfixes \
       --without-xinerama \
-      --without-xrandr \
-      --without-xrender \
+      --with-xrandr \
+      --with-xrender \
       --without-xshape \
       --with-xshm \
       --without-xxf86vm
@@ -222,6 +222,9 @@ do
       "arm64ec/programs_wineboot_wineboot_c.patch"
       "test-bylaws/dlls_vcruntime140_1_vcruntime140_1_spec.patch"
       "w12/dlls_winex11.drv_mouse.c_warp_without_grab.patch"
+      "w12/loader_preloader.c_android_low_8g_hole.patch"
+      "w12/dlls_winex11.drv_opengl.c_android_null_window.patch"
+      "w12/dlls_win32u_opengl.c_no_gpu_probe_without_egl.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's

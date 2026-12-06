@@ -1,0 +1,17 @@
+diff --git a/loader/preloader.c b/loader/preloader.c
+index 4808ebb754f..800cd93246a 100644
+--- a/loader/preloader.c
++++ b/loader/preloader.c
+@@ -111,6 +111,12 @@ static struct wine_preload_info preload_info[] =
+     { (void *)0x00010000, 0x00100000 },  /* DOS area */
+     { (void *)0x00110000, 0x67ef0000 },  /* low memory area */
+     { (void *)0x7f000000, 0x00ff0000 },  /* top-down allocations + shared user data */
++#elif defined(__ANDROID__)
++    /* configure links the Android preloader at 0x7d400000, inside the low 8G:
++     * reserve around its own image instead of mapping over it */
++    { (void *)0x00010000, 0x00100000 },  /* DOS area */
++    { (void *)0x00110000, 0x7d2f0000 },  /* low memory up to the preloader */
++    { (void *)0x7e000000, 0x182000000 }, /* rest of the low 8G */
+ #else
+     { (void *)0x00010000, 0x00100000 },  /* DOS area */
+     { (void *)0x00110000, 0x1ffef0000 }, /* low 8G */

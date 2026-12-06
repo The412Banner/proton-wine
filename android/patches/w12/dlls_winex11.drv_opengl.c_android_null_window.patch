@@ -1,0 +1,90 @@
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 2ac52c0f30b..9f7d160c758 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -316,6 +316,19 @@ static const struct opengl_funcs *funcs;
+ static struct opengl_driver_funcs x11drv_driver_funcs;
+ static const struct opengl_drawable_funcs x11drv_surface_funcs;
+ static const struct opengl_drawable_funcs x11drv_pbuffer_funcs;
++#ifdef __ANDROID__
++static const struct opengl_drawable_funcs x11drv_null_window_funcs;
++
++/* The Android X server (Bannerlator) implements GLX windows and pixmaps but no pbuffers
++ * (CreatePbuffer -> BadImplementation), so contexts made current without a drawable
++ * use a hidden 1x1 GLX window. */
++struct gl_null_window
++{
++    struct gl_drawable gl;
++    Window             window;
++    Colormap           colormap;
++};
++#endif
+ static const struct opengl_drawable_funcs x11drv_egl_surface_funcs;
+ 
+ /* check if the extension is present in the list */
+@@ -1184,6 +1197,30 @@ static struct opengl_drawable *get_null_drawable( int format )
+     if (data->null_drawable && data->null_drawable->format == format) return data->null_drawable;
+     if (data->null_drawable) opengl_drawable_release( data->null_drawable );
+ 
++#ifdef __ANDROID__
++    if (fmt->visual)
++    {
++        struct gl_null_window *nw;
++        XSetWindowAttributes attr = {0};
++
++        data->null_drawable = NULL;
++        if (!(gl = opengl_drawable_create( &x11drv_null_window_funcs, format, NULL, &size ))) return NULL;
++        nw = CONTAINING_RECORD( gl, struct gl_null_window, gl );
++        attr.colormap = nw->colormap = XCreateColormap( gdi_display, root_window, fmt->visual->visual, AllocNone );
++        attr.border_pixel = 0;
++        nw->window = XCreateWindow( gdi_display, get_dummy_parent(), 0, 0, 1, 1, 0, fmt->visual->depth,
++                                    InputOutput, fmt->visual->visual, CWColormap | CWBorderPixel, &attr );
++        if (!nw->window || !(gl->drawable = pglXCreateWindow( gdi_display, fmt->fbconfig, nw->window, NULL )))
++        {
++            opengl_drawable_release( &gl->base );
++            return NULL;
++        }
++        XFlush( gdi_display );
++        TRACE( "null drawable %s = GLX window %lx\n", debugstr_opengl_drawable( &gl->base ), nw->window );
++        return data->null_drawable = &gl->base;
++    }
++#endif
++
+     glx_attribs[count++] = GLX_PBUFFER_WIDTH;
+     glx_attribs[count++] = size.cx;
+     glx_attribs[count++] = GLX_PBUFFER_HEIGHT;
+@@ -1348,6 +1385,19 @@ static void x11drv_pbuffer_destroy( struct opengl_drawable *base )
+     if (gl->drawable) pglXDestroyPbuffer( gdi_display, gl->drawable );
+ }
+ 
++#ifdef __ANDROID__
++static void x11drv_null_window_destroy( struct opengl_drawable *base )
++{
++    struct gl_null_window *nw = CONTAINING_RECORD( impl_from_opengl_drawable( base ), struct gl_null_window, gl );
++
++    TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
++
++    if (nw->gl.drawable) pglXDestroyWindow( gdi_display, nw->gl.drawable );
++    if (nw->window) XDestroyWindow( gdi_display, nw->window );
++    if (nw->colormap) XFreeColormap( gdi_display, nw->colormap );
++}
++#endif
++
+ static BOOL X11DRV_wglQueryCurrentRendererIntegerWINE( GLenum attribute, GLuint *value )
+ {
+     return pglXQueryCurrentRendererIntegerMESA( attribute, value );
+@@ -1561,6 +1611,14 @@ static const struct opengl_drawable_funcs x11drv_pbuffer_funcs =
+     .destroy = x11drv_pbuffer_destroy,
+ };
+ 
++#ifdef __ANDROID__
++static const struct opengl_drawable_funcs x11drv_null_window_funcs =
++{
++    .size = sizeof(struct gl_null_window),
++    .destroy = x11drv_null_window_destroy,
++};
++#endif
++
+ static const struct opengl_drawable_funcs x11drv_egl_surface_funcs =
+ {
+     .size = sizeof(struct gl_drawable),

@@ -1,0 +1,14 @@
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 873bc47b49c..d7713bfdbc6 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -3833,6 +3833,9 @@ BOOL get_opengl_gpus( struct list *gpus )
+ #ifdef SONAME_LIBEGL
+     struct egl_platform *egl;
+ 
++    /* Without EGL there are no EGL devices to list; don't initialize OpenGL in every
++     * process that refreshes the display devices (explorer, services, ...). */
++    if (!use_egl) return TRUE;
+     if (!__wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION )) return FALSE;
+ 
+     LIST_FOR_EACH_ENTRY( egl, &devices_egl, struct egl_platform, entry )

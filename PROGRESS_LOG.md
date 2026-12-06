@@ -1,5 +1,18 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 05:50 EST — build 2: preloader + GLX fixes (wine-12-rc1)
+- Device test build 1 (FIT, Container-2): "The game exited before rendering, exit code 139". wineboot segfaulted
+  in 10 ms; dmesg: wine-preloader instruction abort at pc 0x7d40016c. ROOT CAUSE: upstream configure links the
+  Android preloader at -Ttext=0x7d400000 and Wine 12 (f8da67d3, "Reserve the entire low 8G on 64-bit") makes the
+  preloader reserve 0x110000-0x200000000, so it maps over its own code. Fix: w12/loader_preloader.c_android_low_8g_hole
+  (Android 64-bit: 0x110000-0x7d400000 + 0x7e000000-0x200000000). Swap-tested with a byte-patched preloader: Wine starts.
+- Then the desktop never appeared: explorer initializes OpenGL to list GPUs (get_opengl_gpus during the display
+  device update) and makes the root context current on a GLX pbuffer; the Android X server answers CreatePbuffer
+  with BadImplementation (it has GLX windows/pixmaps, no pbuffers). Fixes: w12/dlls_winex11.drv_opengl.c_android_null_window
+  (null drawable = hidden 1x1 GLX window on Android) + w12/dlls_win32u_opengl.c_no_gpu_probe_without_egl (no GL init
+  for the GPU list when EGL is off: no EGL devices to list).
+- Configure now --with-fontconfig/--with-xrandr/--with-xrender like proton_11.14.1-DroidDeck (same termuxfs).
+
 ## 2026-12-06 05:25 EST — build 1 CI-green, installed on the Pocket FIT, first launch next (wine-12-rc1)
 - CI: GitHub reports Actions DISABLED for proton-wine (dispatch -> HTTP 422 "Actions has been disabled for this
   repository"; no runs or push events for this branch). Runner = The412Banner/Nightlies branch build/wine-12-rc1
