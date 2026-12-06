@@ -1,5 +1,22 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 07:13 EST — build 5 DEVICE-PROVEN on the Pocket FIT; .wcp staged (wine-12-rc1 8364f91b)
+- CI: Nightlies run 47645816761 (source 0186f819 = code 8364f91b): 47/47 patches, no esync, FEX-unixlib search in.
+  wcp sha256 8019b763c0d26761feb802c0efb5c0420280c65b1d3490340354dc6fed2d2b6a, staged on the FIT as
+  /sdcard/Download/Bannerlator-Wine-12.0-rc1-arm64ec-8364f91b.wcp (+ .sha256; host == device).
+- Bannerlator FIT (feat/neuralscale 4c687acc build), Container-2 = Wine 12.0-1 (rc1), X11, Banners-AIO 20261205-r4,
+  DXVK 2.4.1 gplasync, VKD3D 3.2, FEXCore 2612-unix:
+  - desktop + Wine file manager (wfm "Computer"): opens, drives listed, double-click opens C:, Start menu PASS.
+  - AIO Graphics Test 2.3.1 standalone --cube, 15 s each, pictures checked, 0 fatal: avg / 1% low
+    vk 2163/578, gl 2201/584, dx12 3125/678, dx11 2824/600, dx10 2766/563, dx9 3092/737, dx8 3071/709, dx7 1711/492.
+  - DiRT Showdown (SD card, D3D11/DXVK, 32-bit) built-in benchmark with Bannerlator defaults: av 40.87 / min 28.13 fps.
+  - Megabonk (Unity x64, D3D11): starts, first screen at ~226 fps (waits for input).
+  - OpenAL installer from the SD card runs (noexec fix).
+  - Undertale (copy with CODEX.dll): page fault in i386 ntdll at start, SAME on DD-Proton 14.1 = not this layer.
+- Open: GPU windows' caption buttons draw as blank white boxes and their title text is missing (wfm frame fine);
+  sync is wineserver only (esync port removed; faster sync = follow-up); no x86_64 leg; no Wayland driver
+  (--without-wayland, X11 containers only). Not merged/released (user word); Actions on proton-wine disabled by GitHub.
+
 ## 2026-12-06 06:48 EST — build 5: esync removed (Bannerlator falls back to wineserver sync) (wine-12-rc1)
 - DiRT Showdown benchmark on build 4: esync (Bannerlator's default) = race at ~3 fps, GPU 3-5 %, CPU ~25 %; with
   Container-2 sync set to wineserver = 34 fps in the race and the benchmark completes: av 39.2 / min 20.2 fps
