@@ -1,6 +1,6 @@
 # wine-12-rc1 progress log (newest first)
 
-## 2026-12-06 06:57 EST — build 5: esync removed (Bannerlator falls back to wineserver sync) (wine-12-rc1)
+## 2026-12-06 06:48 EST — build 5: esync removed (Bannerlator falls back to wineserver sync) (wine-12-rc1)
 - DiRT Showdown benchmark on build 4: esync (Bannerlator's default) = race at ~3 fps, GPU 3-5 %, CPU ~25 %; with
   Container-2 sync set to wineserver = 34 fps in the race and the benchmark completes: av 39.2 / min 20.2 fps
   (game defaults 1024x768 2xMSAA, X11). Thread probe (esync): 80 threads, 6 job workers ~33 % CPU each, dxvk-cs
