@@ -1,5 +1,34 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 12:45 EST — builds 8-11: rest of the v19 patch set, GE game fixes, GN #85 tools (wine-12-rc1, CI)
+- Why: user wants every v19 patch on Wine 12 ("do them all until finished").
+- Build 8 (run 47678204481) failed: programs_explorer_win10_theme.patch uses IDI_SHELL_CONTROL_PANEL_ID, which v19
+  defines with its xp_add_control_panel() (Control Panel start-menu entry starts control.exe). Ported (e4c41a33).
+- Build 9 (run 47679189087) failed at link: ntsync_opt_in_device_fd undefined in wineserver.
+  CORRECTION of the build 6 entry: the NDK DOES ship linux/ntsync.h, but an older one without NTSYNC_IOC_EVENT_READ.
+  configure found it, so the bundled ntsync_tmp.h was never used and the whole in-process ntsync/esync block was
+  compiled out. The uapi patch now always uses ntsync_tmp.h on Android.
+- Build 10 (run 47680205414) failed at patching: sync/server_inproc_sync_c.patch had the old #ifdef as context. Fixed.
+- Rest of v19 (41 patches, android/patches/w12, in PATCHES order after the 80): GN #119 socket recv fast path
+  (placed by hand: fuzz had put it into send_socket; the reply field is new in Wine 12, make_requests regenerates the
+  protocol), image pool, GLX no_error guard, DiRT telemetry sendto, aarch64 PE dir for x64 builtins, offscreen check
+  cache (WINE_OFFSCREEN_CHECK_MS, default off), GN #133 emulated code writes (+report, +writable image sections),
+  Android shared-storage owner (file + directory SDs), WoW Forever ARM64EC dispatch (teb_data), ncrypt persisted keys
+  (Wine 12 already has upstream ECDSA), GN #72, GN #88 (Wine 12 framebuffer gamma program), no-unwind-progress guard,
+  V8 sandbox address report + Electron main, EA launcher wine_get_* hiding, stable MAC, and the 25 that applied
+  (emu_stack_release fixed: no kernel_stack_guard_size in Wine 12).
+- Not applicable on Wine 12 (listed in the PATCHES comment): qsort assert, native_system_info, winemenubuilder,
+  process_breakpoint_rip, unixlib_name, other-process rendering (4 patches; Wine 12 has no other-process surfaces,
+  v19 kept them off), GN #117, GN #107 + icuuc/icuin (Wine 12 ships ICU), wg_parser (Proton media converter).
+- GE-Proton game fixes: 14 of v19's 15 (android/ge-patches/game-fixes + build-scripts/apply-ge-patches.sh, marker per
+  patch); ai-limit refitted; MapleStory CharPrev not needed (Wine 12 CharPrevExA does not read *start).
+- Tools: GN #85 import thunks refitted into build-step0.sh TOOLS_PATCHES; x86_64-asm backport is upstream (ae2433e6).
+  Runner wine-tools cache key now covers build-step0.sh + tools patches (Nightlies 27c0ce09).
+- Local replay (tools/simpatch.sh on the host): 120 applied + 1 fuzzed, GE 14/14, make_requests ok; result equals the
+  reference tree.
+- CI: build 11 = Nightlies run 47680699777 (source ee0f1193). Device test: pending. Resume: on green install via
+  /sdcard/Download/w12/inst.sh, then desktop/wfm, AIO 8, DiRT esync + ntsync, DirectAudio, logcat.
+
 ## 2026-12-06 12:12 EST — build 7: + DirectAudio, XP + Windows 10 desktop (wine-12-rc1)
 - Build 6 (run 47676654664) failed to compile: the Sleep(0) throttle hunk landed (fuzz 3) inside NtDelayExecution's
   else-if chain; fixed by w12/dlls_ntdll_unix_sync.c_sleep0_reset_placement (one reset before the non-alertable sleeps).
