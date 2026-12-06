@@ -1,5 +1,21 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 12:02 EST — build 6: v19 feature set part 1: esync fixed, userspace ntsync, sync fixes, quick fixes (wine-12-rc1)
+- User: Wine 12 must have esync + ntsync like Proton and the v19 feature set ("debug stripped, arihany fixes, randr,
+  winemaxdll, esync, ntsync user space, unixlibs, directaudio, win10 theme and xp"); "do them all until finished".
+- ESYNC ROOT CAUSE: Wine 12's server/inproc_sync.c (and ntdll sync.c) compile the in-process sync code only under
+  NTSYNC_IOC_EVENT_READ, i.e. when linux/ntsync.h exists. The Android NDK has no such header, so the server built
+  the empty fallback: no esync objects, every esync wait fell back to the server plus a failed request first
+  (probe: 50 game threads in read(); DD-Proton 14.1 X11 esync: 54 in ppoll). Proton ships ntsync_tmp.h. Fix
+  w12/ntsync_uapi_header.patch (v19's ntsync_tmp.h when linux/ntsync.h is missing). Reference on the FIT, same
+  X11 container settings: DD-Proton 14.1 v19 esync DiRT benchmark av 129.3 / min 79.4 fps.
+- Re-added: esync/fsync (android/patches/sync, 17), userspace ntsync (v19 ntsync_userspace.patch refitted +
+  android/ntsync_android glue + CI builds GameNative/ntsync-android 7ce6435), v19 fixes alert_fd_close,
+  ntsync_wait_any_duplicates (#128), futex entry pool (l4nr3), i386 lost wake (maxjivi05) + GE stale-alert take,
+  Sleep(0) throttle (#119) + work reset.
+- Quick ones: shell32 drive-root copy guard (arihany fix 2), WINE_FAST_YIELD, WINEVMEMMAXSIZE.
+- CI gate now requires esync (WINEESYNC) + userspace ntsync strings. 75 patches.
+
 ## 2026-12-06 07:13 EST — build 5 DEVICE-PROVEN on the Pocket FIT; .wcp staged (wine-12-rc1 8364f91b)
 - CI: Nightlies run 47645816761 (source 0186f819 = code 8364f91b): 47/47 patches, no esync, FEX-unixlib search in.
   wcp sha256 8019b763c0d26761feb802c0efb5c0420280c65b1d3490340354dc6fed2d2b6a, staged on the FIT as

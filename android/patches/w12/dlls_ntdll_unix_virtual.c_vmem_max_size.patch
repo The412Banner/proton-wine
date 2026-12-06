@@ -1,0 +1,37 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index fcd7215ea61..ab19e9713e8 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -192,6 +192,7 @@ static void *working_set_limit   = (void *)0x7fff0000;
+ #endif
+ 
+ static void *host_addr_space_limit;  /* top of the host virtual address space */
++static SIZE_T vmem_max_size = 0;  /* WINEVMEMMAXSIZE: cap on a single VA allocation, in bytes (0 = unlimited) */
+ static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in wow64 */
+ 
+ static struct file_view *arm64ec_view;
+@@ -3510,6 +3511,14 @@ void virtual_init(void)
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+ #endif
+     host_addr_space_limit = get_host_addr_space_limit();
++    {
++        const char *vmem_max_size_env = getenv( "WINEVMEMMAXSIZE" );
++        if (vmem_max_size_env)
++        {
++            vmem_max_size = (SIZE_T)strtol( vmem_max_size_env, NULL, 10 ) << 20;
++            TRACE( "virtual memory max size: %ld\n", (long)vmem_max_size );
++        }
++    }
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
+ 
+     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
+@@ -5059,7 +5068,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ 
+     /* Round parameters to a page boundary */
+ 
+-    if (is_beyond_limit( 0, size, working_set_limit )) return STATUS_WORKING_SET_LIMIT_RANGE;
++    if (is_beyond_limit( 0, size, working_set_limit ) || (vmem_max_size > 0 && size > vmem_max_size))
++        return STATUS_WORKING_SET_LIMIT_RANGE;
+ 
+     if (*ret)
+     {

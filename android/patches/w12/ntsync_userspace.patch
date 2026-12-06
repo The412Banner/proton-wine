@@ -1,0 +1,733 @@
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index b14853ef6a9..9adcf7cdc37 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -5,7 +5,7 @@ IMPORTLIB = ntdll
+ IMPORTS   = $(SYMCRYPT_PE_LIBS) $(ZLIB_PE_LIBS) $(MUSL_PE_LIBS)
+ EXTRAINCL = $(SYMCRYPT_PE_CFLAGS) $(ZLIB_PE_CFLAGS)
+ UNIX_CFLAGS  = $(HWLOC_CFLAGS)
+-UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS)
++UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS) -lntsync_android
+ 
+ EXTRADLLFLAGS = -nodefaultlibs
+ 
+diff --git a/dlls/ntdll/unix/esync.c b/dlls/ntdll/unix/esync.c
+index 0cf9eb39708..842b08f93b9 100644
+--- a/dlls/ntdll/unix/esync.c
++++ b/dlls/ntdll/unix/esync.c
+@@ -64,6 +64,11 @@ int do_esync(void)
+     if (do_esync_cached == -1)
+         do_esync_cached = getenv("WINEESYNC") && atoi(getenv("WINEESYNC")) && !do_fsync();
+ 
++    /* WINENTSYNC=1 opt-in: the server picked ntsync, so esync steps aside in
++     * this process too. ntsync_opt_in_active is only ever set in
++     * server_init_process() on an ntsync reply under WINENTSYNC, so with the
++     * variable unset this returns exactly the env-based value as before. */
++    if (ntsync_opt_in_active) return 0;
+     return do_esync_cached;
+ #else
+     static int once;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index d9ca8bd0499..a951672a1fe 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -82,6 +82,10 @@
+ #include "unix_private.h"
+ #include "ddk/wdm.h"
+ 
++#ifdef __ANDROID__
++#include "../../../android/ntsync_android/ntsync_wine_glue.h"
++#endif
++
+ WINE_DEFAULT_DEBUG_CHANNEL(server);
+ WINE_DECLARE_DEBUG_CHANNEL(syscall);
+ 
+@@ -1799,10 +1803,30 @@ void server_init_process( struct thread_data *data )
+                 inproc_device_fd = ESYNC_USED_BY_SERVER;
+                 esync_init( wine_server_receive_fd( &handle ) );
+             }
++#ifdef __ANDROID__
++            /* WINENTSYNC=1 userspace ntsync: no device fd, attach to the
++             * shared-memory region. The server only sends this sentinel when
++             * WINENTSYNC=1 was set for it, so the default path never gets here. */
++            else if (reply->inproc_device == NTSYNC_ANDROID_USED_BY_SERVER)
++            {
++                int err = ntsync_init( NULL );
++                if (err)
++                    fatal_error( "wineserver uses userspace ntsync (WINENTSYNC=1) but this process "
++                                 "cannot attach to its region (error %d); check that TMPDIR or "
++                                 "NTSYNC_SHM is the same for every Wine process.\n", err );
++                inproc_device_fd = 0;
++                ntsync_userspace = 1;
++                ntsync_opt_in_active = 1;
++            }
++#endif
+             else if (reply->inproc_device)
+             {
+                 inproc_device_fd = wine_server_receive_fd( &handle );
+                 assert( handle == reply->inproc_device );
++#ifdef __ANDROID__
++                /* kernel ntsync picked under the WINENTSYNC=1 opt-in: esync steps aside */
++                if (ntsync_opt_in_requested()) ntsync_opt_in_active = 1;
++#endif
+             }
+         }
+     }
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 8b825ba538c..8f61e385d2d 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -78,10 +78,20 @@
+ #include "esync.h"
+ #include "fsync.h"
+ 
++#ifdef __ANDROID__
++#include "../../../android/ntsync_android/ntsync_wine_glue.h"
++#endif
++
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+ HANDLE keyed_event = 0;
+ int inproc_device_fd = -1;
++/* 1 only when the server reported userspace ntsync (NTSYNC_ANDROID_USED_BY_SERVER,
++ * i.e. WINENTSYNC=1); inproc_device_fd is a dummy 0 then, not a /dev/ntsync fd */
++int ntsync_userspace = 0;
++/* 1 only when the server chose an ntsync backend under WINENTSYNC=1; makes
++ * do_esync() step aside (see esync.c). Never set without WINENTSYNC. */
++int ntsync_opt_in_active = 0;
+ 
+ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
+ {
+@@ -316,8 +326,151 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
+ 
+ #ifdef NTSYNC_IOC_EVENT_READ
+ 
++#ifdef __ANDROID__
++/* Userspace ntsync (libntsync_android): same semantics as the kernel ioctls,
++ * but objects are uint32 handles in a shared-memory region instead of fds. */
++
++static NTSTATUS userspace_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
++{
++    uint32_t prev = count;
++    int ret = ntsync_sem_release( obj, &prev );
++    if (ret == -EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++    if (ret) return errno_to_status( -ret );
++    if (prev_count) *prev_count = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    struct ntsync_sem_args args = {0};
++    int ret = ntsync_sem_read( obj, &args );
++    if (ret) return errno_to_status( -ret );
++    info->CurrentCount = args.count;
++    info->MaximumCount = args.max;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_set_event_obj( int obj, LONG *prev_state )
++{
++    uint32_t prev;
++    int ret = ntsync_event_set( obj, &prev );
++    if (ret) return errno_to_status( -ret );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_reset_event_obj( int obj, LONG *prev_state )
++{
++    uint32_t prev;
++    int ret = ntsync_event_reset( obj, &prev );
++    if (ret) return errno_to_status( -ret );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_pulse_event_obj( int obj, LONG *prev_state )
++{
++    uint32_t prev;
++    int ret = ntsync_event_pulse( obj, &prev );
++    if (ret) return errno_to_status( -ret );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
++{
++    struct ntsync_event_args args = {0};
++    int ret = ntsync_event_read( obj, &args );
++    if (ret) return errno_to_status( -ret );
++    info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
++    info->EventState = args.signaled;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_release_mutex_obj( int obj, LONG *prev_count )
++{
++    struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
++    int ret = ntsync_mutex_unlock( obj, &args );
++    if (ret == -EOVERFLOW) return STATUS_MUTANT_LIMIT_EXCEEDED;
++    if (ret == -EPERM) return STATUS_MUTANT_NOT_OWNED;
++    if (ret) return errno_to_status( -ret );
++    if (prev_count) *prev_count = 1 - args.count;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
++{
++    struct ntsync_mutex_args args = {0};
++    int ret = ntsync_mutex_read( obj, &args );
++    if (ret == -EOWNERDEAD)
++    {
++        info->AbandonedState = TRUE;
++        info->OwnedByCaller = FALSE;
++        info->CurrentCount = 1;
++        return STATUS_SUCCESS;
++    }
++    if (ret) return errno_to_status( -ret );
++    info->AbandonedState = FALSE;
++    info->OwnedByCaller = (args.owner == GetCurrentThreadId());
++    info->CurrentCount = 1 - args.count;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS userspace_wait_objs( DWORD count, const int *objs, WAIT_TYPE type,
++                                     int alert_fd, const LARGE_INTEGER *timeout )
++{
++    struct ntsync_wait_args args = {0};
++    struct timespec now;
++    int ret;
++
++    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)
++    {
++        args.timeout = ~(uint64_t)0;
++    }
++    else if (timeout->QuadPart <= 0)
++    {
++        clock_gettime( CLOCK_MONOTONIC, &now );
++        args.timeout = ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
++    }
++    else
++    {
++        args.timeout = (timeout->QuadPart * 100) - (SECS_1601_TO_1970 * NSECPERSEC);
++        args.flags |= NTSYNC_WAIT_REALTIME;
++    }
++
++    args.objs = (uintptr_t)objs;
++    args.count = count;
++    args.owner = GetCurrentThreadId();
++    args.index = ~0u;
++    args.alert = alert_fd;
++
++    if (type != WaitAll || count == 1) ret = ntsync_wait_any( &args );
++    else ret = ntsync_wait_all( &args );
++
++    if (!ret)
++    {
++        if (args.index == count)
++        {
++            static const LARGE_INTEGER zero_timeout;
++
++            ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero_timeout );
++            assert( ret == STATUS_USER_APC );
++            return ret;
++        }
++
++        return type != WaitAll ? args.index : 0;
++    }
++    if (ret == -EOWNERDEAD) return STATUS_ABANDONED + (type != WaitAll ? args.index : 0);
++    if (ret == -ETIMEDOUT) return STATUS_TIMEOUT;
++    return errno_to_status( -ret );
++}
++#endif  /* __ANDROID__ */
++
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_release_semaphore_obj( obj, count, prev_count );
++#endif
+     if (ioctl( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
+     {
+         if (errno == EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+@@ -329,6 +482,9 @@ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_c
+ 
+ static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_query_semaphore_obj( obj, info );
++#endif
+     struct ntsync_sem_args args = {0};
+     if (ioctl( obj, NTSYNC_IOC_SEM_READ, &args ) < 0) return errno_to_status( errno );
+     info->CurrentCount = args.count;
+@@ -338,6 +494,9 @@ static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION
+ 
+ static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_set_event_obj( obj, prev_state );
++#endif
+     __u32 prev;
+     if (ioctl( obj, NTSYNC_IOC_EVENT_SET, &prev ) < 0) return errno_to_status( errno );
+     if (prev_state) *prev_state = prev;
+@@ -346,6 +505,9 @@ static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
+ 
+ static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_reset_event_obj( obj, prev_state );
++#endif
+     __u32 prev;
+     if (ioctl( obj, NTSYNC_IOC_EVENT_RESET, &prev ) < 0) return errno_to_status( errno );
+     if (prev_state) *prev_state = prev;
+@@ -354,6 +516,9 @@ static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
+ 
+ static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_pulse_event_obj( obj, prev_state );
++#endif
+     __u32 prev;
+     if (ioctl( obj, NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) return errno_to_status( errno );
+     if (prev_state) *prev_state = prev;
+@@ -362,6 +527,9 @@ static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
+ 
+ static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_query_event_obj( obj, info );
++#endif
+     struct ntsync_event_args args = {0};
+     if (ioctl( obj, NTSYNC_IOC_EVENT_READ, &args ) < 0) return errno_to_status( errno );
+     info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
+@@ -371,6 +539,9 @@ static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
+ 
+ static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_release_mutex_obj( obj, prev_count );
++#endif
+     struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
+     if (ioctl( obj, NTSYNC_IOC_MUTEX_UNLOCK, &args ) < 0)
+     {
+@@ -384,6 +555,9 @@ static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
+ 
+ static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_query_mutex_obj( obj, info );
++#endif
+     struct ntsync_mutex_args args = {0};
+     if (ioctl( obj, NTSYNC_IOC_MUTEX_READ, &args ) < 0)
+     {
+@@ -405,6 +579,9 @@ static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
+                                  int alert_fd, const LARGE_INTEGER *timeout )
+ {
++#ifdef __ANDROID__
++    if (ntsync_userspace) return userspace_wait_objs( count, objs, type, alert_fd, timeout );
++#endif
+     struct ntsync_wait_args args = {0};
+     unsigned long request;
+     struct timespec now;
+@@ -640,7 +817,8 @@ static void release_inproc_sync( struct inproc_sync *sync )
+     LONG ref = InterlockedDecrement( &sync->refcount );
+ 
+     assert( ref >= 0 );
+-    if (!ref) close( fd );
++    /* userspace ntsync objects are owned by the server; nothing to close */
++    if (!ref && !ntsync_userspace) close( fd );
+ }
+ 
+ static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
+@@ -681,8 +859,13 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+         {
+             obj_handle_t fd_handle;
+             sync->refcount = 1;
+-            sync->fd = wine_server_receive_fd( &fd_handle );
+-            assert( wine_server_ptr_handle(fd_handle) == handle );
++            /* userspace ntsync object handle is passed in sync_shm_idx */
++            if (ntsync_userspace) sync->fd = reply->sync_shm_idx;
++            else
++            {
++                sync->fd = wine_server_receive_fd( &fd_handle );
++                assert( wine_server_ptr_handle(fd_handle) == handle );
++            }
+             sync->access = reply->access;
+             sync->type = reply->type;
+             sync->closed = 0;
+@@ -925,6 +1108,8 @@ int get_inproc_alert_fd(void)
+             if (!server_call_unlocked( req ))
+             {
+                 if (do_fsync()) data->alert_fd = fd = reply->sync_shm_idx;
++                /* userspace ntsync alert event handle; valid in every process */
++                else if (ntsync_userspace) data->alert_fd = fd = reply->sync_shm_idx;
+                 else
+                 {
+                     data->alert_fd = fd = wine_server_receive_fd( &token );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 56e1f4bcfbe..49676b0662d 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -231,6 +231,8 @@ extern USHORT supported_machines[8];
+ extern BOOL process_exiting;
+ extern HANDLE keyed_event;
+ extern int inproc_device_fd;
++extern int ntsync_userspace;      /* WINENTSYNC=1 + server chose userspace ntsync */
++extern int ntsync_opt_in_active;  /* WINENTSYNC=1 + server chose an ntsync backend */
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+ extern pthread_mutex_t fd_cache_mutex;
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 50101840c76..fdbde2611cd 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -54,6 +54,6 @@ SOURCES = \
+ 	winstation.c
+ 
+ UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS) -lntsync_android
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/esync.c b/server/esync.c
+index 3ff60371fc7..dbe96fb62e3 100644
+--- a/server/esync.c
++++ b/server/esync.c
+@@ -56,13 +56,26 @@ static int create_memfd(const char *name)
+ }
+ #endif
+ 
++#ifdef __ANDROID__
++extern int ntsync_opt_in_device_fd(void);  /* inproc_sync.c */
++#endif
++
+ int do_esync(void)
+ {
+ #ifdef HAVE_SYS_EVENTFD_H
+     static int do_esync_cached = -1;
+ 
+     if (do_esync_cached == -1)
++    {
+         do_esync_cached = getenv("WINEESYNC") && atoi(getenv("WINEESYNC")) && !do_fsync();
++#ifdef __ANDROID__
++        /* WINENTSYNC=1 opt-in: a working ntsync backend (kernel or userspace)
++         * replaces esync. Without WINENTSYNC, ntsync_opt_in_device_fd() is -1
++         * and this changes nothing; a failed opt-in is -1 too (esync fallback). */
++        if (do_esync_cached && ntsync_opt_in_device_fd() >= 0)
++            do_esync_cached = 0;
++#endif
++    }
+ 
+     return do_esync_cached;
+ #else
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 52a36cb2194..62bf2705777 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -45,6 +45,22 @@
+ # include "ntsync_tmp.h"  /* the Android NDK has no linux/ntsync.h (same header as Proton) */
+ #endif
+ 
++#ifdef __ANDROID__
++#include "../android/ntsync_android/ntsync_wine_glue.h"
++/* 1 only when WINENTSYNC=1 selected the userspace backend (libntsync_android);
++ * 0 in every other configuration, which keeps all the branches below dead. */
++static int ntsync_userspace;
++#endif
++
++int ntsync_userspace_active(void)
++{
++#ifdef __ANDROID__
++    return ntsync_userspace;
++#else
++    return 0;
++#endif
++}
++
+ #ifdef NTSYNC_IOC_EVENT_READ
+ 
+ #include <fcntl.h>
+@@ -52,15 +68,97 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#ifdef __ANDROID__
++/* WINENTSYNC=1 opt-in. Returns a usable /dev/ntsync fd, 0 for the userspace
++ * backend, or -1 (not requested, disabled by PROTON_NO_NTSYNC, or no backend
++ * could be brought up -> the caller carries on exactly as without the opt-in,
++ * i.e. esync when WINEESYNC=1). Evaluated once; it never calls do_esync(). */
++int ntsync_opt_in_device_fd(void)
++{
++    static int fd = -2;
++    if (fd == -2)
++    {
++        fd = -1;
++        if (ntsync_opt_in_requested())
++        {
++            int dev = open( "/dev/ntsync", O_CLOEXEC | O_RDONLY );
++            if (dev >= 0)
++            {
++                /* the node can exist but be unusable (SELinux, seccomp): probe it */
++                struct ntsync_event_args args = {0};
++                int probe = ioctl( dev, NTSYNC_IOC_CREATE_EVENT, &args );
++                if (probe < 0)
++                {
++                    close( dev );
++                    dev = -1;
++                }
++                else close( probe );
++            }
++            if (dev >= 0)
++            {
++                fd = dev;
++                fprintf( stderr, "ntsync: WINENTSYNC set, using kernel /dev/ntsync.\n" );
++            }
++            else
++            {
++                int ret = ntsync_init( NULL );
++                if (!ret)
++                {
++                    fd = 0;  /* no device fd: objects live in a shared-memory region */
++                    ntsync_userspace = 1;
++                    fprintf( stderr, "ntsync: WINENTSYNC set, no usable /dev/ntsync, using userspace ntsync.\n" );
++                }
++                else
++                    fprintf( stderr, "ntsync: WINENTSYNC set but userspace ntsync init failed (%d); "
++                             "falling back to the default synchronization.\n", ret );
++            }
++        }
++    }
++    return fd;
++}
++#endif
++
+ int get_inproc_device_fd(void)
+ {
+     static int fd = -2;
+-    if (do_fsync()) return FSYNC_USED_BY_SERVER;
+-    if (do_esync()) return ESYNC_USED_BY_SERVER;
+-    if (fd == -2) fd = open( "/dev/ntsync", O_CLOEXEC | O_RDONLY );
++    if (fd == -2)
++    {
++#ifdef __ANDROID__
++        /* WINENTSYNC=1: kernel or userspace ntsync wins over esync/fsync */
++        if ((fd = ntsync_opt_in_device_fd()) >= 0)
++            do_fsync_cached = 0;
++        else
++#endif
++        if (do_fsync()) fd = FSYNC_USED_BY_SERVER;
++        else if (do_esync()) fd = ESYNC_USED_BY_SERVER;
++        else fd = open( "/dev/ntsync", O_CLOEXEC | O_RDONLY );
++    }
+     return fd;
+ }
+ 
++#ifdef __ANDROID__
++static int create_userspace_event( const struct ntsync_event_args *args )
++{
++    uint32_t handle;
++    if (ntsync_create_event( &handle, args )) return -1;
++    return (int)handle;
++}
++
++static int create_userspace_mutex( const struct ntsync_mutex_args *args )
++{
++    uint32_t handle;
++    if (ntsync_create_mutex( &handle, args )) return -1;
++    return (int)handle;
++}
++
++static int create_userspace_sem( const struct ntsync_sem_args *args )
++{
++    uint32_t handle;
++    if (ntsync_create_sem( &handle, args )) return -1;
++    return (int)handle;
++}
++#endif
++
+ struct inproc_sync
+ {
+     struct object          obj;  /* object header */
+@@ -112,6 +210,10 @@ struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
+     else
+     {
+         event->type = INPROC_SYNC_INTERNAL;
++#ifdef __ANDROID__
++        if (ntsync_userspace) event->fd = create_userspace_event( &args );
++        else
++#endif
+         event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+     }
+     list_init( &event->entry );
+@@ -146,6 +248,10 @@ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+     else
+     {
+         event->type = INPROC_SYNC_EVENT;
++#ifdef __ANDROID__
++        if (ntsync_userspace) event->fd = create_userspace_event( &args );
++        else
++#endif
+         event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+     }
+     list_init( &event->entry );
+@@ -180,6 +286,10 @@ struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int co
+     else
+     {
+         mutex->type = INPROC_SYNC_MUTEX;
++#ifdef __ANDROID__
++        if (ntsync_userspace) mutex->fd = create_userspace_mutex( &args );
++        else
++#endif
+         mutex->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_MUTEX, &args );
+     }
+     list_add_tail( &inproc_mutexes, &mutex->entry );
+@@ -214,6 +324,10 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+     else
+     {
+         sem->type = INPROC_SYNC_SEMAPHORE;
++#ifdef __ANDROID__
++        if (ntsync_userspace) sem->fd = create_userspace_sem( &args );
++        else
++#endif
+         sem->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_SEM, &args );
+     }
+     list_init( &sem->entry );
+@@ -240,7 +354,11 @@ void signal_inproc_sync( struct inproc_sync *sync )
+     if (debug_level) fprintf( stderr, "set_inproc_event %d\n", sync->fd );
+     if (do_fsync()) fsync_set_event( sync->fd );
+     else if (do_esync()) esync_set_event( sync->fd, sync->esync_shm_idx, sync->type );
+-    else            ioctl( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
++#ifdef __ANDROID__
++    else if (ntsync_userspace) ntsync_event_set( sync->fd, &count );
++#endif
++    else
++        ioctl( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
+ }
+ 
+ void reset_inproc_sync( struct inproc_sync *sync )
+@@ -249,7 +367,11 @@ void reset_inproc_sync( struct inproc_sync *sync )
+     if (debug_level) fprintf( stderr, "reset_inproc_event %d\n", sync->fd );
+     if (do_fsync()) fsync_reset_event( sync->fd );
+     else if (do_esync()) esync_reset_event( sync->fd, sync->esync_shm_idx, sync->type );
+-    else            ioctl( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
++#ifdef __ANDROID__
++    else if (ntsync_userspace) ntsync_event_reset( sync->fd, &count );
++#endif
++    else
++        ioctl( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
+ }
+ 
+ static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
+@@ -271,7 +393,11 @@ static void inproc_sync_destroy( struct object *obj )
+     struct inproc_sync *sync = (struct inproc_sync *)obj;
+     assert( obj->ops == &inproc_sync_ops );
+     list_remove( &sync->entry );
+-    close( sync->fd );
++    if (do_fsync()) fsync_free_shm_idx( sync->fd );
++#ifdef __ANDROID__
++    else if (ntsync_userspace) ntsync_close( sync->fd );
++#endif
++    else            close( sync->fd );
+ }
+ 
+ void abandon_inproc_mutexes( thread_id_t tid )
+@@ -292,7 +418,13 @@ void abandon_inproc_mutexes( thread_id_t tid )
+     }
+ 
+     LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry )
++    {
++#ifdef __ANDROID__
++        if (ntsync_userspace) ntsync_mutex_kill( mutex->fd, tid );
++        else
++#endif
+         ioctl( mutex->fd, NTSYNC_IOC_MUTEX_KILL, &tid );
++    }
+ }
+ 
+ static int get_obj_inproc_sync( struct object *obj, int *type, unsigned int *esync_shm_idx )
+@@ -381,6 +513,10 @@ DECL_HANDLER(get_inproc_sync_fd)
+         reply->sync_shm_idx = esync_shm_idx;
+         send_client_fd( current->process, fd, req->handle );
+     }
++#ifdef __ANDROID__
++    /* userspace ntsync object handle; valid in every process, no fd passing */
++    else if (ntsync_userspace_active()) reply->sync_shm_idx = fd;
++#endif
+     else send_client_fd( current->process, fd, req->handle );
+ 
+     release_object( obj );
+diff --git a/server/process.c b/server/process.c
+index a86d588259d..0f509253cec 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -64,6 +64,11 @@
+ #include "user.h"
+ #include "security.h"
+ 
++#ifdef __ANDROID__
++#include "../android/ntsync_android/ntsync_wine_glue.h"
++extern int ntsync_userspace_active(void);  /* inproc_sync.c */
++#endif
++
+ /* process object */
+ 
+ static struct list process_list = LIST_INIT(process_list);
+@@ -740,6 +745,11 @@ static void process_destroy( struct object *obj )
+     if (process->id) free_ptid( process->id );
+     if (process->token) release_object( process->token );
+     if (process->sync) release_object( process->sync );
++#ifdef __ANDROID__
++    /* userspace ntsync has no fd-close-on-death hook: reclaim objects whose
++     * creator process is gone (only ever when WINENTSYNC=1 selected it) */
++    if (ntsync_userspace_active()) ntsync_sweep_dead();
++#endif
+     list_remove( &process->rawinput_entry );
+     free( process->rawinput_devices );
+     free( process->dir_cache );
+diff --git a/server/thread.c b/server/thread.c
+index cb585a4ad0a..6269761d7ca 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -62,6 +62,12 @@
+ #include "fsync.h"
+ 
+ 
++#ifdef __ANDROID__
++#include "../android/ntsync_android/ntsync_wine_glue.h"
++#endif
++/* inproc_sync.c: 1 only when WINENTSYNC=1 selected userspace ntsync */
++extern int ntsync_userspace_active(void);
++
+ /* thread queues */
+ 
+ struct thread_wait
+@@ -1773,8 +1779,17 @@ DECL_HANDLER(init_first_thread)
+     }
+     else if ((fd = get_inproc_device_fd()) >= 0)
+     {
+-        reply->inproc_device = get_process_id( process ) | 1;
+-        send_client_fd( process, fd, reply->inproc_device );
++#ifdef __ANDROID__
++        /* userspace ntsync needs no device fd; the client attaches to the
++         * shared-memory region itself */
++        if (ntsync_userspace_active())
++            reply->inproc_device = NTSYNC_ANDROID_USED_BY_SERVER;
++        else
++#endif
++        {
++            reply->inproc_device = get_process_id( process ) | 1;
++            send_client_fd( process, fd, reply->inproc_device );
++        }
+     }
+ }
+ 
+@@ -2409,6 +2424,8 @@ DECL_HANDLER(get_inproc_alert_fd)
+ 
+     if ((fd = get_inproc_sync_fd( current->alert_sync )) < 0) set_error( STATUS_INVALID_PARAMETER );
+     else if (do_fsync()) reply->sync_shm_idx = fd;
++    /* userspace ntsync alert event handle; valid in every process */
++    else if (ntsync_userspace_active()) reply->sync_shm_idx = fd;
+     else
+     {
+         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */

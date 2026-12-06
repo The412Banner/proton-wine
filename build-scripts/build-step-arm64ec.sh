@@ -76,6 +76,35 @@ do
     echo "16KB page size support enabled"
   fi
 
+  if [ "$arg" == "--build-ntsync-android" ];
+  then
+    # Userspace ntsync backend, used ONLY when WINENTSYNC=1 is set at runtime
+    # (esync stays the default). ntsync-android by Joshua Tam (joshuatam,
+    # GameNative), https://github.com/GameNative/ntsync-android, LGPL-3.0-only;
+    # the workflow checks it out pinned to 7ce6435. Statically linked into
+    # ntdll.so and wineserver (-lntsync_android in both UNIX_LIBS), so the
+    # link is unconditional and a failed build here must stop the layer.
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+    NTSYNC_DIR="${NTSYNC_ANDROID_DIR:-$PROJECT_ROOT/../ntsync-android}"
+    NTSYNC_TRIPLE=aarch64-linux-android
+    if [ ! -f "$NTSYNC_DIR/Cargo.toml" ]; then
+        echo "FATAL: ntsync-android not found at $NTSYNC_DIR"
+        exit 1
+    fi
+    echo "Building libntsync_android.a ($NTSYNC_TRIPLE) from $NTSYNC_DIR @ $(git -C "$NTSYNC_DIR" rev-parse HEAD 2>/dev/null)"
+    rustup target add "$NTSYNC_TRIPLE" || exit $?
+    # Build from the crate root so its .cargo/config.toml applies (it only
+    # matters for the cdylib; the static archive takes the page alignment of
+    # ntdll.so/wineserver, i.e. this script's LDFLAGS).
+    ( cd "$NTSYNC_DIR" && env CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/$TARGET-clang" AR="$TOOLCHAIN/llvm-ar" \
+        cargo build --release --locked --target "$NTSYNC_TRIPLE" ) || { echo "FATAL: ntsync-android build failed"; exit 1; }
+    mkdir -p "$deps/lib"
+    cp "$NTSYNC_DIR/target/$NTSYNC_TRIPLE/release/libntsync_android.a" "$deps/lib/" || { echo "FATAL: libntsync_android.a missing"; exit 1; }
+    rm -f "$deps/lib/libntsync_android.so"
+    echo "Copied libntsync_android.a ($NTSYNC_TRIPLE) to $deps/lib/"
+  fi
+
   if [ "$arg" == "--build-sysvshm" ];
   then
     # Build android_sysvshm library
@@ -220,6 +249,34 @@ do
       "p141/server_file.c_directory_users_ace.patch"
       "p141/dlls_ntdll_unix_file.c_xattr_less_filesystems.patch"
       "p141/dlls_ntdll_unix_file.c_case_folding_missing_file.patch"
+      "p141/dlls_shell32_shlfileop.c.patch"
+      "w12/dlls_ntdll_unix_sync.c_fast_yield.patch"
+      "w12/dlls_ntdll_unix_virtual.c_vmem_max_size.patch"
+      "w12/ntsync_uapi_header.patch"
+      "sync/create_dlls_ntdll_unix_fsync_c.patch"
+      "sync/create_dlls_ntdll_unix_fsync_h.patch"
+      "sync/dlls_ntdll_unix_unix_private_h.patch"
+      "sync/create_server_fsync_c.patch"
+      "sync/create_server_fsync_h.patch"
+      "sync/create_dlls_ntdll_unix_esync_c.patch"
+      "sync/create_dlls_ntdll_unix_esync_h.patch"
+      "sync/create_server_esync_c.patch"
+      "sync/create_server_esync_h.patch"
+      "sync/server_protocol_def.patch"
+      "sync/dlls_ntdll_Makefile_in.patch"
+      "sync/server_Makefile_in.patch"
+      "sync/dlls_ntdll_unix_sync_c.patch"
+      "sync/dlls_ntdll_unix_server_c.patch"
+      "sync/server_main_c.patch"
+      "sync/server_thread_c.patch"
+      "sync/server_inproc_sync_c.patch"
+      "w12/ntsync_userspace.patch"
+      "p141/dlls_ntdll_unix_sync.c_ntsync_wait_any_duplicates.patch"
+      "p141/dlls_ntdll_unix_thread.c_alert_fd_close.patch"
+      "w12/dlls_ntdll_sync.c_futex_entry_pool.patch"
+      "w12/dlls_ntdll_sync.c_i386_lost_wake.patch"
+      "w12/dlls_ntdll_unix_sync_c_sleep0_yield_throttle.patch"
+      "w12/dlls_ntdll_unix_sync.c_sleep0_work_reset.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's

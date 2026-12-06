@@ -1,0 +1,45 @@
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 2cf02600329..06225ccd2e9 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1153,6 +1153,15 @@ int get_inproc_alert_fd(void)
+     return fd;
+ }
+ 
++/* Whether the thread's alert_fd is a file descriptor that pthread_exit_wrapper() may close. With userspace
++ * ntsync it caches the alert event's object index instead, and closing that number closed an unrelated
++ * fd at every thread exit (Android fdsan then aborts the fd's owner). Same problem Valve fixed for the
++ * fsync index in 707bb01fbfc (Paul Gofman). */
++BOOL inproc_alert_fd_is_fd(void)
++{
++    return !ntsync_userspace && !do_fsync();
++}
++
+ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                              BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 23e2263ea47..7daf2f8523d 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1140,7 +1140,7 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+     struct thread_data *data = get_thread_data();
+-    close( data->alert_fd );
++    if (inproc_alert_fd_is_fd()) close( data->alert_fd );
+     close( data->wait_fd[0] );
+     close( data->wait_fd[1] );
+     close( data->reply_fd );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 49676b0662d..54dd5cb95ae 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -52,6 +52,7 @@ static const WORD current_machine = IMAGE_FILE_MACHINE_ARM64;
+ #endif
+ extern WORD native_machine;
+ extern int get_inproc_alert_fd(void);  /* sync.c; non-static for esync.c */
++extern BOOL inproc_alert_fd_is_fd(void);
+ extern ULONG cpu_count;
+ 
+ static const BOOL is_win64 = (sizeof(void *) > sizeof(int));

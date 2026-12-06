@@ -1,0 +1,92 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index f4090d5ed23..52fec459deb 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -834,6 +834,33 @@ struct futex_queue
+ 
+ static struct futex_queue futex_queues[256];
+ 
++/* Waiters take their queue entry from here rather than from their stack. A thread terminated inside
++ * RtlWaitOnAddress() leaves its entry queued, and its stack is freed with it, so a later wake on that queue
++ * would fault while holding the spinlock. An entry here stays readable; the wake removes it and alerting the
++ * dead thread's id does nothing. Its slot is lost, which is why running out falls back to the stack.
++ * (l4nr3, ported from proton_11.14.1-DroidDeck) */
++static struct futex_entry futex_entries[4096];
++
++static struct futex_entry *get_futex_entry( struct futex_entry *fallback )
++{
++    DWORD tid = GetCurrentThreadId();
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(futex_entries); i++)
++    {
++        struct futex_entry *entry = &futex_entries[((tid >> 2) + i) % ARRAY_SIZE(futex_entries)];
++
++        if (!InterlockedCompareExchange( (LONG *)&entry->tid, tid, 0 )) return entry;
++    }
++    fallback->tid = tid;
++    return fallback;
++}
++
++static void put_futex_entry( struct futex_entry *entry )
++{
++    InterlockedExchange( (LONG *)&entry->tid, 0 );
++}
++
+ static struct futex_queue *get_futex_queue( const void *addr )
+ {
+     ULONG_PTR val = (ULONG_PTR)addr;
+@@ -876,7 +903,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+                                   const LARGE_INTEGER *timeout )
+ {
+     struct futex_queue *queue = get_futex_queue( addr );
+-    struct futex_entry entry;
++    struct futex_entry stack_entry, *entry;
+     NTSTATUS ret;
+ 
+     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
+@@ -884,8 +911,8 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     if (size != 1 && size != 2 && size != 4 && size != 8)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    entry.addr = addr;
+-    entry.tid = GetCurrentThreadId();
++    entry = get_futex_entry( &stack_entry );
++    entry->addr = addr;
+ 
+     spin_lock( &queue->lock );
+ 
+@@ -894,26 +921,29 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     if (!compare_addr( addr, cmp, size ))
+     {
+         spin_unlock( &queue->lock );
++        put_futex_entry( entry );
+         return STATUS_SUCCESS;
+     }
+ 
+     if (!queue->queue.next)
+         list_init( &queue->queue );
+-    list_add_tail( &queue->queue, &entry.entry );
++    list_add_tail( &queue->queue, &entry->entry );
+ 
+     spin_unlock( &queue->lock );
+ 
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
+ 
+     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+-    if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
++    if (ReadPointerAcquire( (void * volatile *)&entry->addr ))
+     {
+         spin_lock( &queue->lock );
+-        if (entry.addr)
+-            list_remove( &entry.entry );
++        if (entry->addr)
++            list_remove( &entry->entry );
+         spin_unlock( &queue->lock );
+     }
+ 
++    put_futex_entry( entry );
++
+     TRACE("returning %#lx\n", ret);
+ 
+     if (ret == STATUS_ALERTED) ret = STATUS_SUCCESS;

@@ -1,0 +1,24 @@
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 269990c93ef..04d20a5c310 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2398,6 +2398,19 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+  */
+ NTSTATUS WINAPI NtYieldExecution(void)
+ {
++    static int fast_yield = -1;
++
++    if (fast_yield < 0)
++    {
++        const char *e = getenv( "WINE_FAST_YIELD" );
++        fast_yield = e && atoi( e );
++    }
++    if (fast_yield)
++    {
++        usleep( 0 );
++        return STATUS_SUCCESS;
++    }
++
+ #if defined(__APPLE__)
+     return swtch() ? STATUS_SUCCESS : STATUS_NO_YIELD_PERFORMED;
+ #elif defined(HAVE_SCHED_YIELD)

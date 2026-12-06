@@ -1,0 +1,258 @@
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index f7fa0b5d322..82724308bf1 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2586,31 +2586,176 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
+  *
+  * WINE_SLEEP0_THROTTLE=0 disables it, WINE_SLEEP0_THROTTLE=<iters>[,<usec>] sets
+  * the threshold and the sleep length.
++ *
++ * Work: the thread's own CPU time (CLOCK_THREAD_CPUTIME_ID) between two yields. A
++ * loop that yields a few times per frame while waiting on another thread and runs
++ * faster than SLEEP0_WINDOW per frame never started a new run, so every frame got
++ * the sleep (AIO DirectDraw at ~2800 fps capped to ~1460). An idle spinner also sees
++ * a gap of 20-100 us every 10-50 ms (interrupt and scheduler time charged to it), so
++ * one such gap must not end its run. A new run starts after more than
++ * SLEEP0_DEFAULT_BIG_USEC of work, or after two gaps of more than
++ * SLEEP0_DEFAULT_WORK_USEC less than SLEEP0_WORK_PERIOD apart (a frame loop).
++ * WINE_SLEEP0_THROTTLE=<iters>,<usec>,<work_us>,<big_us>; work_us 0 turns it off.
++ *
++ * WINE_SLEEP0_THROTTLE_SKIP: graphics APIs whose processes are never throttled, a
++ * comma list of dx7 dx8 dx9 dx10 dx11 dx12 gl vk, or "none"; default dx7 (DirectDraw
++ * loops run at thousands of fps with too little work per frame to be told apart from
++ * an idle spinner on fast devices). A process's API is the first in sleep0_apis whose
++ * DLL it has mapped (noted by sleep0_note_image() at image map time; Android maps
++ * images into anonymous memory, so /proc/self/maps has no DLL names).
+  */
+ #define SLEEP0_DEFAULT_ITERS 50000  /* > 100 ms of uninterrupted Sleep(0) */
+ #define SLEEP0_DEFAULT_USEC  250
+ #define SLEEP0_WINDOW        (2 * TICKSPERSEC / 1000)  /* 2 ms */
++#define SLEEP0_DEFAULT_WORK_USEC   50
++#define SLEEP0_DEFAULT_BIG_USEC    500
++#define SLEEP0_WORK_PERIOD         (2 * TICKSPERSEC / 1000)  /* 2 ms */
+ 
+ static pthread_once_t sleep0_once = PTHREAD_ONCE_INIT;
+ static unsigned int sleep0_iters;
+ static unsigned int sleep0_usec;
++static ULONGLONG sleep0_work_ns;
++static ULONGLONG sleep0_big_ns;
++
++static const struct
++{
++    const char *tag, *name, *dll[3];
++} sleep0_apis[] =
++{
++    /* order matters: wrappers load the API below them (d3d8 -> d3d9, d3d10 -> d3d11) */
++    { "dx7",  "DirectX 7",  { "ddraw.dll" } },
++    { "dx8",  "DirectX 8",  { "d3d8.dll" } },
++    { "dx12", "DirectX 12", { "d3d12.dll", "d3d12core.dll" } },
++    { "dx10", "DirectX 10", { "d3d10.dll", "d3d10_1.dll", "d3d10core.dll" } },
++    { "dx11", "DirectX 11", { "d3d11.dll" } },
++    { "dx9",  "DirectX 9",  { "d3d9.dll" } },
++    { "gl",   "OpenGL",     { "opengl32.dll" } },
++    { "vk",   "Vulkan",     { "vulkan-1.dll" } },
++};
++static char sleep0_skip_list[128];
++static int sleep0_skip;               /* this process is never throttled */
++static unsigned int sleep0_api_seen;  /* bit per sleep0_apis entry whose DLL was mapped */
+ 
+ static void sleep0_init(void)
+ {
+     const char *env = getenv( "WINE_SLEEP0_THROTTLE" );
+-    unsigned long iters = SLEEP0_DEFAULT_ITERS, usec = SLEEP0_DEFAULT_USEC;
++    unsigned long iters = SLEEP0_DEFAULT_ITERS, usec = SLEEP0_DEFAULT_USEC, work = SLEEP0_DEFAULT_WORK_USEC;
++    unsigned long big = SLEEP0_DEFAULT_BIG_USEC;
+     char *end;
+ 
+     if (env && *env)
+     {
+         iters = strtoul( env, &end, 10 );
+-        if (*end == ',' && !(usec = strtoul( end + 1, NULL, 10 ))) usec = SLEEP0_DEFAULT_USEC;
++        if (*end == ',')
++        {
++            if (!(usec = strtoul( end + 1, &end, 10 ))) usec = SLEEP0_DEFAULT_USEC;
++            if (*end == ',')
++            {
++                work = strtoul( end + 1, &end, 10 );
++                if (*end == ',') big = strtoul( end + 1, NULL, 10 );
++            }
++        }
+     }
+     if (iters > 0x7fffffff) iters = 0x7fffffff;
+     if (usec > 100000) usec = 100000;
+     sleep0_iters = iters;
+     sleep0_usec = usec;
+-    if (env) TRACE( "WINE_SLEEP0_THROTTLE %lu iterations, %lu us\n", iters, usec );
++    if (work > 1000000) work = 1000000;
++    sleep0_work_ns = (ULONGLONG)work * 1000;
++    if (big > 1000000) big = 1000000;
++    sleep0_big_ns = (ULONGLONG)big * 1000;
++    {
++        const char *skip = getenv( "WINE_SLEEP0_THROTTLE_SKIP" );
++        char *p;
++
++        if (!skip) skip = "dx7";
++        if (!strcmp( skip, "none" )) skip = "";
++        snprintf( sleep0_skip_list, sizeof(sleep0_skip_list), "%s", skip );
++        for (p = sleep0_skip_list; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
++    }
++    if (env) TRACE( "WINE_SLEEP0_THROTTLE %lu iterations, %lu us, work %lu us, big work %lu us\n", iters, usec, work, big );
++}
++
++static BOOL sleep0_name_eq( const char *a, const char *b )
++{
++    for (; *a && *b; a++, b++)
++    {
++        char ca = (*a >= 'A' && *a <= 'Z') ? *a + 'a' - 'A' : *a;
++        char cb = (*b >= 'A' && *b <= 'Z') ? *b + 'a' - 'A' : *b;
++        if (ca != cb) return FALSE;
++    }
++    return !*a && !*b;
++}
++
++static BOOL sleep0_tag_listed( const char *tag )
++{
++    const char *p = sleep0_skip_list;
++    size_t len = strlen( tag );
++
++    while (*p)
++    {
++        while (*p == ',' || *p == ' ') p++;
++        if (!strncmp( p, tag, len ) && (!p[len] || p[len] == ',' || p[len] == ' ')) return TRUE;
++        while (*p && *p != ',') p++;
++    }
++    return FALSE;
++}
++
++/* called for every image mapped into the process */
++void sleep0_note_image( const UNICODE_STRING *nt_name )
++{
++    const WCHAR *p, *end, *name;
++    char buf[32];
++    unsigned int j, k, len;
++
++    if (!nt_name || !nt_name->Buffer) return;
++    end = nt_name->Buffer + nt_name->Length / sizeof(WCHAR);
++    for (name = p = nt_name->Buffer; p < end; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    if (!(len = end - name) || len >= sizeof(buf)) return;
++    for (k = 0; k < len; k++)
++    {
++        if (name[k] > 0x7f) return;
++        buf[k] = name[k];
++    }
++    buf[len] = 0;
++    for (j = 0; j < ARRAY_SIZE(sleep0_apis); j++)
++        for (k = 0; k < ARRAY_SIZE(sleep0_apis[j].dll) && sleep0_apis[j].dll[k]; k++)
++            if (sleep0_name_eq( buf, sleep0_apis[j].dll[k] ))
++                __atomic_fetch_or( &sleep0_api_seen, 1u << j, __ATOMIC_RELAXED );
++}
++
++/* index into sleep0_apis of the process's graphics API; -1 if none was mapped */
++static int sleep0_process_api(void)
++{
++    unsigned int seen = __atomic_load_n( &sleep0_api_seen, __ATOMIC_RELAXED ), j;
++
++    for (j = 0; j < ARRAY_SIZE(sleep0_apis); j++) if (seen & (1u << j)) return j;
++    return -1;
++}
++
++/* called when a thread reaches the throttle; TRUE if this process is never throttled */
++static BOOL sleep0_skip_api(void)
++{
++    static BOOL reported;
++    int api;
++
++    if (sleep0_skip) return TRUE;
++    if (!sleep0_skip_list[0]) return FALSE;
++    api = sleep0_process_api();
++    if (api >= 0 && sleep0_tag_listed( sleep0_apis[api].tag ))
++    {
++        sleep0_skip = 1;
++        MESSAGE( "wine: Sleep(0) throttle off in this process: %s (%s is in WINE_SLEEP0_THROTTLE_SKIP=%s)\n",
++                 sleep0_apis[api].name, sleep0_apis[api].tag, sleep0_skip_list );
++        return TRUE;
++    }
++    if (!reported)
++    {
++        reported = TRUE;
++        MESSAGE( "wine: Sleep(0) throttle on in this process: %s (WINE_SLEEP0_THROTTLE_SKIP=%s)\n",
++                 api >= 0 ? sleep0_apis[api].name : "no graphics API", sleep0_skip_list );
++    }
++    return FALSE;
+ }
+ 
+ static inline void sleep0_reset( const LARGE_INTEGER *timeout )
+@@ -2629,6 +2774,19 @@ static void sleep0_throttle(void)
+     if (!sleep0_iters) return;
+ 
+     now = monotonic_counter();
++    if (sleep0_work_ns && !clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts ))
++    {
++        ULONGLONG cpu = (ULONGLONG)ts.tv_sec * 1000000000 + ts.tv_nsec;
++        ULONGLONG work = cpu - thread_data->sleep0_cpu;
++
++        if (work > sleep0_work_ns)
++        {
++            if (work > sleep0_big_ns || now - thread_data->sleep0_work_last < SLEEP0_WORK_PERIOD)
++                thread_data->sleep0_count = 0;
++            thread_data->sleep0_work_last = now;
++        }
++        thread_data->sleep0_cpu = cpu;
++    }
+     if (now - thread_data->sleep0_last > SLEEP0_WINDOW) thread_data->sleep0_count = 0;
+     thread_data->sleep0_last = now;
+ 
+@@ -2641,6 +2799,11 @@ static void sleep0_throttle(void)
+     {
+         static BOOL warned;
+ 
++        if (sleep0_skip_api())
++        {
++            thread_data->sleep0_count = 0;
++            return;
++        }
+         thread_data->sleep0_count++;
+         TRACE( "thread %04x Sleep(0) storm after %u calls, sleeping %u us per call\n",
+                (int)GetCurrentThreadId(), sleep0_iters, sleep0_usec );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 7fd68548f9b..f79a0ac1380 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -131,6 +131,8 @@ struct thread_data
+     int         *fsync_apc_futex;   /* fsync: per-thread APC alert futex */
+     unsigned int sleep0_count;      /* consecutive yields that did not switch */
+     ULONGLONG    sleep0_last;       /* time of the last one, in Win32 ticks */
++    ULONGLONG    sleep0_cpu;        /* thread CPU time at the last one, in ns */
++    ULONGLONG    sleep0_work_last;  /* time of the last work gap, in Win32 ticks */
+     char         debug_info[0x800]; /* debug_info structure */
+     char         signal_stack[];    /* signal stack */
+     /* char kernel_stack[] */
+@@ -314,6 +316,7 @@ extern NTSTATUS system_time_precise( void *args );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
++extern void sleep0_note_image( const UNICODE_STRING *nt_name );
+ extern ULONG_PTR get_system_affinity_mask(void);
+ extern UINT_PTR get_host_page_size(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ab19e9713e8..121435285e1 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3275,6 +3275,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+     unsigned int status;
+     sigset_t sigset;
+ 
++    sleep0_note_image( &pe_mapping->nt_name );
++
+     if (offset >= size)
+         return STATUS_INVALID_PARAMETER;
+ 
+@@ -3705,6 +3707,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+     void *base = wine_server_get_ptr( info->base );
+     int i;
+ 
++    sleep0_note_image( nt_name );
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     status = create_view( &view, base, size, SEC_IMAGE | SEC_FILE | VPROT_SYSTEM |
+                           VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );

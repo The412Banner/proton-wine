@@ -1,0 +1,96 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 52fec459deb..9db71ee4b38 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -896,6 +896,46 @@ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
+     return FALSE;
+ }
+ 
++/* i386 under FEX can lose the wake alert (maxjivi05, ported from proton_11.14.1-DroidDeck) */
++#ifdef __i386__
++static NTSTATUS wait_for_wake( struct futex_entry *entry, const LARGE_INTEGER *timeout )
++{
++    LARGE_INTEGER end, step, now;
++    LONGLONG slice = 160000;
++    NTSTATUS ret;
++
++    if (timeout && timeout->QuadPart != MAXLONGLONG)
++    {
++        end = *timeout;
++        if (end.QuadPart < 0)
++        {
++            NtQuerySystemTime( &now );
++            end.QuadPart = now.QuadPart - end.QuadPart;
++        }
++    }
++    else timeout = NULL;
++
++    for (;;)
++    {
++        step.QuadPart = -slice;
++        if (timeout)
++        {
++            NtQuerySystemTime( &now );
++            if (end.QuadPart - now.QuadPart <= slice) step = end;
++        }
++        if ((ret = NtWaitForAlertByThreadId( NULL, &step )) != STATUS_TIMEOUT) return ret;
++        if (!ReadPointerAcquire( (void * volatile *)&entry->addr ))
++        {
++            step.QuadPart = -20000;
++            NtWaitForAlertByThreadId( NULL, &step );
++            return STATUS_ALERTED;
++        }
++        if (timeout && step.QuadPart == end.QuadPart) return STATUS_TIMEOUT;
++        if (slice < 2560000) slice *= 2;
++    }
++}
++#endif
++
+ /***********************************************************************
+  *           RtlWaitOnAddress   (NTDLL.@)
+  */
+@@ -904,6 +944,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ {
+     struct futex_queue *queue = get_futex_queue( addr );
+     struct futex_entry stack_entry, *entry;
++    BOOL queued = FALSE;
+     NTSTATUS ret;
+ 
+     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
+@@ -931,17 +972,35 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ 
+     spin_unlock( &queue->lock );
+ 
++#ifdef __i386__
++    ret = wait_for_wake( entry, timeout );
++#else
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
++#endif
+ 
+     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+     if (ReadPointerAcquire( (void * volatile *)&entry->addr ))
+     {
+         spin_lock( &queue->lock );
+-        if (entry->addr)
++        if ((queued = !!entry->addr))
+             list_remove( &entry->entry );
+         spin_unlock( &queue->lock );
+     }
+ 
++    /* A waker took us off the queue and alerts us after releasing the lock. If our wait timed out first, take
++     * that alert, or it would end this thread's next wait early (GE-Proton 960acd0a). */
++    if (!queued && ret == STATUS_TIMEOUT)
++    {
++#ifdef __i386__
++        LARGE_INTEGER wait;
++        wait.QuadPart = -1000000;
++        NtWaitForAlertByThreadId( NULL, &wait );
++        ret = STATUS_SUCCESS;
++#else
++        ret = NtWaitForAlertByThreadId( NULL, NULL );
++#endif
++    }
++
+     put_futex_entry( entry );
+ 
+     TRACE("returning %#lx\n", ret);
