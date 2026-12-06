@@ -1,5 +1,13 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 17:3x EST — PRE-RELEASE published: Wine 12.0-rc1 arm64ec test layer (build 16)
+- User: "make a pre release following v19/18/17 release layout and style".
+- Release build-bionic-layers-20261206-wine12-rc1 (pre-release, not Latest; Latest stays build-bionic-layers-20261129-v19),
+  tag -> 8590607930cc8b6e75b8d3d28706c48d57350539 (= the built commit, CI run 47701227116), assets wine-12.0-rc1-arm64ec.wcp
+  (143674553 bytes, sha256 54bedc8f...) + SHA256SUMS; downloaded back and checked. Notes in the v19 layout (what is in it,
+  layer table, test results, files, known issues, credits with the GE patch authors).
+- Not done: Bannerlator catalog / winlator-contents copy (a test layer; only on the release page).
+
 ## 2026-12-06 17:06 EST — build 16 DEVICE-TESTED on the Elite: GE fix tiers work, nothing regressed (wine-12-rc1)
 - Device: Pocket FIT Elite (SM8750P), Bannerlator pubg, new test Container-2 on Wine 12.0-1 made in the Bannerlator UI with
   Container-1's settings (DXVK 3.2 arm64ec + VKD3D 3.1, FEX 2611+99, Banners-AIO 20261127-r2, DirectAudio, esync); fan held at
