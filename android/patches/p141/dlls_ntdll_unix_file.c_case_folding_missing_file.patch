@@ -1,0 +1,61 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 3dbef4d8607..35c94ab40eb 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1183,6 +1183,12 @@ static ULONG hash_short_file_name( const WCHAR *name, int length, LPWSTR buffer
+ }
+ 
+ 
++static BOOLEAN is_hashed_short_name( const WCHAR *name, int length )
++{
++    return length >= 8 && name[4] == '~';
++}
++
++
+ /***********************************************************************
+  *           match_filename_part
+  *
+@@ -2442,13 +2448,22 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
+  * Read a single file from a directory by determining whether the file
+  * identified by mask exists using stat.
+  */
+-static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
++static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name,
++                                          const UNICODE_STRING *mask )
+ {
++    char cwd[PATH_MAX];
+     struct stat st;
+ 
++    if (stat( unix_name, &st ) == -1)
++    {
++        if (errno != ENOENT || is_hashed_short_name( mask->Buffer, mask->Length / sizeof(WCHAR) ))
++            return STATUS_NO_SUCH_FILE;
++        if (!getcwd( cwd, sizeof(cwd) ) || get_dir_case_sensitivity( AT_FDCWD, cwd ))
++            return STATUS_NO_SUCH_FILE;
++        return STATUS_OBJECT_NAME_NOT_FOUND;
++    }
+     /* if the file system is not case sensitive we can't find the actual name through stat() */
+     if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
+-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
+ 
+     TRACE( "found %s\n", debugstr_a(unix_name) );
+ 
+@@ -2511,7 +2526,8 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
+ #ifdef HAVE_GETATTRLIST
+             if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
+ #endif
+-            if (!(status = read_directory_data_stat( data, unix_name ))) return status;
++            if (!(status = read_directory_data_stat( data, unix_name, mask ))) return status;
++            if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+         }
+     }
+ 
+@@ -2852,6 +2868,8 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+             close( fd );
+         }
+         /* fall through to normal handling */
++        if (!is_hashed_short_name( name, length ) && !get_dir_case_sensitivity( root_fd, unix_name ))
++            goto not_found;
+     }
+ #endif /* VFAT_IOCTL_READDIR_BOTH */
+ 

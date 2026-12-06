@@ -1,0 +1,20 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 6d3c07516b3..fcd7215ea61 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3304,8 +3304,15 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+     status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
+     if (status) goto done;
+ 
++#ifdef __ANDROID__
++    /* Load PE images into anonymous memory (read() instead of a file mmap): Android SD cards are
++     * mounted noexec and a file-backed mapping there can't be made executable afterwards. */
++    status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
++                                  machine, shared_fd, TRUE );
++#else
+     status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
+                                   machine, shared_fd, needs_close );
++#endif
+     if (status == STATUS_SUCCESS)
+     {
+         if (offset)

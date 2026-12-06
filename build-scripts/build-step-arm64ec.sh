@@ -228,6 +228,15 @@ do
       "w12/dlls_win32u_opengl.c_no_gpu_probe_without_egl.patch"
       "w12/dlls_win32u_sysparams.c_bannerlator_emulate_keys.patch"
       "w12/dlls_win32u_opengl.c_android_no_framebuffer_surface.patch"
+      "w12/dlls_ntdll_unix_virtual.c_android_images_read_noexec.patch"
+      "p141/dlls_ws2_32_unixlib.c.patch"
+      "p141/dlls_ntdll_unix_env.c.patch"
+      "p141/dlls_ntdll_unix_env_c_nls_fallback.patch"
+      "p141/dlls_ntdll_unix_file.c_wine_files_not_readonly.patch"
+      "p141/dlls_ntdll_unix_file.c_android_case_insensitive.patch"
+      "p141/server_file.c_directory_users_ace.patch"
+      "p141/dlls_ntdll_unix_file.c_xattr_less_filesystems.patch"
+      "p141/dlls_ntdll_unix_file.c_case_folding_missing_file.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's

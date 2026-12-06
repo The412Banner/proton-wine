@@ -1,0 +1,54 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1033d..a7cef7188f5 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1362,6 +1362,31 @@ static BOOL fd_is_mount_point( int fd, const struct stat *st )
+ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
+ 
+ 
++static BOOL is_wine_unix_name( const char *name )
++{
++    return strstr( name, "/lib/wine/" ) || strstr( name, "/lib64/wine/" ) || strstr( name, "/share/wine/" );
++}
++
++static BOOL is_wine_install_path( const char *path )
++{
++    char *real = realpath( path, NULL );
++    BOOL ret = real && is_wine_unix_name( real );
++
++    free( real );
++    return ret;
++}
++
++static BOOL is_wine_install_fd( int fd )
++{
++    char link[32], target[PATH_MAX];
++    ssize_t len;
++
++    snprintf( link, sizeof(link), "/proc/self/fd/%d", fd );
++    if ((len = readlink( link, target, sizeof(target) - 1 )) <= 0) return FALSE;
++    target[len] = 0;
++    return is_wine_unix_name( target );
++}
++
+ /* get the stat info and file attributes for a file (by file descriptor) */
+ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
+@@ -1374,6 +1399,8 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+     ret = fstat( fd, st );
+     if (ret == -1) return ret;
+     *attr |= get_file_attributes( st );
++    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_install_fd( fd ))
++        *attr &= ~FILE_ATTRIBUTE_READONLY;
+     if (reparse_tag) *reparse_tag = 0;
+     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+     if (options & FILE_OPEN_REPARSE_POINT)
+@@ -1501,6 +1528,8 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+         free( parent_path );
+     }
+     *attr |= get_file_attributes( st );
++    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_install_path( path ))
++        *attr &= ~FILE_ATTRIBUTE_READONLY;
+ 
+     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+     if (attr_len >= 0 && attr_len >= sizeof(ULONG))

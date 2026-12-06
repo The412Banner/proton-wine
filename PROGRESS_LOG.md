@@ -1,5 +1,17 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 06:24 EST — build 4: PE images readable from noexec SD cards + 8 Android fixes from 14.1 (wine-12-rc1)
+- Build 3 (FIT, Container-2, X11): ALL 8 AIO cubes PASS, pictures checked, DXVK/VKD3D in use: avg / 1% low
+  vk 2173/571, gl 2225/573, dx12 2767/637, dx11 2853/589, dx10 2829/613, dx9 3037/726, dx8 3060/718, dx7 1726/508.
+  Cosmetic open: GPU windows' caption buttons draw as blank white boxes, their title bar loses its text.
+- First game step (OpenAL installer from the DiRT folder on the SD card): "failed to set protection on oalinst.exe
+  section .text, noexec filesystem?" then a page fault. The SD card is mounted noexec. 14.1 loads PE images into
+  anonymous memory (force_anon in its virtual.c patch); Wine 12 equivalent: w12/dlls_ntdll_unix_virtual.c_android_
+  images_read_noexec (map_image_into_view with removable=TRUE on Android).
+- Added from proton_11.14.1-DroidDeck (all apply as-is): ws2_32 getaddrinfo AI_V4MAPPED emulation, UTF-8 default
+  locale, NLS read fallback, files not read-only on shared storage, Android case-insensitive lookups, Users ACE on
+  system dirs, xattr-less filesystems, case folding with missing files.
+
 ## 2026-12-06 06:06 EST — build 3: Bannerlator EmulateModeset/Modelist keys + GL direct path (wine-12-rc1)
 - Build 2 AIO: Vulkan cube PASS (2179 avg / 599 1% low, picture right). OpenGL: app quit after ~20 s, no result:
   "Using experimental framebuffer OpenGL surface" then "X connection to :0 broken". Cause: Bannerlator writes

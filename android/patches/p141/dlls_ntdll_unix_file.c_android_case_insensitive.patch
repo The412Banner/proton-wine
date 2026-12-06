@@ -1,0 +1,53 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index a7cef7188f5..0c7cac79600 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -949,6 +949,37 @@ done:
+ }
+ #endif
+ 
++#ifdef __linux__
++static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
++{
++    struct statfs stfs;
++    struct stat st, folded;
++    const char *name;
++    char *flipped;
++    size_t i, len = strlen( dir );
++    BOOLEAN changed = FALSE, ret = FALSE;
++
++    if (fstatfs( fd, &stfs ) == -1) return FALSE;
++    if (stfs.f_type != 0x65735546 && stfs.f_type != 0x5dca2df5) return FALSE;
++    while (len > 1 && dir[len - 1] == '/') len--;
++    for (name = dir + len; name > dir && name[-1] != '/'; name--) ;
++    if (name == dir + len || !(flipped = malloc( len + 1 ))) return FALSE;
++    memcpy( flipped, dir, len );
++    flipped[len] = 0;
++    for (i = name - dir; i < len; i++)
++    {
++        if (flipped[i] >= 'a' && flipped[i] <= 'z') flipped[i] -= 'a' - 'A';
++        else if (flipped[i] >= 'A' && flipped[i] <= 'Z') flipped[i] += 'a' - 'A';
++        else continue;
++        changed = TRUE;
++    }
++    if (changed && !fstat( fd, &st ) && !fstatat( root_fd, flipped, &folded, 0 ))
++        ret = st.st_dev == folded.st_dev && st.st_ino == folded.st_ino;
++    free( flipped );
++    return ret;
++}
++#endif
++
+ /***********************************************************************
+  *           get_dir_case_sensitivity_stat
+  *
+@@ -1013,6 +1044,10 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
+     {
+         sens = FALSE;
+     }
++    else if (dir_folds_case( root_fd, dir, fd ))
++    {
++        sens = FALSE;
++    }
+ 
+     close( fd );
+     return sens;
