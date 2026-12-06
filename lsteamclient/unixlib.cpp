@@ -833,6 +833,15 @@ static NTSTATUS steamclient_init( Params *params, bool wow64 )
 
     LOGCAT( "init: dlopen(\"%s\") pid=%d wow64=%d", path, (int)getpid(), (int)wow64 );
 
+#if defined(__ANDROID__)
+    /* Load libandroid.so (and the vendor libraries it pulls in) before Valve's libsteamclient.so.
+     * Loaded as libsteamclient's dependencies, their constructors resolve symbols in its load
+     * group first, and libsteamclient exports its own tinyxml2: on HONOR devices
+     * libhnavenhancements.so's constructor then calls that tinyxml2 and aborts. */
+    if (!dlopen( "libandroid.so", RTLD_NOW | RTLD_GLOBAL ))
+        LOGCAT( "init: preloading libandroid.so failed: %s", dlerror() );
+#endif
+
     if (!(steamclient = dlopen( path, RTLD_NOW )))
     {
         const char *err = dlerror();
