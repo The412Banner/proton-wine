@@ -1,6 +1,6 @@
 # wine-12-rc1 progress log (newest first)
 
-## 2026-12-06 06:24 EST — build 4: PE images readable from noexec SD cards + 8 Android fixes from 14.1 (wine-12-rc1)
+## 2026-12-06 06:19 EST — build 4: PE images readable from noexec SD cards + 8 Android fixes from 14.1 (wine-12-rc1)
 - Build 3 (FIT, Container-2, X11): ALL 8 AIO cubes PASS, pictures checked, DXVK/VKD3D in use: avg / 1% low
   vk 2173/571, gl 2225/573, dx12 2767/637, dx11 2853/589, dx10 2829/613, dx9 3037/726, dx8 3060/718, dx7 1726/508.
   Cosmetic open: GPU windows' caption buttons draw as blank white boxes, their title bar loses its text.
