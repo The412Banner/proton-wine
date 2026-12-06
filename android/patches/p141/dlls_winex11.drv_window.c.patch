@@ -1,0 +1,37 @@
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 1411401d56c..9ee43c3e445 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1175,10 +1175,12 @@ static void set_initial_wm_hints( Display *display, Window window )
+ 
+     /* set the WM_CLIENT_MACHINE and WM_LOCALE_NAME properties */
+     XSetWMProperties(display, window, NULL, NULL, NULL, 0, NULL, NULL, NULL);
++#ifndef __ANDROID__
+     /* set the pid. together, these properties are needed so the window manager can kill us if we freeze */
+     i = getpid();
+     XChangeProperty(display, window, x11drv_atom(_NET_WM_PID),
+                     XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&i, 1);
++#endif
+ 
+     XChangeProperty( display, window, x11drv_atom(XdndAware),
+                      XA_ATOM, 32, PropModeReplace, (unsigned char*)&dndVersion, 1 );
+@@ -2476,6 +2478,19 @@ static void create_whole_window( struct x11drv_win_data *data )
+                                         cx, cy, 0, data->vis.depth, InputOutput,
+                                         data->vis.visual, mask, &attr );
+     if (!data->whole_window) goto done;
++#ifdef __ANDROID__
++    {
++        /* the Android X server maps windows to Windows processes and HWNDs */
++        DWORD pid = 0;
++        UINT_PTR xhwnd = (UINT_PTR)data->hwnd;
++
++        NtUserGetWindowThread( data->hwnd, &pid );
++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_PID),
++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1 );
++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_HWND),
++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&xhwnd, sizeof(xhwnd)/4 );
++    }
++#endif
+     SetRect( &data->current_state.rect, pos.x, pos.y, pos.x + cx, pos.y + cy );
+     data->pending_state.rect = data->current_state.rect;
+     data->desired_state.rect = data->current_state.rect;

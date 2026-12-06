@@ -1,0 +1,84 @@
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index a79d7adbaa2..e83fc5ea7c0 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -165,9 +165,16 @@ static INT64 last_query_display_time;
+ static UINT64 monitor_update_serial;
+ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* bionic: offer the standard virtual mode list on top of the single host mode */
++static BOOL emulate_modelist = TRUE;
+ BOOL emulate_modeset = FALSE;
+ BOOL decorated_mode = TRUE;
++#ifdef __ANDROID__
++/* bionic: the Android X server path uses GLX (WINE_X11FORCEGLX), like our Proton layers; "UseEGL"=Y turns EGL on */
++BOOL use_egl = FALSE;
++#else
+ BOOL use_egl = TRUE;
++#endif
+ UINT64 thunk_lock_callback = 0;
+ 
+ #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
+@@ -2221,6 +2228,15 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
+         modes = current;
+         modes_count = 1;
+     }
++    else if (emulate_modelist)
++    {
++        physical = *current;
++        if ((virtual_modes = get_virtual_modes( &physical, &physical, host_modes, host_modes_count, &virtual_count )))
++        {
++            modes_count = virtual_count;
++            modes = virtual_modes;
++        }
++    }
+ 
+     physical = modes_count == 1 ? *modes : *current;
+     if (ctx->is_primary) ctx->primary = *current;
+@@ -2232,7 +2248,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
+     if (modes_count > 1 || current == &detached)
+     {
+         reg_delete_value( source->key, physicalW );
+-        virtual_modes = NULL;
++        if (!emulate_modelist) virtual_modes = NULL;
+     }
+     else
+     {
+@@ -2725,11 +2741,27 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
+           .dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY,
+           .dmBitsPerPel = 16, .dmPelsWidth = 1024, .dmPelsHeight = 768, .dmDisplayFrequency = 60, },
+     };
+-    static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE | DISPLAY_DEVICE_VGA_COMPATIBLE;
++    /* Bionic/arm64ec display fix: a driver-less process (services.exe / plugplay /
++     * wineboot / setup device installers, all in the interactive station during boot)
++     * reaches this fallback because winex11.drv is not loaded in it (pUpdateDisplayDevices
++     * -> STATUS_NOT_IMPLEMENTED). Upstream marks this synthetic 1024x768 "Default" source
++     * DISPLAY_DEVICE_PRIMARY_DEVICE, which then clobbers the real winex11 primary
++     * (screenSize, e.g. 1280x720) in the shared display registry -> the virtual desktop is
++     * sized to the stale 1024x768 and the shell desktop no longer fills the panel.
++     * Do NOT claim PRIMARY here: keep the source ATTACHED (monitor still registers, so
++     * device/monitor path lookups keep working) but let the winex11-backed process own the
++     * primary. If nothing else ever supplies a primary the source still resolves; the first
++     * real winex11 enumeration promotes its own source to primary. */
++    DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_VGA_COMPATIBLE;
+     struct pci_id pci_id = {0};
+     struct gdi_monitor monitor = {0};
+     DEVMODEW mode = {.dmSize = sizeof(mode)};
+     struct source *source;
++    WCHAR station_name[MAX_PATH];
++
++    if (NtUserGetObjectInformation( NtUserGetProcessWindowStation(), UOI_NAME,
++                                    station_name, sizeof(station_name), NULL ))
++        ERR( "driver-less display fallback (no PRIMARY) in station %s\n", debugstr_w(station_name) );
+ 
+     add_gpu( NULL, &pci_id, NULL, ctx );
+     add_source( "Default", source_flags, system_dpi, ctx );
+@@ -6113,6 +6145,8 @@ void sysparams_init(void)
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+         use_egl = IS_OPTION_TRUE( buffer[0] );
++    if (!get_config_key( hkey, appkey, "EmulateModelist", buffer, sizeof(buffer) ))
++        emulate_modelist = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+ 

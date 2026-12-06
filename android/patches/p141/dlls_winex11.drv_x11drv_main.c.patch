@@ -1,0 +1,16 @@
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+index 44fd8b6ebed..7bef38eb826 100644
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -191,7 +191,10 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
+     "text/plain",
+     "text/rtf",
+     "text/richtext",
+-    "text/uri-list"
++    "text/uri-list",
++#ifdef __ANDROID__
++    "_NET_WM_HWND",
++#endif
+ };
+ 
+ /***********************************************************************

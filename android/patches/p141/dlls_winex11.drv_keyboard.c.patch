@@ -1,0 +1,39 @@
+diff --git a/dlls/winex11.drv/keyboard.c b/dlls/winex11.drv/keyboard.c
+index c110026852e..936194f1f18 100644
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -92,6 +92,21 @@ static int min_keycode, max_keycode, keysyms_per_keycode;
+ static WORD keyc2vkey[256], default_keyc2scan[0x100];
+ static BOOL use_xkb;
+ 
++#ifdef __ANDROID__
++/* The Android X server (Winlator/Bannerlator) has no XKB extension, so
++ * XkbKeycodeToKeysym() returns NoSymbol there. Read the keysyms from the core
++ * keyboard mapping instead. */
++static KeySym *key_mapping;
++
++static KeySym android_keycode_to_keysym( Display *display, unsigned int keycode, int group, int index )
++{
++    if (key_mapping && keycode >= min_keycode && keycode <= max_keycode && index < keysyms_per_keycode)
++        return key_mapping[(keycode - min_keycode) * keysyms_per_keycode + index];
++    return XkbKeycodeToKeysym( display, keycode, group, index );
++}
++#define XkbKeycodeToKeysym android_keycode_to_keysym
++#endif
++
+ static void init_default_keyc2scan( Display *display )
+ {
+     KeySym keysym_map[0x200] =
+@@ -2166,7 +2181,12 @@ void init_keyboard_layouts( Display *display )
+ 
+     pthread_mutex_lock( &kbd_mutex );
+     XDisplayKeycodes( display, &min_keycode, &max_keycode );
++#ifdef __ANDROID__
++    if (key_mapping) XFree( key_mapping );
++    key_mapping = XGetKeyboardMapping( display, min_keycode, max_keycode + 1 - min_keycode, &keysyms_per_keycode );
++#else
+     XFree( XGetKeyboardMapping( display, min_keycode, max_keycode + 1 - min_keycode, &keysyms_per_keycode ) );
++#endif
+ 
+     mmp = XGetModifierMapping( display );
+     kcp = mmp->modifiermap;
