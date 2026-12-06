@@ -1,5 +1,12 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 06:31 EST — build 4 on the FIT: SD-card programs run, DiRT Showdown launches (wine-12-rc1)
+- CI: Nightlies run 47643177796 (source 9705f334 = code 63e53620, 64/64 applied, verify PASS, wcp sha256 954e0612).
+- oalinst.exe /s straight from the SD card (F:, noexec FUSE) now runs and installs OpenAL into system32 + syswow64
+  (build 3 page-faulted on it): noexec fix device-proven.
+- DiRT Showdown (SD, D3D11 via DXVK 2.4.1, 32-bit under FEX): loads and renders (loading screens, Nevada track
+  flyover at 3:00 on the cold first run). Benchmark result pending (rerun with a longer window).
+
 ## 2026-12-06 06:19 EST — build 4: PE images readable from noexec SD cards + 8 Android fixes from 14.1 (wine-12-rc1)
 - Build 3 (FIT, Container-2, X11): ALL 8 AIO cubes PASS, pictures checked, DXVK/VKD3D in use: avg / 1% low
   vk 2173/571, gl 2225/573, dx12 2767/637, dx11 2853/589, dx10 2829/613, dx9 3037/726, dx8 3060/718, dx7 1726/508.
