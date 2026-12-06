@@ -1,5 +1,19 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 16:27 EST — build 16: v19's in-tree GE-Proton fix tiers ported (wine-12-rc1, CI-green, device test on the Elite next)
+- Why: user picked step 1 of the Wine 12 plan: bring over v19's GE game fixes that Wine 12 lacked (handed from the Pocket
+  FIT session to the Elite session).
+- Built: 85906079 = 81 patches android/patches/w12/ge_NN_<tier>_*.patch after the Wayland set, v19 tier order: wine-staging 4,
+  wine-hotfixes 11-9 21, proton 7, video 11-9 13, wine-hotfixes 11-14 21, video 11-14 10, ACE 5. Every v19 item was checked
+  against Wine 12.0-rc1: 12+ already upstream (Warcraft III chain config, NCryptDecrypt, SQM id, schannel size, LAA, native
+  DLL by version, ole32 clipboard, icu forwarders, lsass SamSs, font externals, quartz colour converter/ARGB32, qasf seek),
+  not applicable (fshack FSR, Proton-only paths, x86-only code, OpenVR/OpenXR, amd_ags), needs configure (winedevice
+  win32k.sys/dxgkrnl.sys/dxgmms1.sys stubs, not done). Fixed vs GE: upscaler override env size, OptiScaler handle/free.
+- CI: Nightlies run 47701227116 GREEN (source 85906079): applied=210 fuzzed=2 (ntsync_userspace as before; ge_14_vid14_0076
+  lacks a context line from the later game-fixes ddraw patch, result checked identical), GE 14/14, esync/DirectAudio/Wayland/
+  FEX verify steps passed. wcp sha256 54bedc8f...
+- Device test: Elite (Bannerlator pubg), new test container (Container-1 is the user's, untouched).
+
 ## 2026-12-06 15:20 EST — build 15 DEVICE-TESTED on the Pocket FIT: full v19 Wayland works (wine-12-rc1)
 - Built: 268c97aa (= build 14 14af513f + WINE_USE_EGL switch), Nightlies run 47693540880 GREEN: 130 applied + 1 fuzzed,
   GE 14/14, Wayland verify passed. wcp sha256 7abb9144..., staged
