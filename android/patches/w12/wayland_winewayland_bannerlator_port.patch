@@ -1182,7 +1182,7 @@ index 275a3907f9290ca4693ede587b7d9961683a0f82..2606e559d0c3ca293f9ad6a53d6ff0d2
  
  err:
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd341471428cf53 100644
+index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..20081abdb8d26cd7c983f82add158995b29a5617 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
 @@ -32,6 +32,7 @@
@@ -1534,7 +1534,7 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
  }
  
  static void wayland_configure_window(HWND hwnd)
-@@ -509,6 +782,16 @@ static void wayland_configure_window(HWND hwnd)
+@@ -509,6 +782,17 @@ static void wayland_configure_window(HWND hwnd)
      surface->processing = surface->requested;
      memset(&surface->requested, 0, sizeof(surface->requested));
  
@@ -1543,15 +1543,16 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
 +        /* Win32 owns window geometry on the virtual desktop: acknowledge the
 +         * configure without resizing, restyling or re-stacking the window. */
 +        surface->processing.processed = TRUE;
++        wayland_surface_ensure_contents(surface);
++        if (wayland_surface_reconfigure(surface)) wl_surface_commit(surface->wl_surface);
 +        wayland_win_data_release(data);
-+        ensure_window_surface_contents(hwnd);
 +        return;
 +    }
 +
      state = surface->processing.state;
      /* Ignore size hints if we don't have a state that requires strict
       * size adherence, in order to avoid spurious resizes. */
-@@ -755,6 +1038,10 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+@@ -755,6 +1039,10 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
      TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
            (long)command, hwnd, (long)wparam, lparam);
  
@@ -1562,7 +1563,7 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
      pthread_mutex_lock(&process_wayland.pointer.mutex);
      if (process_wayland.pointer.focused_hwnd == hwnd)
          button_serial = process_wayland.pointer.button_serial;
-@@ -813,7 +1100,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -813,7 +1101,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
      RECT rect = new_client->client.monitor_rect;
      struct wayland_client_surface *old_client;
      struct wayland_win_data *data;
@@ -1571,7 +1572,7 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
  
      /* ownership is shared with the callers, the last caller to release
       * its reference will also destroy it and clear our pointer. */
-@@ -827,6 +1114,15 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -827,6 +1115,15 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
  
          if ((data->client_surface = new_client))
          {
@@ -1587,7 +1588,7 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
              if (toplevel && visible)
                  wayland_client_surface_attach(new_client, toplevel, &rect);
              else
-@@ -835,6 +1131,8 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+@@ -835,6 +1132,8 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
      }
  
      wayland_win_data_release(data);
@@ -1596,7 +1597,7 @@ index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..6aeb0dad27f97b1b202719a53fd34147
  }
  
  BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
-@@ -875,6 +1173,7 @@ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd)
+@@ -875,6 +1174,7 @@ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd)
  {
      struct wayland_shm_buffer *shm_buffer;
      struct wayland_win_data *data;

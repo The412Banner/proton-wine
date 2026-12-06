@@ -38,10 +38,10 @@ index 0a17bea69ca1fa2a2ea6d97ccb9ec7add88776cb..6e8ae6226f01568cf5777a2b703f877f
  static void wl_seat_handle_name(void *data, struct wl_seat *seat, const char *name)
 diff --git a/dlls/winewayland.drv/wayland_touch.c b/dlls/winewayland.drv/wayland_touch.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..98eeaa793612e302f36ae8eea4adb20e838f4d72
+index 0000000000000000000000000000000000000000..ebf8a008f7323035cdd52eee5f5ff042b0662027
 --- /dev/null
 +++ b/dlls/winewayland.drv/wayland_touch.c
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,240 @@
 +/*
 + * Wayland touch handling
 + *
@@ -130,10 +130,9 @@ index 0000000000000000000000000000000000000000..98eeaa793612e302f36ae8eea4adb20e
 +    }
 +
 +    window_rect = &surface->window.rect;
-+    wayland_surface_coords_to_window(surface,
-+                                     wl_fixed_to_double(sx),
-+                                     wl_fixed_to_double(sy),
-+                                     (int *)&screen->x, (int *)&screen->y);
++    screen->x = wl_fixed_to_double(sx);
++    screen->y = wl_fixed_to_double(sy);
++    *screen = map_point_from_surface(surface, *screen);
 +    screen->x += window_rect->left;
 +    screen->y += window_rect->top;
 +    /* Rounding can land a finger just outside its window; bring it back in. */

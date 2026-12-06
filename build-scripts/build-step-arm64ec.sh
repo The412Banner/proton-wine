@@ -354,7 +354,7 @@ do
       "w12/dlls_nsiproxy.sys_ndis.c_stable_mac.patch"
       "w12/dlls_win32u_sysparams.c_modelist.patch"
       # v19 Wayland (Bannerlator compositor: banner_desktop_v1 desktop mode, HDR10 EDID, bundled
-      # Turnip/EGL/xkb, touch, animated cursors, desktop pointer, capture cursor). Not yet: other process frames.
+      # Turnip/EGL/xkb, touch, animated cursors, desktop pointer, capture cursor, other process frames: GN #122 readback, Wayland only).
       "w12/wayland_winewayland_bannerlator_port.patch"
       "w12/wayland_winewayland_ge_cursor_constraint.patch"
       "w12/wayland_winewayland_touch_support_wl_touch_WM_POINTER_.patch"
@@ -362,6 +362,7 @@ do
       "w12/wayland_winewayland_animated_cursors.patch"
       "w12/wayland_winewayland_desktop_pointer_input.patch"
       "w12/wayland_server_queue.c_cursor_capture_window.patch"
+      "w12/wayland_winewayland_other_process_frames.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's
