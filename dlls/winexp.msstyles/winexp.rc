@@ -4347,8 +4347,3 @@ SILVERDARK_TOOLBAR_BUTTON_BMP BITMAP "silverdark_toolbar_button.bmp"
 SILVERDARK_REBAR_CHEVRON_BMP BITMAP "silverdark_rebar_chevron.bmp"
 
 
-#define WINE_FILEDESCRIPTION_STR "Wine XP Theme"
-#define WINE_FILENAME_STR "winexp.msstyles"
-#define WINE_FILEVERSION 1,0,0,1
-
-#include "wine/wine_common_ver.rc"

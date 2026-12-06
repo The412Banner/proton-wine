@@ -1931,8 +1931,3 @@ DARK_WINDOW_RESTORE_GLYPH_BMP BITMAP "dark_window_restore_glyph.bmp"
 DARK_WINDOW_HELP_GLYPH_BMP BITMAP "dark_window_help_glyph.bmp"
 
 
-#define WINE_FILEDESCRIPTION_STR "Wine XP Theme"
-#define WINE_FILENAME_STR "winexp.msstyles"
-#define WINE_FILEVERSION 1,0,0,1
-
-#include "wine/wine_common_ver.rc"
