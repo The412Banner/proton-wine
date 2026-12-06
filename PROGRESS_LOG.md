@@ -1,5 +1,12 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 05:58 EST — build 2 device test: desktop + Wine file manager PASS (wine-12-rc1)
+- CI: Nightlies run 47639561143 (source 74d41a7d, 53/53 applied; run 47639282478 failed at configure: no
+  FONTCONFIG_LIBS export, fixed). Installed on the FIT as contents/Wine/12.0-1-arm64ec-0.
+- Container-2 (X11): explorer, winhandler and wfm.exe start; desktop draws the Bannerlator wallpaper + Wine 12
+  taskbar; "Computer" (wfm) opens, double-click C: lists the container folders; Start menu opens. Device-proven.
+- Next: AIO cube per API (vk gl dx12 dx11 dx10 dx9 dx8 dx7), games.
+
 ## 2026-12-06 05:35 EST — build 2: preloader + GLX fixes (wine-12-rc1)
 - Device test build 1 (FIT, Container-2): "The game exited before rendering, exit code 139". wineboot segfaulted
   in 10 ms; dmesg: wine-preloader instruction abort at pc 0x7d40016c. ROOT CAUSE: upstream configure links the
