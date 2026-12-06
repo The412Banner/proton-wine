@@ -1,0 +1,21 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_ntdll_unix_virtual.c_emu_stack_release.patch
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 89052042792bb89a7456f89d0f8e76de88087fc4..1a7f835e5ecafed099f44205f35f681ed149380a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4189,8 +4189,13 @@ void virtual_free_thread_data( struct thread_data *data )
+ #ifdef __aarch64__
+     if (teb->ChpeV2CpuAreaInfo)
+     {
++        /* Wine 12 puts the cpu area at the base of its view (init_thread_stack); free through a
++         * local so the write-back leaves no dangling pointer in the teb, which signal_arm64.c
++         * reads on live threads */
++        void *base = teb->ChpeV2CpuAreaInfo;
+         size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
++        NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE );
++        teb->ChpeV2CpuAreaInfo = NULL;
+     }
+ #endif
+     if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))

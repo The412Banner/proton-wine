@@ -1,0 +1,39 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_ntdll_signal_arm64ec_c_cross_process_work_callback.patch
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index bde0a4486a7ad1009f656b503395e84975ef0223..fb0aa0aa2f9fcdfa01ad0aa594b7b55a13cd6a6a 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -996,10 +996,16 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+     CROSS_PROCESS_WORK_LIST *list = (void *)info->CrossProcessWorkList;
+     CROSS_PROCESS_WORK_ENTRY *entry;
+     BOOLEAN flush = FALSE;
++    BOOL callback;
+     UINT next;
+ 
+     if (!list) return;
+     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
++    if (!entry && !flush) return;
++
++    /* the emulator may allocate or free memory while it applies the work; those calls
++     * must not be reported back to it, as for any other emulator callback */
++    callback = enter_syscall_callback();
+ 
+     if (flush)
+     {
+@@ -1010,6 +1016,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+             RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+             entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+         }
++        if (callback) leave_syscall_callback();
+         return;
+     }
+ 
+@@ -1052,6 +1059,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+         RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+         entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+     }
++    if (callback) leave_syscall_callback();
+ }
+ 
+ 

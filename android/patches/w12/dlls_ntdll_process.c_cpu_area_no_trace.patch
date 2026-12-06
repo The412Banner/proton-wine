@@ -1,0 +1,92 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_ntdll_process.c_cpu_area_no_trace.patch
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: The412Banner <The412Banner@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:10:00 -0500
+Subject: [PATCH] ntdll: Don't trace the context length lookup in
+ RtlWow64GetCpuAreaInfo().
+
+Since "ntdll: Implement the new version of RtlWow64GetCpuAreaInfo"
+(03487a0dda3), RtlWow64GetCpuAreaInfo() calls
+RtlGetExtendedContextLength() every time, and
+RtlWow64GetCurrentMachine() calls it on every use from 32-bit code.
+With the seh channel on, each call writes a trace line: Counter-Strike
+(GoldSrc, OpenGL) wrote about 20,000 lines a second and dropped from
+60 to 9 fps; its log reached 1 GB in 7 minutes.
+
+Move the length calculation into get_extended_context_length(), which
+has no trace, and call it from RtlWow64GetCpuAreaInfo().
+RtlGetExtendedContextLength2() keeps its trace and returns the same
+result as before.
+---
+
+diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
+index 84ad8975c1d521a15e083e7f1b730bb7d737d2f3..e2c18380076f1d979408c36c685a6ad1cb85bbdd 100644
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -763,18 +763,14 @@ ULONG64 WINAPI RtlGetEnabledExtendedFeatures(ULONG64 feature_mask)
+ }
+ 
+ 
+-/**********************************************************************
+- *              RtlGetExtendedContextLength2    (NTDLL.@)
+- */
+-NTSTATUS WINAPI RtlGetExtendedContextLength2( ULONG context_flags, ULONG *length, ULONG64 compaction_mask )
++/* RtlGetExtendedContextLength2() without the trace; RtlWow64GetCpuAreaInfo() calls it on every
++ * RtlWow64GetCurrentMachine(). */
++NTSTATUS get_extended_context_length( ULONG context_flags, ULONG *length, ULONG64 compaction_mask )
+ {
+     const XSTATE_CONFIGURATION *xstate_config;
+     const struct context_parameters *p;
+     ULONG64 size;
+ 
+-    TRACE( "context_flags %#lx, length %p, compaction_mask %s.\n", context_flags, length,
+-            wine_dbgstr_longlong(compaction_mask) );
+-
+     if (!(p = context_get_parameters( context_flags, &xstate_config )))
+         return STATUS_INVALID_PARAMETER;
+ 
+@@ -799,6 +795,18 @@ NTSTATUS WINAPI RtlGetExtendedContextLength2( ULONG context_flags, ULONG *length
+ }
+ 
+ 
++/**********************************************************************
++ *              RtlGetExtendedContextLength2    (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlGetExtendedContextLength2( ULONG context_flags, ULONG *length, ULONG64 compaction_mask )
++{
++    TRACE( "context_flags %#lx, length %p, compaction_mask %s.\n", context_flags, length,
++            wine_dbgstr_longlong(compaction_mask) );
++
++    return get_extended_context_length( context_flags, length, compaction_mask );
++}
++
++
+ /**********************************************************************
+  *              RtlGetExtendedContextLength    (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 2bf3cfaca3214b90957a7ce5de769357439fce00..d6bad53818d3865432f6ddbaab371c19864aa013 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -52,6 +52,7 @@ static const USHORT current_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+ static const UINT_PTR page_size = 0x1000;
+ 
+ /* exceptions */
++extern NTSTATUS get_extended_context_length( ULONG context_flags, ULONG *length, ULONG64 compaction_mask );
+ extern NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *context );
+ extern NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context );
+ extern NTSTATUS WINAPI dispatch_user_callback( void *args, ULONG len, ULONG id );
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 75a506159e5c1a23f9e64361a5ec7c13e860d0d4..e1c1deaf8c2525d088dab87a6656ea71621469c8 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -187,7 +187,7 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved,
+ #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((ULONG_PTR)(align) - 1)))
+         if (data[i].machine != cpu->Machine) continue;
+         info->Context = ALIGN( cpu + 1, data[i].align );
+-        if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
++        if (get_extended_context_length( data[i].flag, &ext_size, ~(ULONG64)0 )) ext_size = data[i].size;
+         info->ContextEx = ALIGN( (char *)info->Context + ext_size, sizeof(void *) );
+         info->ContextFlagsLocation = (char *)info->Context + data[i].offset;
+         info->ContextFlag = data[i].flag;

@@ -1,0 +1,59 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_ntdll_loader_c_app_environment_hacks.patch
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d0c21459860349cf32b6b234ee432009d6d77abd..23f66e94401eb66e6343588db38144c99989c7f5 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4426,6 +4426,44 @@ static void release_address_space(void)
+ #endif
+ }
+ 
++/* GOG Galaxy (GalaxyClient.exe) hands each web page from its QtWebEngine device to its D3D11 window
++ * device as a texture shared by NT handle. DXVK cannot open those handles on Android ("Failed to open
++ * shared NT handle"), so the window stayed white. Chromium without the GPU alone was not enough (its
++ * D3D11 compositor still shared textures); with Qt Quick on its software backend as well, the page is
++ * composited in memory and no texture is shared. Set it inside the process: Galaxy is relaunched by its service with a fresh environment
++ * (/deelevated), so a variable set outside never reaches it. A value already set is left alone. */
++static void apply_app_environment_hacks(void)
++{
++    static const struct { const WCHAR *app, *name, *value; } hacks[] =
++    {
++        { L"galaxyclient.exe", L"QTWEBENGINE_CHROMIUM_FLAGS", L"--disable-gpu --disable-gpu-compositing" },
++        { L"galaxyclient.exe", L"QT_QUICK_BACKEND", L"software" },
++    };
++    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *path, *base;
++    unsigned int i, len;
++    UNICODE_STRING name, value;
++    WCHAR buf[2];
++
++    if (!params || !params->ImagePathName.Buffer) return;
++    path = params->ImagePathName.Buffer;
++    len = params->ImagePathName.Length / sizeof(WCHAR);
++    for (base = path + len; base > path && base[-1] != '\\' && base[-1] != '/'; base--) ;
++    len -= base - path;
++    for (i = 0; i < ARRAY_SIZE(hacks); i++)
++    {
++        if (len != wcslen( hacks[i].app ) || wcsnicmp( base, hacks[i].app, len )) continue;
++        RtlInitUnicodeString( &name, hacks[i].name );
++        value.Buffer = buf;
++        value.Length = 0;
++        value.MaximumLength = sizeof(buf);
++        if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) != STATUS_VARIABLE_NOT_FOUND) continue;
++        RtlInitUnicodeString( &value, hacks[i].value );
++        RtlSetEnvironmentVariable( NULL, &name, &value );
++        FIXME( "HACK: %s: set %s=%s.\n", debugstr_w(hacks[i].app), debugstr_w(hacks[i].name), debugstr_w(hacks[i].value) );
++    }
++}
++
+ /******************************************************************
+  *		loader_init
+  *
+@@ -4474,6 +4512,7 @@ void loader_init( CONTEXT *context, void **entry )
+             InitializeListHead( &hash_table[i] );
+ 
+         init_user_process_params();
++        apply_app_environment_hacks();
+         load_global_options();
+         version_init();
+         open_known_dll_ntdir();

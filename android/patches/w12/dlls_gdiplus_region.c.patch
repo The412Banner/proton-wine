@@ -1,0 +1,26 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_gdiplus_region.c.patch
+
+diff --git a/dlls/gdiplus/region.c b/dlls/gdiplus/region.c
+index 509dd67a548b6904ac72be20f993c4cc12e0cd1a..2e16c6a6625a6e6dc29ffe6b47ca9325d83c9570 100644
+--- a/dlls/gdiplus/region.c
++++ b/dlls/gdiplus/region.c
+@@ -2425,6 +2425,11 @@ static GpStatus combine_regions_to_spans(const struct region_element *left, cons
+ 
+             x1_min = min(x1_left, x1_right);
+ 
++            /* Android/bionic (Bannerlator): EA's installer wizard (WiX burn BA) feeds degenerate
++             * spans (x1_min <= x) through this combine path; upstream asserts and abort()s the
++             * process (exit code 3). Clamp to a one-pixel advance and keep drawing instead. */
++            if (x1_min <= x) x1_min = x + 1;
++
+             switch (type)
+             {
+                 case CombineModeIntersect:  in_result = in_left & in_right; break;
+@@ -2449,7 +2454,6 @@ static GpStatus combine_regions_to_spans(const struct region_element *left, cons
+                 }
+             }
+ 
+-            assert(x1_min > x);
+             x = x1_min;
+         }
+     }

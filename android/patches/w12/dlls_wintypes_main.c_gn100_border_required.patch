@@ -1,0 +1,35 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_wintypes_main.c_gn100_border_required.patch
+
+Subject: wintypes: report unsupported capture border property as absent
+Source: GameNative/proton-wine PR #100 by butilly (GameNative AI help, github.com/butilly), commit d1c2c3daee (open, not merged by GameNative as of 2026-11-26). LGPL-2.1.
+Ported unchanged to DroidDeck-Proton 11.0-14.1 (Bannerlator bionic layer).
+
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 2c5d4c45f3d63e7dcb1593dfb1332312db3424a7..b10218f769b88e981c13c3f102cc7c1cba67a894 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -196,12 +196,23 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEventPresent(
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsPropertyPresent(
+         IApiInformationStatics *iface, HSTRING type_name, HSTRING property_name, BOOLEAN *value)
+ {
+-    FIXME("iface %p, type_name %s, property_name %s, value %p stub!\n", iface,
++    TRACE("iface %p, type_name %s, property_name %s, value %p.\n", iface,
+             debugstr_hstring(type_name), debugstr_hstring(property_name), value);
+ 
+     if (!type_name)
+         return E_INVALIDARG;
+ 
++    /* Graphics capture border control is not implemented. Capability probes
++     * must report it as absent instead of raising an error in WinRT callers. */
++    if (!wcscmp(WindowsGetStringRawBuffer(type_name, NULL), L"Windows.Graphics.Capture.GraphicsCaptureSession")
++            && !wcscmp(WindowsGetStringRawBuffer(property_name, NULL), L"IsBorderRequired"))
++    {
++        if (!value) return E_INVALIDARG;
++        *value = FALSE;
++        return S_OK;
++    }
++
++    FIXME("type_name %s, property_name %s stub!\n", debugstr_hstring(type_name), debugstr_hstring(property_name));
+     return E_NOTIMPL;
+ }
+ 

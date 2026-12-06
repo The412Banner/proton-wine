@@ -69,10 +69,11 @@ index 04d20a5c310..3fb3fd25e8b 100644
 +++ b/dlls/ntdll/unix/sync.c
 @@ -63,6 +63,8 @@
  #endif
- #ifdef HAVE_LINUX_NTSYNC_H
+-#ifdef HAVE_LINUX_NTSYNC_H
++#if defined(HAVE_LINUX_NTSYNC_H) && !defined(__ANDROID__)
  # include <linux/ntsync.h>
 +#else
-+# include "ntsync_tmp.h"  /* the Android NDK has no linux/ntsync.h (same header as Proton) */
++# include "ntsync_tmp.h"  /* the Android NDK's linux/ntsync.h is older (no NTSYNC_IOC_EVENT_READ); same header as Proton */
  #endif
  
  #include "ntstatus.h"
@@ -82,10 +83,11 @@ index 522d9a4e320..8e1b57af322 100644
 +++ b/server/inproc_sync.c
 @@ -35,6 +35,8 @@
  
- #ifdef HAVE_LINUX_NTSYNC_H
+-#ifdef HAVE_LINUX_NTSYNC_H
++#if defined(HAVE_LINUX_NTSYNC_H) && !defined(__ANDROID__)
  # include <linux/ntsync.h>
 +#else
-+# include "ntsync_tmp.h"  /* the Android NDK has no linux/ntsync.h (same header as Proton) */
++# include "ntsync_tmp.h"  /* the Android NDK's linux/ntsync.h is older (no NTSYNC_IOC_EVENT_READ); same header as Proton */
  #endif
  
  #ifdef NTSYNC_IOC_EVENT_READ

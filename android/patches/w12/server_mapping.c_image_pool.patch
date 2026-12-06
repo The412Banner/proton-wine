@@ -1,0 +1,22 @@
+Wine 12.0-rc1 refit of v19 p141/server_mapping.c_image_pool.patch
+
+diff --git a/server/mapping.c b/server/mapping.c
+index 891d00019830d2b63d4f326462e0aef771ab30e7..f4d494243cea97bfdb26877058b32ea4987638e1 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -254,7 +254,15 @@ void init_memory(void)
+ 
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
+     free_map_addr( 0x60000000, 0x1c000000 - ((random & 0xff) << 16) );
++#ifdef __ANDROID__
++    /* bionic maps its heap reserve, CFI shadow and libraries at random addresses below the stack,
++     * and 39-bit kernels end at 0x8000000000: keep the 64-bit image pool at 0x5000000000-0x6000000000
++     * so children map builtins at their parent's bases (Steam overlay injection; GameNative image pool,
++     * ported from proton_11.14.1-DroidDeck) */
++    free_map_addr( 0x5000000000, (0x1000000000 - ((mem_size_t)(random & 0xffffff) << 8)) & ~granularity_mask );
++#else
+     free_map_addr( 0x600000000000, (0x100000000000 - ((mem_size_t)random << 8)) & ~granularity_mask );
++#endif
+ }
+ 
+ static void ranges_dump( struct object *obj, int verbose )

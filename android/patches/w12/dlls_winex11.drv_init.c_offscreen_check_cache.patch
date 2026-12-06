@@ -1,0 +1,52 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_winex11.drv_init.c_offscreen_check_cache.patch
+
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 603920228e796d520ff031fdf80c9e09629f419f..d271db1301035fd7548e55d66f77360772b4180b 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -310,11 +310,31 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
+     XConfigureWindow( gdi_display, surface->window, mask, &changes );
+ }
+ 
++/* ms between needs_offscreen_rendering checks on the present path; each check makes wineserver
++ * round trips on every present. Unset or 0 checks on every call; DroidDeck's Performance mode sets 100. */
++static DWORD offscreen_check_interval(void)
++{
++    static int interval = -1;
++    if (interval == -1)
++    {
++        const char *e = getenv( "WINE_OFFSCREEN_CHECK_MS" );
++        interval = e ? atoi( e ) : 0;
++        if (interval < 0) interval = 0;
++    }
++    return interval;
++}
++
+ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
+ {
+-    BOOL offscreen = needs_offscreen_rendering( hwnd, surface->client.raw );
++    DWORD now = NtGetTickCount(), interval = offscreen_check_interval();
++    BOOL offscreen;
+     struct x11drv_win_data *data;
+ 
++    if (interval && surface->offscreen_checked && now - surface->offscreen_checked_at < interval) return;
++    surface->offscreen_checked = TRUE;
++    surface->offscreen_checked_at = now;
++    offscreen = needs_offscreen_rendering( hwnd, surface->client.raw );
++
+     if (InterlockedExchange( &surface->client.offscreen, offscreen ) == offscreen)
+     {
+         if (!offscreen && (data = get_win_data( hwnd )))
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 9ff260c627c88e2d98ef110b951d74dd454320b7..ab2d7cdb5a591711544685d5a4494081e2986fe4 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -374,6 +374,8 @@ struct x11drv_client_surface
+ 
+     HDC hdc_src;
+     HDC hdc_dst;
++    BOOL offscreen_checked;
++    DWORD offscreen_checked_at;
+ };
+ 
+ extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );

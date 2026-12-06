@@ -1,0 +1,44 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_opengl32_unix_wgl.c_gn88_gamma_glsl140.patch (Wine 12 framebuffer gamma program)
+
+Subject: opengl32: Allow the fullscreen gamma pass on GLSL 1.40
+Source: GameNative/proton-wine PR #88 by butilly (GameNative AI help, github.com/butilly), commit 9e9989000e (open, not merged by GameNative as of 2026-11-26). LGPL-2.1.
+Ported unchanged to DroidDeck-Proton 11.0-14.1 (Bannerlator bionic layer).
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index d713f683044a5964f3299e3bfaaf81505dba3a51..799d02930de251eb54263e10f9d392901c62a662 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -542,7 +542,7 @@ static GLuint framebuffer_program_create( BOOL compat, LONG *gamma_serial )
+         "}\n"
+         "";
+     static const char *vertex_shader =
+-        "#version 330\n"
++        "#version 140\n"
+         "\n"
+         "in vec2 pos;\n"
+         "in vec2 tex;\n"
+@@ -579,13 +579,13 @@ static GLuint framebuffer_program_create( BOOL compat, LONG *gamma_serial )
+         "}\n"
+         "";
+     static const char *fragment_shader =
+-        "#version 330\n"
++        "#version 140\n"
+         "\n"
+         "uniform sampler2D color;\n"
+         "uniform vec4 ramp[256];\n"
+         "\n"
+         "in vec2 uv;\n"
+-        "layout(location = 0) out vec4 frag;\n"
++        "out vec4 frag;\n"
+         "\n"
+         "vec3 color_from_index(vec3 index)\n"
+         "{\n"
+@@ -627,6 +627,8 @@ static GLuint framebuffer_program_create( BOOL compat, LONG *gamma_serial )
+ 
+     funcs->p_glBindAttribLocation( program, 0, "pos" );
+     funcs->p_glBindAttribLocation( program, 1, "tex" );
++    /* GameNative #88: keep the gamma pass usable on GLSL 1.40 contexts (no explicit locations) */
++    if (!compat) funcs->p_glBindFragDataLocation( program, 0, "frag" );
+ 
+     funcs->p_glLinkProgram( program );
+     funcs->p_glGetProgramiv( program, GL_LINK_STATUS, &success );

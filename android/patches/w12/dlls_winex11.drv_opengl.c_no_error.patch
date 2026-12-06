@@ -1,0 +1,18 @@
+Wine 12.0-rc1 refit of v19 p141/dlls_winex11.drv_opengl.c_no_error.patch
+
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 9f7d160c758aceba2019a01181c030b1c6e04a7b..fe393f517e3653c8a234cadfb2612832a7da2405 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -1305,7 +1305,10 @@ static struct opengl_context *x11drv_context_create( const struct opengl_context
+         *attr++ = GLX_CONTEXT_PROFILE_MASK_ARB;
+         *attr++ = attrs->profile;
+     }
+-    if (attrs->no_error)
++    /* win32u advertises WGL_ARB_create_context_no_error unconditionally, so SDL2 asks for it; Mesa's
++     * GLX rejects the attribute with BadValue when it lacks the extension (Dead Cells: "OpenGL 3.2+ is
++     * required"). Ported from proton_11.14.1-DroidDeck (GameNative fix). */
++    if (attrs->no_error && has_extension( glxExtensions, "GLX_ARB_create_context_no_error" ))
+     {
+         *attr++ = GLX_CONTEXT_OPENGL_NO_ERROR_ARB;
+         *attr++ = attrs->no_error;

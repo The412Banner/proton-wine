@@ -1,0 +1,88 @@
+Wine 12.0-rc1 refit of v19 p141/server_file.c_android_shared_storage_owner.patch (file + dir SDs)
+
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Sat, 24 Oct 2026 23:10:00 -0400
+Subject: [PATCH] server: Give the user ownership of files on Android shared storage.
+
+Android's shared storage is a FUSE mount (sdcardfs before Android 11)
+whose files belong to the media provider's uid while the daemon grants
+the app full access. Wine built their security descriptors with the
+anonymous logon SID as owner and no ACE for the user, so AccessCheck
+denied write access to folders the user can write. Blizzard's Agent
+checks this before installing and fails with error 2123.
+
+Map a foreign owner on these file systems to the current user.
+---
+
+diff --git a/server/change.c b/server/change.c
+index a81a39dbaa844668180508f4489446fddfcfc82f..9b86c24517b30268b0f923b782f784360886da90 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -335,7 +335,7 @@ static struct security_descriptor *dir_get_sd( struct object *obj )
+         return obj->sd;
+ 
+     sd = mode_to_sd( st.st_mode,
+-                     security_unix_uid_to_sid( st.st_uid ),
++                     security_unix_uid_to_sid( file_sd_owner( unix_fd, &st ) ),
+                      token_get_primary_group( current->process->token ));
+     if (!sd) return obj->sd;
+ 
+diff --git a/server/file.c b/server/file.c
+index 9d6debf6d84eaa8e57ce9047aafbbcd419c3b218..8764a1e0f9d1dfa2c5bf75d9399e50858157cb96 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -36,6 +36,9 @@
+ #include <utime.h>
+ #endif
+ #include <poll.h>
++#ifdef __linux__
++#include <sys/vfs.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -361,6 +364,22 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
+     return sd;
+ }
+ 
++/* Android's shared storage is a FUSE mount (sdcardfs before Android 11) whose files belong
++ * to the media provider's uid while the daemon grants the app full access. Map a foreign
++ * owner on these file systems to the current user, so AccessCheck allows what the user can
++ * really do (Blizzard's Agent checks this before installing, error 2123). */
++uid_t file_sd_owner( int unix_fd, const struct stat *st )
++{
++#ifdef __linux__
++    struct statfs fs;
++
++    if (st->st_uid != getuid() && !fstatfs( unix_fd, &fs ) &&
++        (fs.f_type == 0x65735546 || fs.f_type == 0x5dca2df5))
++        return getuid();
++#endif
++    return st->st_uid;
++}
++
+ static struct security_descriptor *file_get_sd( struct object *obj )
+ {
+     struct file *file = (struct file *)obj;
+@@ -381,7 +400,7 @@ static struct security_descriptor *file_get_sd( struct object *obj )
+         return obj->sd;
+ 
+     sd = mode_to_sd( st.st_mode,
+-                     security_unix_uid_to_sid( st.st_uid ),
++                     security_unix_uid_to_sid( file_sd_owner( unix_fd, &st ) ),
+                      token_get_primary_group( current->process->token ));
+     if (!sd) return obj->sd;
+ 
+diff --git a/server/file.h b/server/file.h
+index e00c5bb764d2da72742eee5a824f338cf6468793..34ab8b7ba371fd7926fe4fd1bf5d3d75e06ada03 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -164,6 +164,8 @@ extern struct file *create_file_for_fd( int fd, unsigned int access, unsigned in
+ extern struct file *create_file_for_fd_obj( struct fd *fd, unsigned int access, unsigned int sharing );
+ extern void file_set_error(void);
+ extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group );
++struct stat;
++extern uid_t file_sd_owner( int unix_fd, const struct stat *st );
+ extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
+ extern int is_file_executable( const char *name );
+ 
