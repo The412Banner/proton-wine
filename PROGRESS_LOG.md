@@ -1,5 +1,17 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 05:25 EST — build 1 CI-green, installed on the Pocket FIT, first launch next (wine-12-rc1)
+- CI: GitHub reports Actions DISABLED for proton-wine (dispatch -> HTTP 422 "Actions has been disabled for this
+  repository"; no runs or push events for this branch). Runner = The412Banner/Nightlies branch build/wine-12-rc1
+  (only the workflow), which checks out this branch. Run 47635862215: source 777d987f, 50/50 patches APPLIED,
+  verify tree/esync/FEX-unixlib PASS, wcp 115 MB sha256 2775e3e4...
+- Bannerlator FIT (feat/neuralscale 4c687acc build): layer installed as contents/Wine/12.0-1-arm64ec-0;
+  Container-2 created in the app (Wine 12.0-1 picked by default, X11), graphics settings copied from Container-1
+  (Banners-AIO 20261205-r4, DXVK 2.4.1 gplasync, VKD3D 3.2, FEXCore 2612-unix, esync, limiter off).
+- Next: desktop + Wine file manager, AIO cubes vk gl dx12 dx11 dx10 dx9 dx8 dx7, games (DiRT Showdown benchmark,
+  Undertale 32-bit, Megabonk).
+- Removed the dispatch-only copy build-proton.yml (no use while Actions is disabled here).
+
 ## 2026-12-06 — Wine 12.0-rc1 bionic arm64ec layer (wine-12-rc1, building)
 - Why: user asked for a Wine 12.0-rc1 layer for Bannerlator, tested on the Pocket FIT
   (Wine file manager + desktop, games, all AIO cube APIs).
