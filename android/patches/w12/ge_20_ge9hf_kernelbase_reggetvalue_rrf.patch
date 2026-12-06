@@ -1,0 +1,31 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: registry_RRF_RT_REG_SZ-RRF_RT_REG_EXPAND_SZ.patch
+R.E.A.L VR mod: RegGetValueW only rejects RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND when the value type
+matches (Wine bug 58476).
+Original author(s): GE-Proton11-9 patch set (GloriousEggroll / GE contributors; the patch file has no author header)
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/kernelbase/registry.c b/dlls/kernelbase/registry.c
+index 6393cfd6874c742db71c2302894af712b8ab652d..1e065c0e6fe54a73dd9557d8b463992c991642f8 100644
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -1912,10 +1912,6 @@ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+     if (pvData && !pcbData)
+         return ERROR_INVALID_PARAMETER;
+ 
+-    if ((dwFlags & RRF_RT_REG_EXPAND_SZ) && !(dwFlags & RRF_NOEXPAND) &&
+-            ((dwFlags & RRF_RT_ANY) != RRF_RT_ANY))
+-        return ERROR_INVALID_PARAMETER;
+-
+     if ((dwFlags & RRF_WOW64_MASK) == RRF_WOW64_MASK)
+         return ERROR_INVALID_PARAMETER;
+ 
+@@ -1931,6 +1927,9 @@ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+     }
+ 
+     ret = RegQueryValueExW(hKey, pszValue, NULL, &dwType, pvData, &cbData);
++    if ((dwFlags & RRF_RT_REG_EXPAND_SZ) && !(dwFlags & RRF_NOEXPAND) &&
++            ((dwFlags & RRF_RT_ANY) != RRF_RT_ANY) && (dwFlags & dwType))
++        return ERROR_INVALID_PARAMETER;
+ 
+     /* If the value is a string, we need to read in the whole value to be able
+      * to know exactly how many bytes are needed after expanding the string and

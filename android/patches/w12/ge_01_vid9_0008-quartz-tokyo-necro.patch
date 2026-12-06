@@ -1,0 +1,18 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0008-fix-video-playback-in-tokyo-necro.patch
+Tokyo Necro video playback: the StopWhenReady() wait_pause_cb waits 100 ms for the paused state (VFW_S_STATE_INTERMEDIATE accepted) instead of INFINITE before stopping.
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (offset only).
+
+diff --git a/dlls/quartz/filtergraph.c b/dlls/quartz/filtergraph.c
+index 0b7c9714bc7b3370a86d637d056fd07559e5ba32..4df29bc9b61dbd0059cbf144fe40c9400c9a5fc8 100644
+--- a/dlls/quartz/filtergraph.c
++++ b/dlls/quartz/filtergraph.c
+@@ -2040,7 +2040,7 @@ static void CALLBACK wait_pause_cb(TP_CALLBACK_INSTANCE *instance, void *context
+     OAFilterState state;
+     HRESULT hr;
+ 
+-    if ((hr = IMediaControl_GetState(control, INFINITE, &state)) != S_OK)
++    if ((hr = IMediaControl_GetState(control, 100, &state)) != S_OK && hr != VFW_S_STATE_INTERMEDIATE)
+         ERR("Failed to get paused state, hr %#lx.\n", hr);
+ 
+     if (FAILED(hr = IMediaControl_Stop(control)))

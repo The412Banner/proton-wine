@@ -1,0 +1,42 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 proton: 0001-ntdll-Implement-IOCTL_SERIAL_GET_DTRRTS-for-serial-dev.patch
+IOCTL_SERIAL_GET_DTRRTS reports DTR/RTS via TIOCMGET instead of STATUS_INVALID_PARAMETER (Qt QSerialPort::pinoutSignals; MOZA Device Service / Cockpit and other Qt serial tools).
+Original author(s): Haeris31
+Wine 12 refit: applies as is (offset only, fuzz 0).
+
+diff --git a/dlls/ntdll/unix/serial.c b/dlls/ntdll/unix/serial.c
+index 053bc0109b2d5317b51cf38ecaa29ffe32bcbed9..2cc59264ce20d75644ec470ab7c42e57c90b571c 100644
+--- a/dlls/ntdll/unix/serial.c
++++ b/dlls/ntdll/unix/serial.c
+@@ -1388,6 +1388,32 @@ NTSTATUS serial_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE ap
+         }
+         else status = STATUS_INVALID_PARAMETER;
+         break;
++    case IOCTL_SERIAL_GET_DTRRTS:
++        if (out_buffer && out_size == sizeof(DWORD))
++        {
++#ifdef TIOCMGET
++            int mstat;
++            if (ioctl(fd, TIOCMGET, &mstat) == -1)
++            {
++                WARN("TIOCMGET err %s\n", strerror(errno));
++                status = errno_to_status( errno );
++            }
++            else
++            {
++                DWORD *state = out_buffer;
++                *state = 0;
++                if (mstat & TIOCM_DTR) *state |= SERIAL_DTR_STATE;
++                if (mstat & TIOCM_RTS) *state |= SERIAL_RTS_STATE;
++                TRACE("DTR/RTS state %08x\n", (unsigned int)*state);
++                status = STATUS_SUCCESS;
++                sz = sizeof(DWORD);
++            }
++#else
++            status = STATUS_NOT_SUPPORTED;
++#endif
++        }
++        else status = STATUS_INVALID_PARAMETER;
++        break;
+     case IOCTL_SERIAL_GET_PROPERTIES:
+         if (out_buffer && out_size == sizeof(SERIAL_COMMPROP))
+         {

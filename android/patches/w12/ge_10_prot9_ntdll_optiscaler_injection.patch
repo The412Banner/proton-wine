@@ -1,0 +1,83 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 proton: 0002-HACK-ntdll-add-optiscaler-inection-hack.patch
+HACK: WINE_OPTISCALER_NAME=<dll name> makes load_dll take c:\windows\system32\umu\<dll name> for that name when the file exists (OptiScaler injection). Opt-in: nothing changes while the variable is unset.
+Original author(s): Stelios Tsampas
+Wine 12 refit: Wine 12 ntdll has no Proton get_env() helper; its one use is replaced inline by RtlQueryEnvironmentVariable_U on the same buffer (same semantics, no new shared helper name). Rest verbatim. Fixed here (GE/v19 bugs, only reached with WINE_OPTISCALER_NAME set): no NtClose of an unopened handle, no RtlFreeUnicodeString of the stack buffer; function made static.
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 7face4aeb43a9e0014e7f3dc9c86e5106e643128..d62feb6d72c41fc31e6364977b77e205b538385f 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3713,6 +3713,53 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
+ }
+ 
+ 
++/***********************************************************************
++ *	load_dll_optiscaler_hack
++ *
++ * Very silly hack to inject optiscaler
++ */
++static BOOL load_dll_optiscaler_hack(LPCWSTR name, LPWSTR override, DWORD size)
++{
++    static WCHAR dllW[32] = {0};
++    static INT cached = -1;
++    UNICODE_STRING overrideW;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE handle;
++
++    if ( cached == -1 ) {
++        UNICODE_STRING env_name = RTL_CONSTANT_STRING( L"WINE_OPTISCALER_NAME" );
++        UNICODE_STRING env_value = { 0, sizeof(dllW), dllW };
++
++        cached = !RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_value );
++        if ( !cached ) return FALSE;
++    }
++
++    if ( cached && !_wcsicmp( name, dllW ) )
++    {
++        swprintf( override, size, L"\\??\\c:\\windows\\system32\\umu\\%s", dllW );
++        if ( cached != 2 )
++        {
++            RtlInitUnicodeString( &overrideW, override );
++            InitializeObjectAttributes( &attr, &overrideW, OBJ_CASE_INSENSITIVE, 0, NULL );
++            status = NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                                 FILE_SHARE_READ | FILE_SHARE_DELETE,
++                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
++            TRACE ( "trying to open %s, status=%lx\n", debugstr_w(override), status );
++            if ( !status )
++            {
++                NtClose( handle );
++                cached = 2;
++            }
++        }
++        return cached == 2;
++    }
++
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *	load_dll  (internal)
+  *
+@@ -3728,6 +3775,8 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
+     NTSTATUS nts = STATUS_DLL_NOT_FOUND;
+     BOOL redirected;
+     void *prev;
++    WCHAR override[260] = {0};
++    BOOL do_override = FALSE;
+ 
+     TRACE( "looking for %s in %s\n", debugstr_w(libname), debugstr_w(load_path) );
+ 
+@@ -3736,7 +3785,9 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
+ 
+     if (nts)
+     {
+-        nts = find_dll_file( load_path, libname, &nt_name, pwm, &mapping, &image_info, &id,
++        if ( (do_override = load_dll_optiscaler_hack(libname, override, ARRAY_SIZE(override))) )
++            FIXME ( "HACK: redirecting %s to %s\n", debugstr_w(libname), debugstr_w(override) );
++        nts = find_dll_file( load_path, do_override ? override : libname, &nt_name, pwm, &mapping, &image_info, &id,
+                              &redirected, FALSE );
+         system = FALSE;
+     }

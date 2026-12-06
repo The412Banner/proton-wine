@@ -1,0 +1,35 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: win32u-share-resource-cursors-at-creation.patch
+Publishes LR_SHARED resource cursors at creation so another process can use them (Rockstar overlay cursor). NEEDS the 11-9 item win32u-share-selected-cursors-across-processes (share_cursor()) applied first.
+Original author(s): NEDOSTUPN0
+Wine 12 refit: applies as is (offset only); user32 test hunk dropped; depends on share_cursor() from the 11-9 tier
+
+diff --git a/dlls/win32u/cursoricon.c b/dlls/win32u/cursoricon.c
+index 1dfcb6e238173628d160913244def17a7c6c2114..f342ca6fc58b480a4b3419d9eb0b0b4f9a5d98cb 100644
+--- a/dlls/win32u/cursoricon.c
++++ b/dlls/win32u/cursoricon.c
+@@ -255,6 +255,7 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
+                                      struct cursoricon_desc *desc )
+ {
+     struct cursoricon_object *obj;
++    BOOL share = FALSE;
+     UINT i, j;
+ 
+     if (!(obj = get_icon_ptr( cursor ))) return FALSE;
+@@ -345,10 +346,17 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
+         {
+             obj->rsrc = desc->rsrc;
+             list_add_head( &icon_cache, &obj->entry );
++            share = TRUE;
+         }
+     }
+ 
+     release_user_handle_ptr( obj );
++
++    /* A process may hand a cursor to another one without ever selecting it
++     * itself, as Rockstar's in-game overlay does with the system cursors of
++     * its browser process. Shared resource cursors are never destroyed, so
++     * publishing them once at creation costs one small section each. */
++    if (share) share_cursor( cursor );
+     return TRUE;
+ }
+ 

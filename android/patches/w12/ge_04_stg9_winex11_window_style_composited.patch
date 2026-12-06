@@ -1,0 +1,27 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-staging: winex11-Window_Style/0001-winex11-Fix-handling-of-window-attributes-for-WS_EX_.patch
+Windows with WS_EX_LAYERED | WS_EX_COMPOSITED are not treated as layered: they keep their decorations and are mapped at once instead of waiting for layered attributes.
+Original author(s): Dmitry Timoshkov (wine-staging)
+Wine 12 refit: same two expressions; Wine 12 get_mwm_decorations_for_style has no Mutter line and X11DRV_WindowPosChanged tests data->desired_state.wm_state (was pending_state).
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 9ee43c3e4459c037288f78be19d9adc59b485a7e..890850c616a78a66cedde070945aa14dca0491c0 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -488,7 +488,7 @@ static unsigned long get_mwm_decorations_for_style( DWORD style, DWORD ex_style
+     unsigned long ret = 0;
+ 
+     if (ex_style & WS_EX_TOOLWINDOW) return 0;
+-    if (ex_style & WS_EX_LAYERED) return 0;
++    if ((ex_style & (WS_EX_LAYERED | WS_EX_COMPOSITED)) == WS_EX_LAYERED) return 0;
+ 
+     if ((style & WS_CAPTION) == WS_CAPTION)
+     {
+@@ -3340,7 +3340,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+ 
+     /* layered windows are mapped only once their attributes are set */
+     if (data->desired_state.wm_state == WithdrawnState && (new_style & WS_VISIBLE) &&
+-        (ex_style & WS_EX_LAYERED) && !data->layered && !IsRectEmpty( &new_rects->window ))
++        (ex_style & (WS_EX_LAYERED | WS_EX_COMPOSITED)) == WS_EX_LAYERED && !data->layered && !IsRectEmpty( &new_rects->window ))
+     {
+         WARN( "win %p/%lx is layered, delaying mapping\n", hwnd, data->whole_window );
+         new_style &= ~WS_VISIBLE;

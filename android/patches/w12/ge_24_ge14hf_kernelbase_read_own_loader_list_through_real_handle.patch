@@ -1,0 +1,21 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: kernelbase-read-own-loader-list-directly-through-real-process-handles.patch
+Module enumeration of our own process through a real handle walks the loader list via the pseudo-handle after the first access-checked read (Battlefield 4 PunkBuster stalls).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (offset only)
+
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+index 07f64bdec8b9bbd02e46ec2084618aab1c833a63..6a7843afa3993f5c7a0c5f31f9de13a2c15ff882 100644
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -883,6 +883,11 @@ static BOOL init_module_iterator( struct module_iterator *iter, HANDLE process )
+     if (!ReadProcessMemory( process, &pbi.PebBaseAddress->LdrData, &ldr_data, sizeof(ldr_data), NULL ))
+         return FALSE;
+ 
++    /* A real handle to our own process still needs a server round trip for
++     * every read. The read above went through the caller's handle and so
++     * checked its access; walk our own loader list directly from here on. */
++    if (pbi.UniqueProcessId == GetCurrentProcessId()) process = GetCurrentProcess();
++
+     /* This happens when running "old" wow64 configuration. Mark it as such. */
+     if (!ldr_data)
+     {

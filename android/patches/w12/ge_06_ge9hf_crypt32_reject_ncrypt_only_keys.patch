@@ -1,0 +1,40 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: crypt32-reject-ncrypt-only-private-keys.patch
+CryptAcquireCertificatePrivateKey(CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG) must not hand back a CAPI
+provider handle that the caller would use as an NCRYPT_KEY_HANDLE.
+Original author(s): GE-Proton11-9 patch set (GloriousEggroll / GE contributors; the patch file has no author header)
+Wine 12 refit: wincrypt.h hunk dropped (Wine 12 already defines CRYPT_ACQUIRE_*_NCRYPT_KEY_FLAG(S_MASK) and
+CERT_NCRYPT_KEY_SPEC). Wine 12 supports CERT_NCRYPT_KEY_HANDLE_PROP_ID, so the reject is skipped when the
+certificate carries a real NCrypt key handle (upstream path kept); otherwise identical to GE.
+
+diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
+index ece08b3777f8ac419a2223c03f4ac0f8e07ee685..8af5684964850b4737059fd2f5491f11aa958810 100644
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -1020,6 +1020,27 @@ BOOL WINAPI CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert,
+     TRACE("(%p, %08lx, %p, %p, %p, %p)\n", pCert, dwFlags, pvReserved,
+      phCryptProv, pdwKeySpec, pfCallerFreeProv);
+ 
++    if (dwFlags & CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG)
++    {
++        NCRYPT_KEY_HANDLE ncrypt_key;
++
++        /* Private keys here normally live in a CAPI key container and Wine has
++         * no NCrypt provider able to wrap one. Handing back the CAPI handle
++         * would give the caller a value it treats as an NCRYPT_KEY_HANDLE, so
++         * report the key as unavailable and let it fall back to CAPI. A key
++         * set through CERT_NCRYPT_KEY_HANDLE_PROP_ID is a real NCrypt handle.
++         */
++        size = sizeof(ncrypt_key);
++        if (!CertGetCertificateContextProperty(pCert, CERT_NCRYPT_KEY_HANDLE_PROP_ID, &ncrypt_key, &size))
++        {
++            FIXME("(%p, %08lx): NCRYPT-only private keys not supported\n", pCert, dwFlags);
++            *phCryptProv = 0;
++            if (pfCallerFreeProv) *pfCallerFreeProv = FALSE;
++            SetLastError(CRYPT_E_NO_KEY_PROPERTY);
++            return FALSE;
++        }
++    }
++
+     if (dwFlags & CRYPT_ACQUIRE_USE_PROV_INFO_FLAG)
+     {
+         DWORD size = 0;

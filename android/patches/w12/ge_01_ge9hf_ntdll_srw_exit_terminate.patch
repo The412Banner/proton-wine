@@ -1,0 +1,72 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: 0041-ntdll-terminate-on-contended-srw-locks-during-process-exit.patch
+Lineage II (Purple) hangs after ExitProcess: a process-detach destructor waits forever on an SRW lock
+owned by an already-terminated thread. Finish termination with the requested exit status instead.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com> (GE em-fixups set; EM = Etaash Mathamsetty)
+Wine 12 refit: context refit only (Wine 12 ntdll_misc.h init-routine list differs); code unchanged. Test hunks dropped.
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index bcace9b1adb75636073d77fc9072da787fa84144..4758acdc01530e3b1d0f62eeae5bcc97c4ee560a 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -90,6 +90,8 @@ static const WCHAR system_path[] = L"C:\\windows\\system32;C:\\windows\\system;C
+ static BOOL is_prefix_bootstrap;  /* are we bootstrapping the prefix? */
+ static BOOL imports_fixup_done = FALSE;  /* set once the imports have been fixed up, before attaching them */
+ static BOOL process_detaching = FALSE;  /* set on process detach to avoid deadlocks with thread detach */
++static BOOL process_exiting;           /* RtlExitUserProcess has terminated the other threads */
++static DWORD process_exit_status;
+ static int free_lib_count;   /* recursion depth of LdrUnloadDll calls */
+ static LONG path_safe_mode;  /* path mode set by RtlSetSearchPathMode */
+ static LONG dll_safe_mode = 1;  /* dll search mode */
+@@ -4224,10 +4226,20 @@ void WINAPI RtlExitUserProcess( DWORD status )
+     RtlEnterCriticalSection( &loader_section );
+     RtlAcquirePebLock();
+     NtTerminateProcess( 0, status );
++    process_exit_status = status;
++    process_exiting = TRUE;
+     LdrShutdownProcess();
+     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
+ }
+ 
++/* Called only when acquiring a lock would block. Never run cleanup with
++ * fabricated ownership of a lock left behind by a terminated thread. */
++void terminate_process_on_shutdown(void)
++{
++    if (process_exiting && process_detaching)
++        for (;;) NtTerminateProcess( GetCurrentProcess(), process_exit_status );
++}
++
+ /******************************************************************
+  *		LdrShutdownThread (NTDLL.@)
+  *
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index d6bad53818d3865432f6ddbaab371c19864aa013..f92c03c2245e1f972b55e73549d9a1cab273d0bd 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -82,6 +82,7 @@ extern void set_native_thread_name( DWORD tid, const char *name );
+ 
+ /* init routines */
+ extern void loader_init( CONTEXT *context, void **entry );
++extern void terminate_process_on_shutdown(void);
+ extern void version_init(void);
+ extern void actctx_init(void);
+ extern void locale_init(void);
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 9db71ee4b3888ca91678e15edf634f9caa16589f..ee3715eaa375e9faea1265841cb8597293c6ddf1 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -539,6 +539,7 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+         if (!wait) return;
++        terminate_process_on_shutdown();
+         RtlWaitOnAddress( &u.s->owners, &new.s.owners, sizeof(short), NULL );
+     }
+ }
+@@ -578,6 +579,7 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
+         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+         if (!wait) return;
++        terminate_process_on_shutdown();
+         RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
+     }
+ }

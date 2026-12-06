@@ -1,0 +1,18 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: unity_crash_hotfix.patch
+Unity games: drop the TRACE in DXGIGetDebugInterface1 (wine-tkg hotfix).
+Original author(s): wine-tkg (Frogging-Family/wine-tkg-git ca0daac6), carried by GE
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/dxgi/dxgi_main.c b/dlls/dxgi/dxgi_main.c
+index 0e2c23806ba54b48f5c18c3ac8c73dd24631010e..975603fc278f862ebc80e593a727e21a75bad4a1 100644
+--- a/dlls/dxgi/dxgi_main.c
++++ b/dlls/dxgi/dxgi_main.c
+@@ -245,8 +245,6 @@ HRESULT WINAPI DXGID3D10RegisterLayers(const struct dxgi_device_layer *layers, U
+ 
+ HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID iid, void **debug)
+ {
+-    TRACE("flags %#x, iid %s, debug %p.\n", flags, debugstr_guid(iid), debug);
+-
+     WARN("Returning DXGI_ERROR_SDK_COMPONENT_MISSING.\n");
+     return DXGI_ERROR_SDK_COMPONENT_MISSING;
+ }

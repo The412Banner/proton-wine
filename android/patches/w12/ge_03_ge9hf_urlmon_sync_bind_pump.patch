@@ -1,0 +1,19 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: urlmon-pump-thread-user-messages-during-synchronous-bind.patch
+Embedded browser clients stall during synchronous URLMon binds; pump all thread messages in the
+WM_USER..WM_USER+117 range, not only the notification window.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com>
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/urlmon/binding.c b/dlls/urlmon/binding.c
+index 8a80121f3d0a03e6926b813df773156f2197f17e..9914ed10fdb3ee455564cb72a0d279d1af381ba1 100644
+--- a/dlls/urlmon/binding.c
++++ b/dlls/urlmon/binding.c
+@@ -1597,7 +1597,7 @@ static HRESULT start_binding(IMoniker *mon, Binding *binding_ctx, IUri *uri, IBi
+     while(!(binding->bindf & BINDF_ASYNCHRONOUS) &&
+           !(binding->state & BINDING_STOPPED)) {
+         MsgWaitForMultipleObjects(0, NULL, FALSE, 5000, QS_POSTMESSAGE);
+-        while (PeekMessageW(&msg, binding->notif_hwnd, WM_USER, WM_USER+117, PM_REMOVE|PM_NOYIELD)) {
++        while (PeekMessageW(&msg, NULL, WM_USER, WM_USER+117, PM_REMOVE|PM_NOYIELD)) {
+             TranslateMessage(&msg);
+             DispatchMessageW(&msg);
+         }

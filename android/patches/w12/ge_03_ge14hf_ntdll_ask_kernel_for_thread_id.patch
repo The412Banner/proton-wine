@@ -1,0 +1,23 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: llvm-libc/0001-ntdll-Ask-the-kernel-for-the-thread-ID-on-Linux.patch
+get_unix_tid() prefers syscall(__NR_gettid) on Linux over pthread_getthreadid_np(). No change on bionic (bionic has no pthread_getthreadid_np).
+Original author(s): Mike Lothian
+Wine 12 refit: applies as is (offset only)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 098f8d343f0fad39ae9766749caa0570f04f9ac9..b94c770735f4113b269615e2bf725b81b945eac0 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1627,10 +1627,10 @@ NTSTATUS wine_server_handle_to_mach_port( HANDLE handle, unsigned int wanted_acc
+ static int get_unix_tid(void)
+ {
+     int ret = -1;
+-#ifdef HAVE_PTHREAD_GETTHREADID_NP
+-    ret = pthread_getthreadid_np();
+-#elif defined(linux)
++#if defined(linux)
+     ret = syscall( __NR_gettid );
++#elif defined(HAVE_PTHREAD_GETTHREADID_NP)
++    ret = pthread_getthreadid_np();
+ #elif defined(__sun)
+     ret = pthread_self();
+ #elif defined(__APPLE__)

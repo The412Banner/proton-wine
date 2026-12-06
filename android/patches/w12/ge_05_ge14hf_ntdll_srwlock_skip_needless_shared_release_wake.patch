@@ -1,0 +1,18 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: ntdll-srwlock-skip-needless-shared-release-wake.patch
+RtlReleaseSRWLockShared() skips the RtlWakeAddressSingle() call when there are no exclusive waiters (ValveSoftware/wine#367, MSFS 2024 CPU).
+Original author(s): Sebastian Matkovich
+Wine 12 refit: applies as is (offset only)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 9db71ee4b3888ca91678e15edf634f9caa16589f..a9d0b830f7380fd678fef05d4d99fe2388380a20 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -626,7 +626,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
+         --new.s.owners;
+     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+-    if (!new.s.owners)
++    if (!new.s.owners && new.s.exclusive_waiters)
+         RtlWakeAddressSingle( &u.s->owners );
+ }
+ 

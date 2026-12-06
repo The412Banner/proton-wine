@@ -1,0 +1,58 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 game-patches: ace-ntoskrnl-service-key-name.patch
+DriverExtension->ServiceKeyName holds only the service name while DriverEntry still gets the full registry path (new wine_driver.registry_path), as on Windows (ACE-CORE, GE issue #847).
+Original author(s): NelloKudo (dawn-winery/wine-dwproton 6a06ad015f)
+Wine 12 refit: applies as is (offsets only, fuzz 0).
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 476d374b8983e1079ee2e264f3e933a85f975acb..11818b7c99cf11facbd4814b290659188eb5c3ba 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1591,6 +1591,7 @@ static void free_driver_object( void *obj )
+     struct wine_driver *driver = obj;
+     RtlFreeUnicodeString( &driver->driver_obj.DriverName );
+     RtlFreeUnicodeString( &driver->driver_obj.DriverExtension->ServiceKeyName );
++    RtlFreeUnicodeString( &driver->registry_path );
+     free_kernel_object( driver );
+ }
+ 
+@@ -1610,6 +1611,7 @@ POBJECT_TYPE IoDriverObjectType = &driver_type;
+ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+ {
+     struct wine_driver *driver;
++    const WCHAR *key_name;
+     NTSTATUS status;
+     unsigned int i;
+ 
+@@ -1628,7 +1630,10 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     driver->driver_obj.DriverInit      = init;
+     driver->driver_obj.DriverExtension = &driver->driver_extension;
+     driver->driver_extension.DriverObject   = &driver->driver_obj;
+-    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName );
++    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->registry_path );
++    if ((key_name = wcsrchr( driver->registry_path.Buffer, '\\' ))) key_name++;
++    else key_name = driver->registry_path.Buffer;
++    RtlCreateUnicodeString( &driver->driver_extension.ServiceKeyName, key_name );
+     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+         driver->driver_obj.MajorFunction[i] = unhandled_irp;
+     list_init( &driver->root_pnp_devices );
+@@ -1638,7 +1643,7 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+         ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
+     LeaveCriticalSection( &drivers_cs );
+ 
+-    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
++    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->registry_path );
+     if (status)
+     {
+         IoDeleteDriver( &driver->driver_obj );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 96a596eb208540e07c6a7cb1f814e8bc437dec29..42bea215015ff6d9ac04a180c511aae52c51be7c 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -99,6 +99,7 @@ struct wine_driver
+ {
+     DRIVER_OBJECT driver_obj;
+     DRIVER_EXTENSION driver_extension;
++    UNICODE_STRING registry_path;
+     SERVICE_STATUS_HANDLE service_handle;
+     struct wine_rb_entry entry;
+     struct list root_pnp_devices;

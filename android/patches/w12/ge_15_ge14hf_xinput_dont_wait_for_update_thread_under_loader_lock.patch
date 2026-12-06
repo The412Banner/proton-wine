@@ -1,0 +1,26 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: xinput-dont-wait-for-update-thread-under-loader-lock.patch
+The first XInput call does not wait for the update thread while the loader lock is held (FlatOut 2 startup freeze).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (offset only; context is upstream code, not our xinput overlay hunks)
+
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 15cb398ef396fb9c936d02bee0d0884e8e70c50a..bc04db990a594a4b4982612f113140e56ea6c7e1 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -836,7 +836,15 @@ static BOOL WINAPI start_update_thread_once( INIT_ONCE *once, void *param, void
+     if (!thread) ERR("failed to create update thread, error %lu\n", GetLastError());
+     CloseHandle(thread);
+ 
+-    WaitForSingleObject(start_event, INFINITE);
++    /* A new thread can't start while this thread holds the loader lock, so
++     * waiting for it here deadlocks. That happens when a game calls
++     * SteamAPI_Init() with the loader lock held and lsteamclient's
++     * controller fallback queries XInput. The update thread finds the
++     * controllers once the loader lock is released. */
++    if (RtlIsCriticalSectionLockedByThread(NtCurrentTeb()->Peb->LoaderLock))
++        WARN("loader lock held, not waiting for the update thread\n");
++    else
++        WaitForSingleObject(start_event, INFINITE);
+     return TRUE;
+ }
+ 

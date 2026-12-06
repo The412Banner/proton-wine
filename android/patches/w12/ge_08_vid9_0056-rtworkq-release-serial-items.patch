@@ -1,0 +1,17 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0056-rtworkq-release-completed-serial-work-items.patch
+rtworkq: the serial queue finalizer releases both references of a completed work item (leaked async results / source readers).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (Wine 12 serial-queue reference counting is the same as the v19 base; only NULL/error checks differ elsewhere in queue.c).
+
+diff --git a/dlls/rtworkq/queue.c b/dlls/rtworkq/queue.c
+index 81ec6df45bd2e895e7e071555a9815d5f0933a08..6e765a3fb82e9b5de3b5ed096104edfa9cd3af35 100644
+--- a/dlls/rtworkq/queue.c
++++ b/dlls/rtworkq/queue.c
+@@ -455,6 +455,7 @@ static void CALLBACK serial_queue_finalization_callback(PTP_CALLBACK_INSTANCE in
+     LeaveCriticalSection(&queue->cs);
+ 
+     IUnknown_Release(&item->IUnknown_iface);
++    IUnknown_Release(&item->IUnknown_iface);
+ }
+ 
+ static HRESULT serial_queue_init(const struct queue_desc *desc, struct queue *queue)

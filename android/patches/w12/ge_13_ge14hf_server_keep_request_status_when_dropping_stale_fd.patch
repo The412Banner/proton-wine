@@ -1,0 +1,24 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: server-keep-request-status-when-dropping-stale-fd.patch
+receive_fd() restores the request status after looking up a gone sender thread (spurious NtCreateThreadEx failures, handle leak).
+Original author(s): Jason Eggleston
+Wine 12 refit: applies as is (offset only)
+
+diff --git a/server/request.c b/server/request.c
+index 5135ed50cfd899ed5ea7a14134858544d7eda00d..9062a365c78ff1e4698336c4a47be0dace2b1bc4 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -388,7 +388,13 @@ int receive_fd( struct process *process )
+     {
+         struct thread *thread;
+ 
+-        if (data.tid) thread = get_thread_from_id( data.tid );
++        if (data.tid)
++        {
++            /* the sender may be gone already, which must not fail the current request */
++            unsigned int error = get_error();
++            thread = get_thread_from_id( data.tid );
++            set_error( error );
++        }
+         else thread = (struct thread *)grab_object( get_process_first_thread( process ));
+ 
+         if (!thread || thread->process != process || thread->state == TERMINATED)

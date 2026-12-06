@@ -1,0 +1,27 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: kernel32-profile-empty-section-name.patch
+An empty section name is looked up in an explicit "[]" section when the file has one (HORGIHUGH / Clickteam Fusion).
+Original author(s): Alexandre Derumier
+Wine 12 refit: applies as is; kernel32 test hunk dropped
+
+diff --git a/dlls/kernel32/profile.c b/dlls/kernel32/profile.c
+index e25cab96adb05293cc12c2e4c0e469d99035da35..622818be247bb677e75689e79f94c2a00cd7cde1 100644
+--- a/dlls/kernel32/profile.c
++++ b/dlls/kernel32/profile.c
+@@ -582,6 +582,17 @@ static PROFILEKEY *PROFILE_Find( PROFILESECTION **section, LPCWSTR section_name,
+         keylen = p - key_name + 1;
+     }
+ 
++    /* The first section holds the keys found before any section header.
++     * Like Windows, look an empty section name up in an explicit "[]"
++     * section when the file has one. */
++    if (!seclen && *section && !(*section)->name[0])
++    {
++        PROFILESECTION **next = &(*section)->next;
++
++        while (*next && (*next)->name[0]) next = &(*next)->next;
++        if (*next) section = next;
++    }
++
+     while (*section)
+     {
+         if (!wcsnicmp((*section)->name, section_name, seclen) &&

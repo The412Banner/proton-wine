@@ -1,0 +1,117 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: ntdll-free-teb-and-stacks-of-killed-threads.patch (kernel32-tests-killed-thread-stack-freed.patch not ported, test)
+A thread killed by another thread is queued by abort_thread() and joined + freed by the next thread that is created or exits (Helldivers 2 memory growth).
+Original author(s): Jason Eggleston
+Wine 12 refit: rewritten for Wine 12's separate struct thread_data: list links struct thread_data (next_killed added there), freeing uses virtual_free_thread_data() (TEB, stacks, kernel stack); NtCreateThreadEx no longer blocks signals around TEB allocation, so the call is wrapped in SIG_BLOCK/SIG_SETMASK, placed after create_server_thread() like v19's placement after the new_thread request; bionic takes the #else pthread_join() path as in v19
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 418585eee3a0ba16f4eab4d1b28728458d5a9f45..f16a7a0c80c91c88cb8a0342de7defad5b653832 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -82,6 +82,7 @@ WINE_DECLARE_DEBUG_CHANNEL(seh);
+ WINE_DECLARE_DEBUG_CHANNEL(threadname);
+ 
+ static LONG nb_threads = 1;
++static struct thread_data *killed_threads;  /* killed threads whose TEB and stacks are still to be freed */
+ 
+ static inline int get_unix_exit_code( NTSTATUS status )
+ {
+@@ -1149,6 +1150,39 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ }
+ 
+ 
++/***********************************************************************
++ *           free_killed_threads
++ *
++ * Free the TEB and stacks of the threads that abort_thread() queued.
++ */
++static void free_killed_threads(void)
++{
++    struct thread_data *data = InterlockedExchangePointer( (void **)&killed_threads, NULL );
++
++    while (data)
++    {
++        struct thread_data *next = data->next_killed;
++
++#ifdef __GLIBC__
++        /* A thread killed in a unix call may hold a library lock and not have
++         * finished exiting yet. Don't wait for it: queue it for a later pass. */
++        if (pthread_tryjoin_np( data->pthread_id, NULL ) == EBUSY)
++        {
++            do data->next_killed = killed_threads;
++            while (InterlockedCompareExchangePointer( (void **)&killed_threads, data,
++                                                      data->next_killed ) != data->next_killed);
++            data = next;
++            continue;
++        }
++#else
++        pthread_join( data->pthread_id, NULL );
++#endif
++        virtual_free_thread_data( data );
++        data = next;
++    }
++}
++
++
+ /***********************************************************************
+  *           get_machine_context_size
+  */
+@@ -1439,6 +1473,7 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
+     struct thread_data *data;
+     TEB *teb;
+     WOW_TEB *wow_teb;
++    sigset_t sigset;
+     unsigned int status;
+ 
+     if (flags & ~supported_flags)
+@@ -1481,6 +1516,10 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
+     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, FALSE )))
+         return status;
+ 
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    free_killed_threads();
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++
+     if ((status = virtual_alloc_teb( data ))) goto done;
+     teb = data->teb;
+ 
+@@ -1540,8 +1579,19 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+  */
+ void abort_thread( int status )
+ {
++    struct thread_data *data = get_thread_data();
++
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
++
++    /* A killed thread cannot free its own stacks, and it may hold a lock here: leave them
++     * to the next thread that is created or exits. */
++    if (data->pthread_id)
++    {
++        do data->next_killed = killed_threads;
++        while (InterlockedCompareExchangePointer( (void **)&killed_threads, data,
++                                                  data->next_killed ) != data->next_killed);
++    }
+     pthread_exit_wrapper( status );
+ }
+ 
+@@ -1571,6 +1621,8 @@ static DECLSPEC_NORETURN void exit_thread( int status )
+ 
+     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+ 
++    free_killed_threads();
++
+     if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
+     {
+         if (data->pthread_id)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index a190ca23a64dd33b4ffbd58a01f4ba8742b61002..eeb5a318513182cfefc3b9228de99cb8360706c3 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -128,6 +128,7 @@ struct thread_data
+     void        *start;             /* thread entry point */
+     void        *param;             /* thread entry point parameter */
+     struct list  entry;             /* entry in TEB list */
++    struct thread_data *next_killed; /* next in the list of killed threads to free */
+     int         *fsync_apc_futex;   /* fsync: per-thread APC alert futex */
+     unsigned int sleep0_count;      /* consecutive yields that did not switch */
+     ULONGLONG    sleep0_last;       /* time of the last one, in Win32 ticks */

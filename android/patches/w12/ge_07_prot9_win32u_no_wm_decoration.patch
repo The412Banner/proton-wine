@@ -1,0 +1,23 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 proton: 0001-win32u-add-env-switch-to-disable-wm-decorations.patch
+WINE_NO_WM_DECORATION=1 turns decorated_mode off (no window-manager frame), against mouse clicks going through borderless window edges. Opt-in.
+Original author(s): Stelios Tsampas
+Wine 12 refit: block placed in sysparams_init after the EmulateModelist/EmulateModeset #ifdef __ANDROID__ block, before #undef IS_OPTION_TRUE.
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 3f782e88895627b3d9978b9eacd4d0d8e5d29321..581fc25cf3b8cf246e7e7eaf4057bf162a4b6f52 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6292,6 +6292,13 @@ void sysparams_init(void)
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+ #endif
+ 
++    {
++        const char *decorate = NULL;
++
++        decorate = getenv( "WINE_NO_WM_DECORATION" );
++        if (decorate && decorate[0] == '1') decorated_mode = FALSE;
++    }
++
+ #undef IS_OPTION_TRUE
+ 
+     if (app_compat_flags)

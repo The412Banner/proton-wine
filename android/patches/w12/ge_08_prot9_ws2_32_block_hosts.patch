@@ -1,0 +1,76 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 proton: wine_host_block_envvar.patch
+WINE_BLOCK_HOSTS="name1,name2;..." makes getaddrinfo and gethostbyname fail with WSAHOST_NOT_FOUND for the listed host names (anti-cheat/telemetry workarounds). Opt-in. The v19 commit message calls it WINE_HOSTBLOCK; the variable read is WINE_BLOCK_HOSTS.
+Original author(s): no author header in the GE file (GloriousEggroll proton-ge-custom patches/proton/)
+Wine 12 refit: Wine 12 has no Proton eac_download_hack, so the helper follows dns_only_query and the checks go first in getaddrinfo's "if (node)" block and right after the num_startup check in gethostbyname. strcasecmp -> _stricmp: upstream 36e6c4d084 removed the strcasecmp inline from include/msvcrt/string.h.
+
+diff --git a/dlls/ws2_32/protocol.c b/dlls/ws2_32/protocol.c
+index 78dc0c78fcad14d19b9a37b9a63ecb264a08b9a7..9228525ac321c33fe3cbf8cf3c40639a201a06c0 100644
+--- a/dlls/ws2_32/protocol.c
++++ b/dlls/ws2_32/protocol.c
+@@ -184,6 +184,40 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
+     return 0;
+ }
+ 
++static BOOL should_block_host(const char *name)
++{
++    const char *blk = getenv("WINE_BLOCK_HOSTS");
++    char *copy, *p, *end;
++
++    if (!blk || !*blk || !name || !*name) return FALSE;
++
++    copy = strdup(blk);
++    if (!copy) return FALSE;
++
++    p = copy;
++    while (*p)
++    {
++        /* skip delimiters */
++        p += strspn(p, ",; \t\r\n");
++        if (!*p) break;
++
++        /* find token end */
++        end = p + strcspn(p, ",; \t\r\n");
++        if (*end) *end++ = '\0';
++
++        if (*p && !_stricmp(name, p))
++        {
++            free(copy);
++            return TRUE;
++        }
++
++        p = end;
++    }
++
++    free(copy);
++    return FALSE;
++}
++
+ /***********************************************************************
+  *      getaddrinfo   (ws2_32.@)
+  */
+@@ -205,6 +239,12 @@ int WINAPI getaddrinfo( const char *node, const char *service,
+ 
+     if (node)
+     {
++        if (should_block_host(node))
++        {
++            SetLastError(WSAHOST_NOT_FOUND);
++            return WSAHOST_NOT_FOUND;
++        }
++
+         if (!node[0])
+         {
+             if (!(fqdn = get_fqdn())) return WSA_NOT_ENOUGH_MEMORY;
+@@ -980,6 +1020,12 @@ struct hostent * WINAPI gethostbyname( const char *name )
+         return NULL;
+     }
+ 
++    if (should_block_host(name))
++    {
++        SetLastError( WSAHOST_NOT_FOUND );
++        return NULL;
++    }
++
+     if ((ret = WS_CALL( gethostname, &params )))
+     {
+         SetLastError( ret );

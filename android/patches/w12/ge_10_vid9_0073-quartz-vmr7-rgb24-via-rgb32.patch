@@ -1,0 +1,72 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0073-quartz-vmr7-render-rgb24-input-through-an-rgb32-surface.patch
+quartz VMR7: render RGB24 input through an RGB32 surface (Gouketsuji Ichizoku opening movie).
+Original author(s): Alexandre Derumier
+Wine 12 refit: GE file needs fuzz 2 on the vmr_render hunk (GE context comes from its reworked tree); hunks regenerated on Wine 12, same code and placement as v19 (new branch between the YV12 branch and the RGB/BITFIELDS branch). Needs 09 first.
+
+diff --git a/dlls/quartz/vmr7.c b/dlls/quartz/vmr7.c
+index 9557ab9aced4206ddcf560fd6cad9786830b23f5..58910edea91dd6677df1f670fbe357568b6aa456 100644
+--- a/dlls/quartz/vmr7.c
++++ b/dlls/quartz/vmr7.c
+@@ -163,6 +163,22 @@ static void copy_plane(BYTE **dstp, unsigned int dst_pitch, unsigned int dst_hei
+     *dstp += dst_pitch * dst_height;
+ }
+ 
++/* A positive height means a bottom-up source; the surface is top-down. */
++static void convert_rgb24_to_rgb32(BYTE *dst, unsigned int dst_pitch,
++        const BYTE *src, unsigned int src_pitch, unsigned int width, int height)
++{
++    unsigned int x, y, rows = abs(height);
++
++    for (y = 0; y < rows; ++y)
++    {
++        const BYTE *src_row = src + src_pitch * (height > 0 ? rows - 1 - y : y);
++        DWORD *dst_row = (DWORD *)(dst + dst_pitch * y);
++
++        for (x = 0; x < width; ++x)
++            dst_row[x] = src_row[3 * x] | (src_row[3 * x + 1] << 8) | (src_row[3 * x + 2] << 16);
++    }
++}
++
+ static HRESULT vmr_render(struct strmbase_renderer *iface, IMediaSample *sample)
+ {
+     struct vmr7 *filter = impl_from_IBaseFilter(&iface->filter.IBaseFilter_iface);
+@@ -263,6 +279,12 @@ static HRESULT vmr_render(struct strmbase_renderer *iface, IMediaSample *sample)
+         copy_plane(&dst, surface_desc.lPitch / 2, surface_desc.dwHeight / 2, &src, src_pitch / 2, height / 2);
+         copy_plane(&dst, surface_desc.lPitch / 2, surface_desc.dwHeight / 2, &src, src_pitch / 2, height / 2);
+     }
++    else if (bitmap_header->biCompression == BI_RGB && depth == 24
++            && (surface_desc.ddpfPixelFormat.dwFlags & DDPF_RGB)
++            && surface_desc.ddpfPixelFormat.dwRGBBitCount == 32)
++    {
++        convert_rgb24_to_rgb32(surface_desc.lpSurface, surface_desc.lPitch, data, src_pitch, width, height);
++    }
+     else if (height > 0 && (bitmap_header->biCompression == BI_RGB || bitmap_header->biCompression == BI_BITFIELDS))
+     {
+         BYTE *dst = surface_desc.lpSurface;
+@@ -422,6 +444,7 @@ static HRESULT allocate_surfaces(struct vmr7 *filter, const AM_MEDIA_TYPE *mt)
+ {
+     BITMAPINFOHEADER bitmap_header = *get_bitmap_header(mt);
+     VMRALLOCATIONINFO info = {0};
++    HRESULT hr;
+     DWORD count = 1;
+ 
+     TRACE("Initializing in mode %u, our window %p, clipping window %p.\n",
+@@ -436,7 +459,17 @@ static HRESULT allocate_surfaces(struct vmr7 *filter, const AM_MEDIA_TYPE *mt)
+     info.szAspectRatio.cx = info.szNativeSize.cx = bitmap_header.biWidth;
+     info.szAspectRatio.cy = info.szNativeSize.cy = bitmap_header.biHeight;
+ 
+-    return initialize_device(filter, &info, count);
++    hr = initialize_device(filter, &info, count);
++    if (FAILED(hr) && bitmap_header.biCompression == BI_RGB && bitmap_header.biBitCount == 24)
++    {
++        /* The default presenter does not take RGB24 surfaces, but the VMR
++         * accepts RGB24 input: expand it to RGB32 in vmr_render(). */
++        TRACE("Failed to allocate an RGB24 surface, hr %#lx; trying RGB32.\n", hr);
++        bitmap_header.biBitCount = 32;
++        bitmap_header.biSizeImage = bitmap_header.biWidth * abs(bitmap_header.biHeight) * 4;
++        hr = initialize_device(filter, &info, count);
++    }
++    return hr;
+ }
+ 
+ static void vmr_init_stream(struct strmbase_renderer *iface)

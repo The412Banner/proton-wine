@@ -1,0 +1,46 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: kernel32-write-profile-string-a-allow-values-over-32k.patch
+WritePrivateProfileStringA converts the value with MultiByteToWideChar, so values over 32766 chars work instead of passing an uninitialized string.
+Original author(s): Tag Howard
+Wine 12 refit: applies as is; kernel32 test hunk dropped
+
+diff --git a/dlls/kernel32/profile.c b/dlls/kernel32/profile.c
+index 15663b2cbe2071d66eac0ce965b0ebb12ae649c2..e25cab96adb05293cc12c2e4c0e469d99035da35 100644
+--- a/dlls/kernel32/profile.c
++++ b/dlls/kernel32/profile.c
+@@ -1709,23 +1709,29 @@ BOOL WINAPI WritePrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
+ BOOL WINAPI DECLSPEC_HOTPATCH WritePrivateProfileStringA( LPCSTR section, LPCSTR entry,
+                                                           LPCSTR string, LPCSTR filename )
+ {
+-    UNICODE_STRING sectionW, entryW, stringW, filenameW;
+-    BOOL ret;
++    UNICODE_STRING sectionW, entryW, filenameW;
++    WCHAR *stringW = NULL;
++    BOOL ret = FALSE;
+ 
+     if (section) RtlCreateUnicodeStringFromAsciiz(&sectionW, section);
+     else sectionW.Buffer = NULL;
+     if (entry) RtlCreateUnicodeStringFromAsciiz(&entryW, entry);
+     else entryW.Buffer = NULL;
+-    if (string) RtlCreateUnicodeStringFromAsciiz(&stringW, string);
+-    else stringW.Buffer = NULL;
++    if (string)
++    {
++        int len = MultiByteToWideChar( CP_ACP, 0, string, -1, NULL, 0 );
++        if ((stringW = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
++            MultiByteToWideChar( CP_ACP, 0, string, -1, stringW, len );
++    }
+     if (filename) RtlCreateUnicodeStringFromAsciiz(&filenameW, filename);
+     else filenameW.Buffer = NULL;
+ 
+-    ret = WritePrivateProfileStringW(sectionW.Buffer, entryW.Buffer,
+-                                     stringW.Buffer, filenameW.Buffer);
++    if (!string || stringW)
++        ret = WritePrivateProfileStringW(sectionW.Buffer, entryW.Buffer,
++                                         stringW, filenameW.Buffer);
+     RtlFreeUnicodeString(&sectionW);
+     RtlFreeUnicodeString(&entryW);
+-    RtlFreeUnicodeString(&stringW);
++    HeapFree( GetProcessHeap(), 0, stringW );
+     RtlFreeUnicodeString(&filenameW);
+     return ret;
+ }

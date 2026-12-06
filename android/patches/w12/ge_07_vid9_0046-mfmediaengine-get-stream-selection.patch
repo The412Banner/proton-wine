@@ -1,0 +1,49 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0046-mfmediaengine-implement-stream-selection-query.patch
+mfmediaengine: implement GetStreamSelection() from the presentation descriptor (AVPro stream index).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+index 9d149b8f256974080d548eb22f76fce2d1c75fe8..1c6abd58decd47223021754543d37cee0354d6fa 100644
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -3156,9 +3156,37 @@ static HRESULT WINAPI media_engine_GetStreamAttribute(IMFMediaEngineEx *iface, D
+ 
+ static HRESULT WINAPI media_engine_GetStreamSelection(IMFMediaEngineEx *iface, DWORD stream_index, BOOL *enabled)
+ {
+-    FIXME("%p, %ld, %p stub.\n", iface, stream_index, enabled);
++    struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
++    IMFStreamDescriptor *sd;
++    BOOL selected = FALSE;
++    HRESULT hr = E_FAIL;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %lu, %p.\n", iface, stream_index, enabled);
++
++    if (!enabled)
++        return E_POINTER;
++
++    *enabled = FALSE;
++
++    EnterCriticalSection(&engine->cs);
++    if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
++        hr = MF_E_SHUTDOWN;
++    else if (engine->presentation.pd)
++    {
++        hr = IMFPresentationDescriptor_GetStreamDescriptorByIndex(engine->presentation.pd,
++                stream_index, &selected, &sd);
++        if (SUCCEEDED(hr))
++        {
++            *enabled = selected;
++            IMFStreamDescriptor_Release(sd);
++        }
++    }
++    if (isinf(engine->duration))
++        WARN("Live stream selection: stream %lu, selected %u, hr %#lx.\n",
++                stream_index, *enabled, hr);
++    LeaveCriticalSection(&engine->cs);
++
++    return hr;
+ }
+ 
+ static HRESULT WINAPI media_engine_SetStreamSelection(IMFMediaEngineEx *iface, DWORD stream_index, BOOL enabled)

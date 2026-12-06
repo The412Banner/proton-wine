@@ -1,0 +1,33 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: ws2_32-validate-connect-address.patch
+Killing Floor 3 (PROS SDK): connect() with a NULL address and a length -> WSAEFAULT; no memcpy for a
+zero length.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com>
+Wine 12 refit: v19 re-port used (GE's copy sits on staging's AF_UNIX path, which Wine 12 does not have); applies as is.
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 98a54de8daf49abafc6fe68ca607f444d0ca35ff..76ee4231919b3f0dad9077ad994b2c405ace8c37 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1391,6 +1391,12 @@ int WINAPI connect( SOCKET s, const struct sockaddr *addr, int len )
+ 
+     TRACE( "socket %#Ix, addr %s, len %d\n", s, debugstr_sockaddr(addr), len );
+ 
++    if (!addr && len)
++    {
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+     if (!(params = malloc( sizeof(*params) + len )))
+@@ -1400,7 +1406,8 @@ int WINAPI connect( SOCKET s, const struct sockaddr *addr, int len )
+     }
+     params->addr_len = len;
+     params->synchronous = TRUE;
+-    memcpy( params + 1, addr, len );
++    if (len)
++        memcpy( params + 1, addr, len );
+ 
+     status = NtDeviceIoControlFile( (HANDLE)s, sync_event, NULL, NULL, &io, IOCTL_AFD_WINE_CONNECT,
+                                     params, sizeof(*params) + len, NULL, 0 );

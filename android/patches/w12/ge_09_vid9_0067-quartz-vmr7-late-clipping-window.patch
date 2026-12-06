@@ -1,0 +1,172 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0067-quartz-vmr7-allocate-surfaces-for-late-clipping-window.patch
+quartz VMR7: allocate surfaces when the clipping window is set after connection, no divide by zero without surfaces (SHUFFLE! Essence+).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (Wine 12 vmr7.c equals the v19 base apart from vmr_init_stream AutoShow).
+
+diff --git a/dlls/quartz/vmr7.c b/dlls/quartz/vmr7.c
+index b316dfa7fef06659937074021c6f9a6214259a15..9557ab9aced4206ddcf560fd6cad9786830b23f5 100644
+--- a/dlls/quartz/vmr7.c
++++ b/dlls/quartz/vmr7.c
+@@ -183,6 +183,12 @@ static HRESULT vmr_render(struct strmbase_renderer *iface, IMediaSample *sample)
+         return S_FALSE;
+     }
+ 
++    if (!filter->surfaces || !filter->surface_count)
++    {
++        WARN("No rendering surfaces.\n");
++        return VFW_E_WRONG_STATE;
++    }
++
+     info.dwFlags = VMR9Sample_SrcDstRectsValid;
+ 
+     if (SUCCEEDED(hr = IMediaSample_GetTime(sample, &start_time, &end_time)))
+@@ -350,7 +356,8 @@ static HRESULT vmr_query_accept(struct strmbase_renderer *iface, const AM_MEDIA_
+ 
+ static HRESULT initialize_device(struct vmr7 *filter, VMRALLOCATIONINFO *info, DWORD count)
+ {
+-    IDirectDrawSurface7 *frontbuffer, *prev;
++    IDirectDrawSurface7 *frontbuffer = NULL, *prev;
++    IDirectDrawSurface7 **surfaces;
+     IVMRWindowlessControl *control;
+     HRESULT hr;
+ 
+@@ -361,34 +368,53 @@ static HRESULT initialize_device(struct vmr7 *filter, VMRALLOCATIONINFO *info, D
+         return hr;
+     }
+ 
++    if (!count || !frontbuffer)
++    {
++        WARN("Allocator returned no surfaces.\n");
++        hr = E_FAIL;
++        goto failed;
++    }
++
+     if (filter->mode != VMRMode_Renderless)
+     {
+-        IVMRSurfaceAllocator_QueryInterface(filter->allocator, &IID_IVMRWindowlessControl, (void **)&control);
+-        IVMRWindowlessControl_SetVideoClippingWindow(control,
++        if (FAILED(hr = IVMRSurfaceAllocator_QueryInterface(filter->allocator,
++                &IID_IVMRWindowlessControl, (void **)&control)))
++            goto failed;
++        hr = IVMRWindowlessControl_SetVideoClippingWindow(control,
+                 filter->mode == VMRMode_Windowed ? filter->window.hwnd : filter->clipping_window);
+         IVMRWindowlessControl_Release(control);
++        if (FAILED(hr))
++            goto failed;
+     }
+ 
+-    if (!(filter->surfaces = calloc(count, sizeof(IDirectDrawSurface7 *))))
+-        return E_OUTOFMEMORY;
+-    filter->surface_count = count;
+-    filter->surface_index = 0;
++    if (!(surfaces = calloc(count, sizeof(*surfaces))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto failed;
++    }
+ 
+     prev = frontbuffer;
+     for (DWORD i = 0; i < count; ++i)
+     {
+         DDSCAPS2 caps = {.dwCaps = DDSCAPS_FLIP};
+ 
+-        if (FAILED(hr = IDirectDrawSurface7_GetAttachedSurface(prev, &caps, &filter->surfaces[i])))
++        if (FAILED(hr = IDirectDrawSurface7_GetAttachedSurface(prev, &caps, &surfaces[i])))
+         {
+             ERR("Failed to get surface %lu, hr %#lx.\n", i, hr);
+             while (i--)
+-                IDirectDrawSurface7_Release(filter->surfaces[i]);
+-            IVMRSurfaceAllocator_FreeSurface(filter->allocator, filter->cookie);
+-            return hr;
++                IDirectDrawSurface7_Release(surfaces[i]);
++            free(surfaces);
++            goto failed;
+         }
+     }
+ 
++    filter->surfaces = surfaces;
++    filter->surface_count = count;
++    filter->surface_index = 0;
++    return hr;
++
++failed:
++    IVMRSurfaceAllocator_FreeSurface(filter->allocator, filter->cookie);
+     return hr;
+ }
+ 
+@@ -396,7 +422,6 @@ static HRESULT allocate_surfaces(struct vmr7 *filter, const AM_MEDIA_TYPE *mt)
+ {
+     BITMAPINFOHEADER bitmap_header = *get_bitmap_header(mt);
+     VMRALLOCATIONINFO info = {0};
+-    HRESULT hr = E_FAIL;
+     DWORD count = 1;
+ 
+     TRACE("Initializing in mode %u, our window %p, clipping window %p.\n",
+@@ -411,9 +436,7 @@ static HRESULT allocate_surfaces(struct vmr7 *filter, const AM_MEDIA_TYPE *mt)
+     info.szAspectRatio.cx = info.szNativeSize.cx = bitmap_header.biWidth;
+     info.szAspectRatio.cy = info.szNativeSize.cy = bitmap_header.biHeight;
+ 
+-    if (FAILED(hr = initialize_device(filter, &info, count)))
+-        free(filter->surfaces);
+-    return hr;
++    return initialize_device(filter, &info, count);
+ }
+ 
+ static void vmr_init_stream(struct strmbase_renderer *iface)
+@@ -473,6 +496,7 @@ static void deallocate_surfaces(struct vmr7 *filter)
+         for (DWORD i = 0; i < filter->surface_count; ++i)
+             IDirectDrawSurface7_Release(filter->surfaces[i]);
+         free(filter->surfaces);
++        filter->surfaces = NULL;
+ 
+         IVMRSurfaceAllocator_FreeSurface(filter->allocator, filter->cookie);
+         filter->surface_count = 0;
+@@ -1162,7 +1186,9 @@ static HRESULT WINAPI windowless_control_SetAspectRatioMode(IVMRWindowlessContro
+ static HRESULT WINAPI windowless_control_SetVideoClippingWindow(IVMRWindowlessControl *iface, HWND window)
+ {
+     struct vmr7 *filter = impl_from_IVMRWindowlessControl(iface);
+-    HRESULT hr;
++    IVMRWindowlessControl *control;
++    HWND previous_window;
++    HRESULT hr = S_OK;
+ 
+     TRACE("filter %p, window %p.\n", filter, window);
+ 
+@@ -1173,18 +1199,31 @@ static HRESULT WINAPI windowless_control_SetVideoClippingWindow(IVMRWindowlessCo
+     }
+ 
+     EnterCriticalSection(&filter->renderer.filter.filter_cs);
++    EnterCriticalSection(&filter->renderer.filter.stream_cs);
++
++    previous_window = filter->clipping_window;
++    filter->clipping_window = window;
+ 
+     if (filter->renderer.sink.pin.peer)
+     {
+-        LeaveCriticalSection(&filter->renderer.filter.filter_cs);
+-        WARN("Attempt to set the clipping window while connected; returning VFW_E_WRONG_STATE.\n");
+-        return VFW_E_WRONG_STATE;
++        /* Connection can precede the first clipping window. Complete the
++         * deferred allocation without changing the connected stream count. */
++        if (!filter->surface_count)
++            hr = allocate_surfaces(filter, &filter->renderer.sink.pin.mt);
++        else if (SUCCEEDED(hr = IVMRSurfaceAllocator_QueryInterface(filter->allocator,
++                &IID_IVMRWindowlessControl, (void **)&control)))
++        {
++            hr = IVMRWindowlessControl_SetVideoClippingWindow(control, window);
++            IVMRWindowlessControl_Release(control);
++        }
+     }
++    else if (!filter->stream_count)
++        hr = IVMRFilterConfig_SetNumberOfStreams(&filter->IVMRFilterConfig_iface, 4);
+ 
+-    filter->clipping_window = window;
+-
+-    hr = IVMRFilterConfig_SetNumberOfStreams(&filter->IVMRFilterConfig_iface, 4);
++    if (FAILED(hr))
++        filter->clipping_window = previous_window;
+ 
++    LeaveCriticalSection(&filter->renderer.filter.stream_cs);
+     LeaveCriticalSection(&filter->renderer.filter.filter_cs);
+     return hr;
+ }

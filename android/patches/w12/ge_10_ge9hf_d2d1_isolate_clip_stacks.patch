@@ -1,0 +1,212 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: d2d1-isolate-target-clip-stacks.patch
+Le Mans Ultimate text: keep axis-aligned clips and layer clip depths per device-context target so HUD
+clips do not clip offscreen text-cache bitmaps.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com>, based on Oleg Makarenko's JacKeTUs/wine 29953321
+Wine 12 refit: applies on top of the previous patch with offsets only; all Wine 12 clip_stack users converted. Test hunks dropped.
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 069b4003186153f32eaff085386ab60ea7d50c4c..9dd8a8e8bcaca9622e26beab258c2fb493c1cc27 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -64,7 +64,12 @@ extern struct d2d_settings d2d_settings;
+ 
+ struct d2d_clip_stack
+ {
+-    D2D1_RECT_F *stack;
++    struct d2d_clip_entry
++    {
++        ID2D1Image *target;
++        D2D1_RECT_F rect;
++        size_t depth;
++    } *stack;
+     size_t size;
+     size_t count;
+ };
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index e6ad4eb379009d2a27542858c17481389a167333..8e02c414f403a1999a6bc5c566b060fce899eea4 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -95,29 +95,66 @@ static BOOL d2d_clip_stack_init(struct d2d_clip_stack *stack)
+ 
+ static void d2d_clip_stack_cleanup(struct d2d_clip_stack *stack)
+ {
++    while (stack->count)
++        ID2D1Image_Release(stack->stack[--stack->count].target);
+     free(stack->stack);
+ }
+ 
+-static BOOL d2d_clip_stack_push(struct d2d_clip_stack *stack, const D2D1_RECT_F *rect)
++static const struct d2d_clip_entry *d2d_clip_stack_top(const struct d2d_clip_stack *stack, ID2D1Image *target)
+ {
+-    D2D1_RECT_F r;
++    size_t i = stack->count;
++
++    while (i--)
++        if (stack->stack[i].target == target)
++            return &stack->stack[i];
++    return NULL;
++}
++
++static size_t d2d_clip_stack_depth(const struct d2d_clip_stack *stack, ID2D1Image *target)
++{
++    const struct d2d_clip_entry *entry = d2d_clip_stack_top(stack, target);
++
++    return entry ? entry->depth : 0;
++}
++
++static BOOL d2d_clip_stack_push(struct d2d_clip_stack *stack, ID2D1Image *target, const D2D1_RECT_F *rect)
++{
++    const struct d2d_clip_entry *prev;
++    struct d2d_clip_entry *entry;
+ 
+     if (!d2d_array_reserve((void **)&stack->stack, &stack->size, stack->count + 1, sizeof(*stack->stack)))
+         return FALSE;
+ 
+-    r = *rect;
+-    if (stack->count)
+-        d2d_rect_intersect(&r, &stack->stack[stack->count - 1]);
+-    stack->stack[stack->count++] = r;
++    /* SetTarget suspends the old target's clips; it must not clip offscreen draws. */
++    prev = d2d_clip_stack_top(stack, target);
++    entry = &stack->stack[stack->count++];
++    entry->target = target;
++    ID2D1Image_AddRef(target);
++    entry->rect = *rect;
++    entry->depth = prev ? prev->depth + 1 : 1;
++    if (prev)
++        d2d_rect_intersect(&entry->rect, &prev->rect);
+ 
+     return TRUE;
+ }
+ 
+-static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
++static void d2d_clip_stack_pop(struct d2d_clip_stack *stack, ID2D1Image *target)
+ {
+-    if (!stack->count)
++    const struct d2d_clip_entry *entry = d2d_clip_stack_top(stack, target);
++    size_t i;
++
++    if (!entry)
+         return;
++    i = entry - stack->stack;
++    ID2D1Image_Release(entry->target);
+     --stack->count;
++    memmove(&stack->stack[i], &stack->stack[i + 1], (stack->count - i) * sizeof(*stack->stack));
++}
++
++static void d2d_clip_stack_restore(struct d2d_clip_stack *stack, ID2D1Image *target, size_t depth)
++{
++    while (d2d_clip_stack_depth(stack, target) > depth)
++        d2d_clip_stack_pop(stack, target);
+ }
+ 
+ static void d2d_layer_state_release(struct d2d_layer_state *state)
+@@ -160,6 +197,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+     ID3D11DeviceContext1 *context;
+     ID3D11Buffer *vs_cb = render_target->vs_cb, *ps_cb = render_target->ps_cb;
+     D3D11_RECT scissor_rect;
++    const struct d2d_clip_entry *clip;
+     unsigned int offset;
+     D3D11_VIEWPORT vp;
+     struct d2d_bitmap *target = d2d_device_context_get_draw_bitmap(render_target);
+@@ -187,11 +225,11 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+     ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
+     ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+     ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+-    if (render_target->clip_stack.count)
++    if ((clip = d2d_clip_stack_top(&render_target->clip_stack, render_target->target.object)))
+     {
+         const D2D1_RECT_F *clip_rect;
+ 
+-        clip_rect = &render_target->clip_stack.stack[render_target->clip_stack.count - 1];
++        clip_rect = &clip->rect;
+         scissor_rect.left = ceilf(clip_rect->left - 0.5f);
+         scissor_rect.top = ceilf(clip_rect->top - 0.5f);
+         scissor_rect.right = ceilf(clip_rect->right - 0.5f);
+@@ -2006,8 +2044,8 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
+     bounds.top = max(0.0f, min(bounds.top, context->pixel_size.height));
+     bounds.right = max(bounds.left, min(bounds.right, context->pixel_size.width));
+     bounds.bottom = max(bounds.top, min(bounds.bottom, context->pixel_size.height));
+-    state->clip_depth = context->clip_stack.count;
+-    if (!d2d_clip_stack_push(&context->clip_stack, &bounds))
++    state->clip_depth = d2d_clip_stack_depth(&context->clip_stack, context->target.object);
++    if (!d2d_clip_stack_push(&context->clip_stack, context->target.object, &bounds))
+     {
+         d2d_device_context_set_error(context, E_OUTOFMEMORY);
+         return;
+@@ -2019,7 +2057,7 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
+ 
+         if (InterlockedCompareExchange(&layer->in_use, 1, 0))
+         {
+-            context->clip_stack.count = state->clip_depth;
++            d2d_clip_stack_restore(&context->clip_stack, context->target.object, state->clip_depth);
+             d2d_device_context_set_error(context, D2DERR_LAYER_ALREADY_IN_USE);
+             return;
+         }
+@@ -2099,7 +2137,8 @@ static void STDMETHODCALLTYPE d2d_device_context_PopLayer(ID2D1DeviceContext6 *i
+     }
+ 
+     state = &context->layers[--context->layers_count];
+-    if (state->target != context->target.object || context->clip_stack.count != state->clip_depth + 1)
++    if (state->target != context->target.object
++            || d2d_clip_stack_depth(&context->clip_stack, state->target) != state->clip_depth + 1)
+         d2d_device_context_set_error(context, D2DERR_PUSH_POP_UNBALANCED);
+     if (FAILED(context->error.code))
+         goto done;
+@@ -2163,7 +2202,7 @@ static void STDMETHODCALLTYPE d2d_device_context_PopLayer(ID2D1DeviceContext6 *i
+     ID2D1Geometry_Release(geometry);
+ 
+ done:
+-    context->clip_stack.count = state->clip_depth;
++    d2d_clip_stack_restore(&context->clip_stack, state->target, state->clip_depth);
+     d2d_layer_state_release(state);
+ }
+ 
+@@ -2238,7 +2277,15 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
+     TRACE("iface %p, clip_rect %s, antialias_mode %#x.\n", iface, debug_d2d_rect_f(clip_rect), antialias_mode);
+ 
+     if (context->target.type == D2D_TARGET_COMMAND_LIST)
++    {
+         d2d_command_list_push_clip(context->target.command_list, clip_rect, antialias_mode);
++        return;
++    }
++    if (context->target.type != D2D_TARGET_BITMAP)
++    {
++        d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
++        return;
++    }
+ 
+     if (antialias_mode != D2D1_ANTIALIAS_MODE_ALIASED)
+         FIXME("Ignoring antialias_mode %#x.\n", antialias_mode);
+@@ -2258,7 +2305,7 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
+             clip_rect->right * x_scale, clip_rect->bottom * y_scale);
+     d2d_rect_expand(&transformed_rect, &point);
+ 
+-    if (!d2d_clip_stack_push(&context->clip_stack, &transformed_rect))
++    if (!d2d_clip_stack_push(&context->clip_stack, context->target.object, &transformed_rect))
+         WARN("Failed to push clip rect.\n");
+ }
+ 
+@@ -2269,9 +2316,12 @@ static void STDMETHODCALLTYPE d2d_device_context_PopAxisAlignedClip(ID2D1DeviceC
+     TRACE("iface %p.\n", iface);
+ 
+     if (context->target.type == D2D_TARGET_COMMAND_LIST)
++    {
+         d2d_command_list_pop_clip(context->target.command_list);
++        return;
++    }
+ 
+-    d2d_clip_stack_pop(&context->clip_stack);
++    d2d_clip_stack_pop(&context->clip_stack, context->target.object);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *iface, const D2D1_COLOR_F *colour)
+@@ -2393,7 +2443,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6
+         {
+             struct d2d_layer_state *state = &context->layers[--context->layers_count];
+ 
+-            context->clip_stack.count = state->clip_depth;
++            d2d_clip_stack_restore(&context->clip_stack, state->target, state->clip_depth);
+             d2d_layer_state_release(state);
+         }
+     }

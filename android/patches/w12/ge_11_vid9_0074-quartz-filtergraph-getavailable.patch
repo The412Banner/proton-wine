@@ -1,0 +1,41 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0074-quartz-implement-IMediaSeeking-GetAvailable-for-the-filter-graph.patch
+quartz filter graph: IMediaSeeking::GetAvailable() returns 0 .. duration instead of leaving the outputs unset (Gouketsuji Ichizoku).
+Original author(s): Alexandre Derumier
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/quartz/filtergraph.c b/dlls/quartz/filtergraph.c
+index 4df29bc9b61dbd0059cbf144fe40c9400c9a5fc8..ec38769619f54cacb61deb85db9972afb80fde4e 100644
+--- a/dlls/quartz/filtergraph.c
++++ b/dlls/quartz/filtergraph.c
+@@ -2521,14 +2521,26 @@ static HRESULT WINAPI MediaSeeking_GetPositions(IMediaSeeking *iface,
+     return hr;
+ }
+ 
+-static HRESULT WINAPI MediaSeeking_GetAvailable(IMediaSeeking *iface, LONGLONG *pEarliest,
+-        LONGLONG *pLatest)
++static HRESULT WINAPI MediaSeeking_GetAvailable(IMediaSeeking *iface, LONGLONG *earliest,
++        LONGLONG *latest)
+ {
+-    struct filter_graph *This = impl_from_IMediaSeeking(iface);
++    struct filter_graph *graph = impl_from_IMediaSeeking(iface);
++    LONGLONG duration;
++    HRESULT hr;
+ 
+-    FIXME("(%p/%p)->(%p, %p): stub !!!\n", This, iface, pEarliest, pLatest);
++    TRACE("graph %p, earliest %p, latest %p.\n", graph, earliest, latest);
+ 
+-    return S_OK;
++    if (!earliest && !latest)
++        return E_POINTER;
++
++    /* The whole file is available: games seek to "earliest" to restart. */
++    hr = IMediaSeeking_GetDuration(iface, &duration);
++    if (earliest)
++        *earliest = 0;
++    if (latest)
++        *latest = SUCCEEDED(hr) ? duration : 0;
++
++    return hr;
+ }
+ 
+ static HRESULT WINAPI MediaSeeking_SetRate(IMediaSeeking *iface, double dRate)

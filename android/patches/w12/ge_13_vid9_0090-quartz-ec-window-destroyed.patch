@@ -1,0 +1,55 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0090-quartz-handle-renderer-removal-events-internally.patch
+quartz filter graph: handle EC_WINDOW_DESTROYED internally by default (Way of the Samurai 4 use-after-free on movie skip).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/quartz/filtergraph.c b/dlls/quartz/filtergraph.c
+index ec38769619f54cacb61deb85db9972afb80fde4e..cf5853ed16cdf18f9cf981f63d275d11017f8ae1 100644
+--- a/dlls/quartz/filtergraph.c
++++ b/dlls/quartz/filtergraph.c
+@@ -146,6 +146,7 @@ struct filter_graph
+     int HandleEcComplete;
+     int HandleEcRepaint;
+     int HandleEcClockChanged;
++    int HandleEcWindowDestroyed;
+     unsigned int media_events_disabled : 1;
+ 
+     CRITICAL_SECTION cs;
+@@ -5226,6 +5227,8 @@ static HRESULT WINAPI MediaEvent_CancelDefaultHandling(IMediaEventEx *iface, LON
+ 	This->HandleEcRepaint = FALSE;
+     else if (lEvCode == EC_CLOCK_CHANGED)
+         This->HandleEcClockChanged = FALSE;
++    else if (lEvCode == EC_WINDOW_DESTROYED)
++        This->HandleEcWindowDestroyed = FALSE;
+     else
+ 	return S_FALSE;
+ 
+@@ -5244,6 +5247,8 @@ static HRESULT WINAPI MediaEvent_RestoreDefaultHandling(IMediaEventEx *iface, LO
+ 	This->HandleEcRepaint = TRUE;
+     else if (lEvCode == EC_CLOCK_CHANGED)
+         This->HandleEcClockChanged = TRUE;
++    else if (lEvCode == EC_WINDOW_DESTROYED)
++        This->HandleEcWindowDestroyed = TRUE;
+     else
+ 	return S_FALSE;
+ 
+@@ -5730,6 +5735,11 @@ static HRESULT WINAPI MediaEventSink_Notify(IMediaEventSink *iface, LONG code,
+     {
+         FIXME("EC_REPAINT is not handled.\n");
+     }
++    else if (code == EC_WINDOW_DESTROYED && graph->HandleEcWindowDestroyed)
++    {
++        /* Resource-manager notification, not an application event. */
++        TRACE("Renderer %p left the graph.\n", (void *)param1);
++    }
+     else if (!graph->media_events_disabled)
+     {
+         queue_media_event(graph, code, param1, param2);
+@@ -6051,6 +6061,7 @@ static HRESULT filter_graph_common_create(IUnknown *outer, IUnknown **out, BOOL
+     object->HandleEcClockChanged = TRUE;
+     object->HandleEcComplete = TRUE;
+     object->HandleEcRepaint = TRUE;
++    object->HandleEcWindowDestroyed = TRUE;
+     object->hEventCompletion = CreateEventW(0, TRUE, FALSE, 0);
+ 
+     object->name_index = 1;

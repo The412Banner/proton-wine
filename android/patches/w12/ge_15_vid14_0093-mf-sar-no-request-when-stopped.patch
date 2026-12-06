@@ -1,0 +1,19 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 video tier: 0093-mf-sar-dont-request-samples-after-the-clock-is-stopped.patch
+mf SAR: don't request samples after the clock is stopped unless prerolling (MonoGame music stops for good, Picross for a Cause).
+Original author(s): Petru Mare
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/mf/sar.c b/dlls/mf/sar.c
+index e2fab61d66fa9c5cd6677389d08db4123beb85df..3b444e47080e14e0bde52e5c6cacfb5627604e2e 100644
+--- a/dlls/mf/sar.c
++++ b/dlls/mf/sar.c
+@@ -2148,7 +2148,8 @@ static void audio_renderer_render(struct audio_renderer *renderer, IMFAsyncResul
+ 
+     if (list_empty(&renderer->queue))
+     {
+-        if (!(renderer->flags & SAR_SAMPLE_REQUESTED))
++        if (!(renderer->flags & SAR_SAMPLE_REQUESTED)
++                && (renderer->clock_state != MFCLOCK_STATE_STOPPED || renderer->flags & SAR_PREROLLED))
+         {
+             IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+             renderer->flags |= SAR_SAMPLE_REQUESTED;

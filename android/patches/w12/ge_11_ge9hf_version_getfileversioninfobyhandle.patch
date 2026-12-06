@@ -1,0 +1,62 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: version-GetFileVersionInfoByHandle-stub.patch
+Export a GetFileVersionInfoByHandle stub from kernelbase/version (apps import it).
+Original author(s): GE-Proton11-9 patch set (GloriousEggroll / GE contributors; the patch file has no author header)
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index b4c1e9e0ae0c0d10227afaef7bce69a5410ad7c6..eaf06b85363494c1919eb10efca42646fcca64b4 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -551,7 +551,7 @@
+ @ stdcall GetFileTime(long ptr ptr ptr)
+ @ stdcall GetFileType(long)
+ @ stdcall GetFileVersionInfoA(str long long ptr)
+-# @ stub GetFileVersionInfoByHandle
++@ stdcall GetFileVersionInfoByHandle(long long long ptr)
+ @ stdcall GetFileVersionInfoExA(long str long long ptr)
+ @ stdcall GetFileVersionInfoExW(long wstr long long ptr)
+ @ stdcall GetFileVersionInfoSizeA(str ptr)
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index 809577afcfc8154040a41825304d7775541e86f0..186daf90294f794909bff707cd47f6fe676e1e3a 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -976,6 +976,17 @@ BOOL WINAPI GetFileVersionInfoA( LPCSTR filename, DWORD handle, DWORD datasize,
+     return GetFileVersionInfoExA(FILE_VER_GET_LOCALISED, filename, handle, datasize, data);
+ }
+ 
++/***********************************************************************
++ *           GetFileVersionInfoByHandle        (kernelbase.@)
++ */
++BOOL WINAPI GetFileVersionInfoByHandle( DWORD flags, DWORD handle, DWORD datasize, LPVOID data )
++{
++    FIXME("(%#lx,%#lx,%lu,%p): stub\n", flags, handle, datasize, data);
++
++    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           VersionInfo16_FindChild             [internal]
+  */
+diff --git a/dlls/version/version.spec b/dlls/version/version.spec
+index a3a9955e02c566a6c30ba9fb2700668fbc806d45..243dcc4b606e836a6de817edefc85d7e57423da4 100644
+--- a/dlls/version/version.spec
++++ b/dlls/version/version.spec
+@@ -1,4 +1,5 @@
+ @ stdcall -import GetFileVersionInfoA(str long long ptr)
++@ stdcall -import GetFileVersionInfoByHandle(long long long ptr)
+ @ stdcall -import GetFileVersionInfoExA(long str long long ptr)
+ @ stdcall -import GetFileVersionInfoExW(long wstr long long ptr)
+ @ stdcall -import GetFileVersionInfoSizeA(str ptr)
+diff --git a/include/winver.h b/include/winver.h
+index 007877e8e4d0de397075d017524bc50798d9f28f..f3f5b9ca622c1b54facccbafa64fd535de0acb0c 100644
+--- a/include/winver.h
++++ b/include/winver.h
+@@ -50,6 +50,7 @@ WINBASEAPI DWORD WINAPI GetFileVersionInfoSizeW(LPCWSTR,LPDWORD);
+ WINBASEAPI BOOL  WINAPI GetFileVersionInfoA(LPCSTR,DWORD,DWORD,LPVOID);
+ WINBASEAPI BOOL  WINAPI GetFileVersionInfoW(LPCWSTR,DWORD,DWORD,LPVOID);
+ #define                 GetFileVersionInfo WINELIB_NAME_AW(GetFileVersionInfo)
++WINBASEAPI BOOL  WINAPI GetFileVersionInfoByHandle(DWORD,DWORD,DWORD,LPVOID);
+ WINBASEAPI DWORD WINAPI GetFileVersionInfoSizeExA(DWORD,LPCSTR,LPDWORD);
+ WINBASEAPI DWORD WINAPI GetFileVersionInfoSizeExW(DWORD,LPCWSTR,LPDWORD);
+ #define                 GetFileVersionInfoSizeEx WINELIB_NAME_AW(GetFileVersionInfoSizeEx)

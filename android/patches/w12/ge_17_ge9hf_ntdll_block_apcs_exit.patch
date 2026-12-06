@@ -1,0 +1,39 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: ntdll-block-apcs-until-process-exit-state-is-set.patch
+Warframe hangs after shutdown: keep server signals blocked across the terminate_process request and the
+process_exiting update so a pending APC cannot take an orphaned mutex.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com>
+Wine 12 refit: hand-applied to Wine 12 NtTerminateProcess() (no Proton termination-delay code; Wine 12 order of
+process_exiting checks kept).
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1d109484aa4f468fccf64a7b5d953653d45f15e0..8777cc9113f3e83bb63863df248770c09c838b02 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -965,14 +965,18 @@ done:
+  */
+ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
+ {
++    sigset_t sigset;
+     unsigned int ret;
+     BOOL self;
+ 
++    /* Do not dispatch APCs after killing the other threads until process_exiting
++     * is set: they may need a mutex left locked by one of those threads. */
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+     SERVER_START_REQ( terminate_process )
+     {
+         req->handle    = wine_server_obj_handle( handle );
+         req->exit_code = exit_code;
+-        ret = wine_server_call( req );
++        ret = server_call_unlocked( req );
+         self = reply->self;
+         exit_code = reply->exit_code;
+     }
+@@ -983,6 +987,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
+         else if (!handle) process_exiting = TRUE;
+         else abort_process( exit_code );
+     }
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+     return ret;
+ }
+ 

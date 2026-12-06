@@ -1,0 +1,19 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 video tier: 0112-quartz-vmr9-create-the-default-presenter-device-multithreaded.patch
+quartz VMR9: create the default presenter's D3D9 device with D3DCREATE_MULTITHREADED (Wasteland Racers 2071 crash under DXVK).
+Original author(s): Alexandre Derumier
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/quartz/vmr9.c b/dlls/quartz/vmr9.c
+index 5485b4f62ddccd6586f3fedfdd5af0eb65149a4a..b829e36a31eb9fd76b472b055fae5d8fbff6494f 100644
+--- a/dlls/quartz/vmr9.c
++++ b/dlls/quartz/vmr9.c
+@@ -2482,7 +2482,8 @@ static HRESULT WINAPI VMR9_SurfaceAllocator_InitializeDevice(IVMRSurfaceAllocato
+     d3dpp.BackBufferHeight = info->dwHeight;
+ 
+     hr = IDirect3D9_CreateDevice(This->d3d9_ptr, d3d9_adapter, D3DDEVTYPE_HAL,
+-            NULL, D3DCREATE_MIXED_VERTEXPROCESSING, &d3dpp, &device);
++            NULL, D3DCREATE_MIXED_VERTEXPROCESSING | D3DCREATE_MULTITHREADED,
++            &d3dpp, &device);
+     if (FAILED(hr))
+     {
+         ERR("Failed to create device, hr %#lx.\n", hr);

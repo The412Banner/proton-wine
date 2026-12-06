@@ -1,0 +1,29 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0027-qasf-decommit-allocators-before-stopping-reader.patch
+qasf ASF reader: decommit the output allocators before stopping the WM reader (deadlock when the last delivery blocks in GetBuffer while stop waits for WMT_STOPPED).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is (Wine 12 asf_reader_stop_stream() still waits for WMT_STOPPED from the reader callback thread).
+
+diff --git a/dlls/qasf/asfreader.c b/dlls/qasf/asfreader.c
+index 0bebfa9727cdfa8869511fb1ae6bf847bdae34b4..8d4f665644c5a2cbed95105af08feebb58719693 100644
+--- a/dlls/qasf/asfreader.c
++++ b/dlls/qasf/asfreader.c
+@@ -566,9 +566,6 @@ static HRESULT asf_reader_cleanup_stream(struct strmbase_filter *iface)
+ 
+     TRACE("iface %p\n", iface);
+ 
+-    if (FAILED(hr = asf_reader_stop_stream(filter)))
+-        WARN("Failed to stop WMReader %p, hr %#lx\n", filter->reader, hr);
+-
+     for (i = 0; i < filter->stream_count; ++i)
+     {
+         struct asf_stream *stream = filter->streams + i;
+@@ -583,6 +580,9 @@ static HRESULT asf_reader_cleanup_stream(struct strmbase_filter *iface)
+         }
+     }
+ 
++    if (FAILED(hr = asf_reader_stop_stream(filter)))
++        WARN("Failed to stop WMReader %p, hr %#lx\n", filter->reader, hr);
++
+     return hr;
+ }
+ 

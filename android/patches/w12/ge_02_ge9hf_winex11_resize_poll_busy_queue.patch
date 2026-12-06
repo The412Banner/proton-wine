@@ -1,0 +1,33 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: 0043-winex11-poll-resize-completion-with-a-busy-message-queue.patch
+Aion: X11 driver move/resize loop never ends when a WM_TIMER renderer keeps the queue busy; bound
+message dispatch to the 100 ms pointer poll so WM_EXITSIZEMOVE is sent.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com> (GE em-fixups set; EM = Etaash Mathamsetty)
+Wine 12 refit: hand-applied: Wine 12 move_resize_window() already decrements button and uses button_up_flags; same three changes.
+
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index 97cd12254ebd99d912f17209d1f99629df58e2de..bb557420f976f38c177143b147f9ae7411daf8e9 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1666,6 +1666,7 @@ void move_resize_window( HWND hwnd, int dir, POINT pos )
+         MSG msg;
+         int x, y, rootX, rootY;
+         UINT flags = button_up_flags[button];
++        DWORD start = NtGetTickCount(), elapsed;
+ 
+         if (!XQueryPointer( display, root_window, &root, &child, &rootX, &rootY, &x, &y, &xstate )) break;
+ 
+@@ -1680,10 +1681,13 @@ void move_resize_window( HWND hwnd, int dir, POINT pos )
+                 NtUserTranslateMessage( &msg, 0 );
+                 NtUserDispatchMessage( &msg );
+             }
++            /* A rendering timer can keep the queue busy indefinitely. */
++            if (NtGetTickCount() - start >= 100) break;
+         }
+ 
+         if (!(xstate & (Button1Mask << button))) break;
+-        NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 100, QS_ALLINPUT, 0 );
++        if ((elapsed = NtGetTickCount() - start) < 100)
++            NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 100 - elapsed, QS_ALLINPUT, 0 );
+     }
+ 
+     TRACE( "hwnd %p/%lx done\n", hwnd, win );

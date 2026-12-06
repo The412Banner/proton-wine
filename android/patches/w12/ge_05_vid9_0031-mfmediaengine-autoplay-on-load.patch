@@ -1,0 +1,35 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0031-mfmediaengine-honor-autoplay-on-load.patch
+mfmediaengine: Load() succeeds and starts Play() when autoplay is set (AVPro-based players).
+Original author(s): Proton GE Team
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+index 4b5c9df645237c03bc3782ff6786ce4ac1aabd70..7bd2dd10aafc2957af89594e4070d643f33981e9 100644
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -1872,17 +1872,23 @@ static HRESULT WINAPI media_engine_GetBuffered(IMFMediaEngineEx *iface, IMFMedia
+ static HRESULT WINAPI media_engine_Load(IMFMediaEngineEx *iface)
+ {
+     struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
+-    HRESULT hr = E_NOTIMPL;
++    BOOL autoplay = FALSE;
++    HRESULT hr = S_OK;
+ 
+-    FIXME("(%p): stub.\n", iface);
++    TRACE("(%p).\n", iface);
+ 
+     EnterCriticalSection(&engine->cs);
+ 
+     if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
+         hr = MF_E_SHUTDOWN;
++    else
++        autoplay = !!(engine->flags & FLAGS_ENGINE_AUTO_PLAY);
+ 
+     LeaveCriticalSection(&engine->cs);
+ 
++    if (autoplay)
++        hr = IMFMediaEngineEx_Play(iface);
++
+     return hr;
+ }
+ 

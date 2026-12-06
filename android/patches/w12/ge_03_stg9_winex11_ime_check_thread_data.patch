@@ -1,0 +1,21 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-staging: winex11-ime-check-thread-data/0001-winex11.drv-handle-missing-thread-data-in-X11DRV_get_ic.patch
+No NULL dereference in X11DRV_get_ic when the calling thread has no x11drv thread data (IME notify from such a thread; Final Fantasy XI with Ashita/Windower, Wine bug 46263).
+Original author(s): Enrico Horn
+Wine 12 refit: Wine 12 already uses x11drv_thread_data() there (no x11drv_init_thread_data()), so only the NULL check with release_win_data() is added.
+
+diff --git a/dlls/winex11.drv/xim.c b/dlls/winex11.drv/xim.c
+index e1de83e3077cf234b6b3c733fd7e7b8e61144e3a..e12162d357f3d074e0d6007ae2e2ec1b69d63a51 100644
+--- a/dlls/winex11.drv/xim.c
++++ b/dlls/winex11.drv/xim.c
+@@ -553,6 +553,11 @@ XIC X11DRV_get_ic( HWND hwnd )
+     XIC ret;
+ 
+     if (!(data = get_win_data( hwnd ))) return 0;
++    if (!x11drv_thread_data())
++    {
++        release_win_data( data );
++        return NULL;
++    }
+     x11drv_thread_data()->last_xic_hwnd = hwnd;
+     if (!(ret = data->xic) && (xim = x11drv_thread_data()->xim))
+         ret = data->xic = xic_create( xim, hwnd, data->whole_window );

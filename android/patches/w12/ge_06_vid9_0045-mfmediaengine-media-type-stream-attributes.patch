@@ -1,0 +1,31 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 video tier: 0045-mfmediaengine-read-media-type-stream-attributes.patch
+mfmediaengine: GetStreamAttribute() falls back to the stream's current media type (AVPro reads MF_MT_MAJOR_TYPE / MF_MT_FRAME_RATE).
+Original author(s): GloriousEggroll
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+index 7bd2dd10aafc2957af89594e4070d643f33981e9..9d149b8f256974080d548eb22f76fce2d1c75fe8 100644
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -3131,6 +3131,21 @@ static HRESULT WINAPI media_engine_GetStreamAttribute(IMFMediaEngineEx *iface, D
+                 stream_index, &selected, &sd)))
+         {
+             hr = IMFStreamDescriptor_GetItem(sd, attribute, value);
++            if (hr == MF_E_ATTRIBUTENOTFOUND)
++            {
++                IMFMediaTypeHandler *handler;
++                IMFMediaType *media_type;
++
++                if (SUCCEEDED(hr = IMFStreamDescriptor_GetMediaTypeHandler(sd, &handler)))
++                {
++                    if (SUCCEEDED(hr = IMFMediaTypeHandler_GetCurrentMediaType(handler, &media_type)))
++                    {
++                        hr = IMFMediaType_GetItem(media_type, attribute, value);
++                        IMFMediaType_Release(media_type);
++                    }
++                    IMFMediaTypeHandler_Release(handler);
++                }
++            }
+             IMFStreamDescriptor_Release(sd);
+         }
+     }

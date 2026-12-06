@@ -1,0 +1,59 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 wine-hotfixes: ntdll-dont-queue-a-killed-thread-twice.patch
+Both queueing sites use one CAS helper comparing with the value passed to the exchange (double free under thread churn).
+Original author(s): Jason Eggleston
+Wine 12 refit: helper takes struct thread_data instead of TEB (follows the 12 refit)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index f16a7a0c80c91c88cb8a0342de7defad5b653832..964eedf9697b2cb879e405d8801b8f4082c23fd1 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1150,6 +1150,24 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ }
+ 
+ 
++/***********************************************************************
++ *           queue_killed_thread
++ *
++ * Put a thread on the list of killed threads whose TEB and stacks are still to be freed.
++ */
++static void queue_killed_thread( struct thread_data *data )
++{
++    struct thread_data *next;
++
++    /* once the thread is on the list, another thread can take it and change next_killed */
++    do
++    {
++        next = killed_threads;
++        data->next_killed = next;
++    } while (InterlockedCompareExchangePointer( (void **)&killed_threads, data, next ) != next);
++}
++
++
+ /***********************************************************************
+  *           free_killed_threads
+  *
+@@ -1168,9 +1186,7 @@ static void free_killed_threads(void)
+          * finished exiting yet. Don't wait for it: queue it for a later pass. */
+         if (pthread_tryjoin_np( data->pthread_id, NULL ) == EBUSY)
+         {
+-            do data->next_killed = killed_threads;
+-            while (InterlockedCompareExchangePointer( (void **)&killed_threads, data,
+-                                                      data->next_killed ) != data->next_killed);
++            queue_killed_thread( data );
+             data = next;
+             continue;
+         }
+@@ -1586,12 +1602,7 @@ void abort_thread( int status )
+ 
+     /* A killed thread cannot free its own stacks, and it may hold a lock here: leave them
+      * to the next thread that is created or exits. */
+-    if (data->pthread_id)
+-    {
+-        do data->next_killed = killed_threads;
+-        while (InterlockedCompareExchangePointer( (void **)&killed_threads, data,
+-                                                  data->next_killed ) != data->next_killed);
+-    }
++    if (data->pthread_id) queue_killed_thread( data );
+     pthread_exit_wrapper( status );
+ }
+ 

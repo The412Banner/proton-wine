@@ -1,0 +1,36 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 video tier: 0099-quartz-dont-stop-a-graph-run-since-stopwhenready.patch
+quartz: StopWhenReady() callback does not stop a graph that was run or stopped meanwhile (Silent Hill: The Arcade black movies).
+Original author(s): Alexandre Derumier
+Wine 12 refit: applies as is. Needs 01 first (context).
+
+diff --git a/dlls/quartz/filtergraph.c b/dlls/quartz/filtergraph.c
+index cf5853ed16cdf18f9cf981f63d275d11017f8ae1..ac150c46e8da036cbd4fcca45a172a68c4da3aaa 100644
+--- a/dlls/quartz/filtergraph.c
++++ b/dlls/quartz/filtergraph.c
+@@ -2038,12 +2038,26 @@ static HRESULT WINAPI MediaControl_get_RegFilterCollection(IMediaControl *iface,
+ static void CALLBACK wait_pause_cb(TP_CALLBACK_INSTANCE *instance, void *context)
+ {
+     IMediaControl *control = context;
++    struct filter_graph *graph = impl_from_IMediaControl(control);
+     OAFilterState state;
++    BOOL paused;
+     HRESULT hr;
+ 
+     if ((hr = IMediaControl_GetState(control, 100, &state)) != S_OK && hr != VFW_S_STATE_INTERMEDIATE)
+         ERR("Failed to get paused state, hr %#lx.\n", hr);
+ 
++    /* Run() or Stop() called since StopWhenReady() supersede it: a graph run meanwhile keeps
++     * running (Silent Hill: The Arcade runs its movie right after StopWhenReady()). */
++    EnterCriticalSection(&graph->cs);
++    paused = graph->state == State_Paused;
++    LeaveCriticalSection(&graph->cs);
++    if (!paused)
++    {
++        TRACE("Graph %p left the paused state, not stopping it.\n", graph);
++        IMediaControl_Release(control);
++        return;
++    }
++
+     if (FAILED(hr = IMediaControl_Stop(control)))
+         ERR("Failed to stop, hr %#lx.\n", hr);
+ 

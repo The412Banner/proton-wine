@@ -1,0 +1,19 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 video tier: 0124-msrle32-dont-accept-a-bit-depth-change-for-an-uncompressed-frame.patch
+msrle32: DecompressQuery() rejects a bit depth change for an uncompressed (BI_RGB) frame (Gunslinger Stratos 2 movie graph).
+Original author(s): Alexandre Derumier
+Wine 12 refit: applies as is.
+
+diff --git a/dlls/msrle32/msrle32.c b/dlls/msrle32/msrle32.c
+index d4d7b229282dd4b7a2583a102c2f325a618c37d5..2c5c1e050f7137c188c214ca0a32fee334b71b01 100644
+--- a/dlls/msrle32/msrle32.c
++++ b/dlls/msrle32/msrle32.c
+@@ -1625,6 +1625,9 @@ static LRESULT DecompressQuery(CodecInfo *pi, LPCBITMAPINFOHEADER lpbiIn,
+         hr = ICERR_UNSUPPORTED;
+       if (lpbiIn->biBitCount > lpbiOut->biBitCount)
+         hr = ICERR_UNSUPPORTED;
++      /* An uncompressed frame is copied as is (Decompress): no depth conversion. */
++      if (lpbiIn->biCompression == BI_RGB && lpbiIn->biBitCount != lpbiOut->biBitCount)
++        hr = ICERR_UNSUPPORTED;
+     }
+   }
+ 

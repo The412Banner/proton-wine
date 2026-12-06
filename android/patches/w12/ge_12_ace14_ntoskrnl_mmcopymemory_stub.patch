@@ -1,0 +1,69 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 game-patches: ace-ntoskrnl-mmcopymemory-stub.patch
+MmCopyMemory stub (returns STATUS_NOT_IMPLEMENTED) plus MM_COPY_ADDRESS in ddk/wdm.h, so the ACE (Anti-Cheat Expert) ACE-CORE driver's import resolves (GE issue #847).
+Original author(s): NelloKudo (dawn-winery/wine-dwproton 4ef68081d5)
+Wine 12 refit: only the ntoskrnl.c anchor differs (Wine 12 PsGetProcessWow64Process is the FIXME stub returning NULL); added lines identical to GE.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index f25a965bd1a1cc0cb174739b855c7cf5da02ae2e..476d374b8983e1079ee2e264f3e933a85f975acb 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4731,6 +4731,18 @@ PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
+     return NULL;
+ }
+ 
++/*********************************************************************
++ *           MmCopyMemory    (NTOSKRNL.@)
++ */
++NTSTATUS WINAPI MmCopyMemory(void *target, MM_COPY_ADDRESS source, SIZE_T size, ULONG flags, SIZE_T *copied)
++{
++    FIXME("target %p, source %s, size %Iu, flags %#lx, copied %p stub.\n",
++            target, wine_dbgstr_longlong(source.PhysicalAddress.QuadPart), size, flags, copied);
++
++    *copied = 0;
++    return STATUS_NOT_IMPLEMENTED;
++}
++
+ /*********************************************************************
+  *           MmCopyVirtualMemory    (NTOSKRNL.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 19cf09b9c6db69d0ac9fbdaeef3748a9c76a8025..58db5dc98c70db4121d9c134c5fd9da64b6a4561 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -717,6 +717,7 @@
+ @ stdcall MmBuildMdlForNonPagedPool(ptr)
+ @ stub MmCanFileBeTruncated
+ @ stub MmCommitSessionMappedView
++@ stdcall MmCopyMemory(ptr int64 long long ptr)
+ @ stdcall MmCopyVirtualMemory(ptr ptr ptr ptr long long ptr)
+ @ stub MmCreateMdl
+ @ stdcall MmCreateSection(ptr long ptr ptr long long long ptr)
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index b91b36efe626be520ca5118f0d98e193456f99b4..3844ad3199039fe1cdd0859530b045308cbdff1b 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -932,6 +932,16 @@ typedef enum _DRIVER_REGKEY_TYPE {
+ 
+ typedef LARGE_INTEGER PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
+ 
++#define MM_COPY_MEMORY_PHYSICAL           0x1
++#define MM_COPY_MEMORY_VIRTUAL            0x2
++
++typedef struct _MM_COPY_ADDRESS {
++  union {
++    PVOID            VirtualAddress;
++    PHYSICAL_ADDRESS PhysicalAddress;
++  } DUMMYUNIONNAME;
++} MM_COPY_ADDRESS, *PMM_COPY_ADDRESS;
++
+ #define IO_RESOURCE_PREFERRED             0x01
+ #define IO_RESOURCE_DEFAULT               0x02
+ #define IO_RESOURCE_ALTERNATIVE           0x08
+@@ -2017,6 +2027,7 @@ void      WINAPI MmFreeNonCachedMemory(PVOID,SIZE_T);
+ PVOID     WINAPI MmAllocateNonCachedMemory(SIZE_T) __WINE_ALLOC_SIZE(1) __WINE_DEALLOC(MmFreeNonCachedMemory) __WINE_MALLOC;
+ PMDL      WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,SIZE_T);
+ void      WINAPI MmBuildMdlForNonPagedPool(MDL*);
++NTSTATUS  WINAPI MmCopyMemory(void*,MM_COPY_ADDRESS,SIZE_T,ULONG,SIZE_T*);
+ NTSTATUS  WINAPI MmCopyVirtualMemory(PEPROCESS,void*,PEPROCESS,void*,SIZE_T,KPROCESSOR_MODE,SIZE_T*);
+ void *    WINAPI MmGetSystemRoutineAddress(UNICODE_STRING*);
+ PVOID     WINAPI MmMapLockedPages(MDL*,KPROCESSOR_MODE);

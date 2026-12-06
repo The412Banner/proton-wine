@@ -1,0 +1,17 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-staging: kernel32-Debugger/0001-kernel32-Always-start-debugger-on-WinSta0.patch
+The crash debugger (winedbg) started by start_debugger() is put on desktop WinSta0, so crash dialogs/backtraces show on the visible desktop.
+Original author(s): Sebastian Lackner (wine-staging)
+Wine 12 refit: applies as is (only the CreateProcessW context differs: Wine 12 has no Proton CREATE_NO_WINDOW flag).
+
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+index 07f64bdec8b9bbd02e46ec2084618aab1c833a63..a5534d156f251ad79fa2db03d686521d53d9fe1a 100644
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -574,6 +574,7 @@ static BOOL start_debugger( EXCEPTION_POINTERS *epointers, HANDLE event )
+     TRACE( "Starting debugger %s\n", debugstr_w(cmdline) );
+     memset( &startup, 0, sizeof(startup) );
+     startup.cb = sizeof(startup);
++    startup.lpDesktop = (WCHAR*)L"WinSta0";
+     startup.dwFlags = STARTF_USESHOWWINDOW;
+     startup.wShowWindow = SW_SHOWNORMAL;
+     ret = CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &startup, &info );

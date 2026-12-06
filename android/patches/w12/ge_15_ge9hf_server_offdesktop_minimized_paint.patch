@@ -1,0 +1,29 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: server-clip-off-desktop-minimized-window-paint.patch
+Deadlock on Niri / hosts without minimize: empty visible region for minimized top-level windows parked
+wholly off the desktop, so the iconic frame is not painted into the retained host window.
+Original author(s): GloriousEggroll <gloriouseggroll@gmail.com>
+Wine 12 refit: Wine 12 server has no struct window::style (styles live in win->shared->info.style); uses the existing
+is_minimized( win ) helper instead of win->style & WS_MINIMIZE. Test hunks dropped.
+
+diff --git a/server/window.c b/server/window.c
+index 37e09b2cda643c6c4d7e2b5b49ae294e82c8a068..50c0aab918444df1aad68ab9dd329b1be1d6e673 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -1326,6 +1326,17 @@ static struct region *get_visible_region( struct window *win, unsigned int flags
+         return region;
+     }
+ 
++    /* Native window managers normally clip top-level windows, but may keep an
++     * unsupported minimize mapped. Do not paint its off-desktop iconic frame
++     * into the retained host window. On-screen minimized icons still paint. */
++    if (is_minimized( win ) && is_desktop_window( win->parent ))
++    {
++        struct rectangle desktop = win->parent->client_rect;
++
++        map_dpi_rect( win, &desktop, get_window_dpi( win->parent ), get_window_dpi( win ) );
++        if (!intersect_rect( &desktop, &desktop, &win->visible_rect )) return region;
++    }
++
+     /* create a region relative to the window itself */
+ 
+     if ((flags & DCX_PARENTCLIP) && !is_desktop_window( win->parent ))

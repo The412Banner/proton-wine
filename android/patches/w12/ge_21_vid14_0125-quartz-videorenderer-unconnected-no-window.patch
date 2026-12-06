@@ -1,0 +1,29 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-14 video tier: 0125-quartz-videorenderer-dont-show-the-window-of-an-unconnected-renderer.patch
+quartz video renderer: don't show the AutoShow window of an unconnected renderer (Gunslinger Stratos 2 white screen).
+Original author(s): Alexandre Derumier
+Wine 12 refit: Wine 12 removed VideoRenderer_AutoShowWindow() and shows the window inline in both video_renderer_init_stream() and video_renderer_start_stream(); the peer check is added to both (GE/v19 base only showed it from init_stream).
+
+diff --git a/dlls/quartz/videorenderer.c b/dlls/quartz/videorenderer.c
+index 1684c96b755dad930e6889c398c8ff3e903392f1..c70f0268f50266ccd346bf118ae3fb98f11611b6 100644
+--- a/dlls/quartz/videorenderer.c
++++ b/dlls/quartz/videorenderer.c
+@@ -169,7 +169,9 @@ static void video_renderer_init_stream(struct strmbase_renderer *iface)
+ {
+     struct video_renderer *filter = impl_from_strmbase_renderer(iface);
+ 
+-    if (filter->window.AutoShow)
++    /* An unconnected renderer left in the graph (an application rendering through a
++     * sample grabber instead) shows no window. */
++    if (filter->window.AutoShow && filter->renderer.sink.pin.peer)
+         ShowWindow(filter->window.hwnd, SW_SHOW);
+ }
+ 
+@@ -177,7 +179,7 @@ static void video_renderer_start_stream(struct strmbase_renderer *iface)
+ {
+     struct video_renderer *filter = impl_from_strmbase_renderer(iface);
+ 
+-    if (filter->window.AutoShow)
++    if (filter->window.AutoShow && filter->renderer.sink.pin.peer)
+         ShowWindow(filter->window.hwnd, SW_SHOW);
+ }
+ 

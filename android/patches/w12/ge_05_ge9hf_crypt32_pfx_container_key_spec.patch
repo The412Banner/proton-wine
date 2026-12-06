@@ -1,0 +1,48 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: crypt32-pfx-use-the-container-key-spec.patch
+PFXImportCertStore: store the key spec the container actually holds (AT_KEYEXCHANGE/AT_SIGNATURE)
+instead of PP_KEYSPEC (the provider's supported specs).
+Original author(s): GE-Proton11-9 patch set (GloriousEggroll / GE contributors; the patch file has no author header)
+Wine 12 refit: applies as is (on top of the previous patch).
+
+diff --git a/dlls/crypt32/pfx.c b/dlls/crypt32/pfx.c
+index cb345368dea7c191f0c13e911ab623ff5460cf07..8a1c48e20552fc3634209d9fff8d2b6c3e828d1d 100644
+--- a/dlls/crypt32/pfx.c
++++ b/dlls/crypt32/pfx.c
+@@ -101,6 +101,27 @@ static WCHAR *get_provider_property( HCRYPTPROV prov, DWORD prop_id, DWORD *len
+     return ret;
+ }
+ 
++/* PP_KEYSPEC reports the key specs that a provider supports, which says
++ * nothing about the key pair that this container holds; ask the provider
++ * which user key it can actually hand out instead.
++ */
++static DWORD container_key_spec( HCRYPTPROV prov )
++{
++    HCRYPTKEY key;
++
++    if (CryptGetUserKey( prov, AT_KEYEXCHANGE, &key ))
++    {
++        CryptDestroyKey( key );
++        return AT_KEYEXCHANGE;
++    }
++    if (CryptGetUserKey( prov, AT_SIGNATURE, &key ))
++    {
++        CryptDestroyKey( key );
++        return AT_SIGNATURE;
++    }
++    return 0;
++}
++
+ static BOOL set_key_prov_info( const void *ctx, HCRYPTPROV prov, DWORD flags )
+ {
+     CRYPT_KEY_PROV_INFO *prov_info;
+@@ -139,8 +160,7 @@ static BOOL set_key_prov_info( const void *ctx, HCRYPTPROV prov, DWORD flags )
+     prov_info->dwFlags     = flags & CRYPT_MACHINE_KEYSET;
+     prov_info->cProvParam  = 0;
+     prov_info->rgProvParam = NULL;
+-    size = sizeof(prov_info->dwKeySpec);
+-    CryptGetProvParam( prov, PP_KEYSPEC, (BYTE *)&prov_info->dwKeySpec, &size, 0 );
++    prov_info->dwKeySpec   = container_key_spec( prov );
+ 
+     ret = CertSetCertificateContextProperty( ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, prov_info );
+ 

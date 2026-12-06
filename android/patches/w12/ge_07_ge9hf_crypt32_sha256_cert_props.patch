@@ -1,0 +1,51 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: 0001-crypt32-support-sha256-certificate-properties.patch
+Multi Theft Auto: CERT_SHA256_HASH_PROP_ID (107) get/set support in crypt32.
+Original author(s): MTA compatibility investigation <mta-compatibility@localhost> (GE mta-certificate)
+Wine 12 refit: applies as is; test hunk dropped.
+
+diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
+index 8af5684964850b4737059fd2f5491f11aa958810..9c66c793bdb97efb8d48e9e227d029ac1c819981 100644
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -556,6 +556,12 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
+              cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
+              pcbData);
+             break;
++        case CERT_SHA256_HASH_PROP_ID:
++            /* Compute uncached signer hashes like the existing SHA-1 property. */
++            ret = CertContext_GetHashProp(cert, dwPropId, CALG_SHA_256,
++             cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
++             pcbData);
++            break;
+         case CERT_MD5_HASH_PROP_ID:
+             ret = CertContext_GetHashProp(cert, dwPropId, CALG_MD5,
+              cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
+@@ -810,6 +816,7 @@ static BOOL CertContext_SetProperty(cert_t *cert, DWORD dwPropId,
+         case CERT_PUBKEY_ALG_PARA_PROP_ID:
+         case CERT_PVK_FILE_PROP_ID:
+         case CERT_SIGNATURE_HASH_PROP_ID:
++        case CERT_SHA256_HASH_PROP_ID:
+         case CERT_ISSUER_PUBLIC_KEY_MD5_HASH_PROP_ID:
+         case CERT_SUBJECT_NAME_MD5_HASH_PROP_ID:
+         case CERT_EXTENDED_ERROR_INFO_PROP_ID:
+diff --git a/include/wincrypt.h b/include/wincrypt.h
+index 907376ff292939899a37e6e5184162e46e815783..46600505bf4516e941c825a5cb3a329c37e943de 100644
+--- a/include/wincrypt.h
++++ b/include/wincrypt.h
+@@ -2599,6 +2599,7 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
+ #define CERT_ROOT_PROGRAM_NAME_CONSTRAINTS_PROP_ID 84
+ 
+ #define CERT_SIGN_HASH_CNG_ALG_PROP_ID             89
++#define CERT_SHA256_HASH_PROP_ID                   107
+ 
+ #define CERT_FIRST_RESERVED_PROP_ID                130
+ #define CERT_LAST_RESERVED_PROP_ID                 0x00007fff
+@@ -2607,7 +2608,7 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
+ 
+ #define IS_CERT_HASH_PROP_ID(x) \
+  ((x) == CERT_SHA1_HASH_PROP_ID || (x) == CERT_MD5_HASH_PROP_ID || \
+-  (x) == CERT_SIGNATURE_HASH_PROP_ID)
++  (x) == CERT_SIGNATURE_HASH_PROP_ID || (x) == CERT_SHA256_HASH_PROP_ID)
+ 
+ #define IS_PUBKEY_HASH_PROP_ID(x) \
+  ((x) == CERT_ISSUER_PUBLIC_KEY_MD5_HASH_PROP_ID || \

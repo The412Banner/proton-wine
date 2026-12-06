@@ -1,0 +1,43 @@
+Wine 12.0-rc1 port of v19 (proton_11.14.1-DroidDeck) GE-Proton11-9 wine-hotfixes: server-dont-touch-freed-handle-table-in-close-handle.patch
+Richard Burns Rally (RSF) exit: closing the last handle of a kill-on-close job containing the caller
+frees its handle table; hold references and skip the table update if it is gone.
+Original author(s): giantorth <56210456+giantorth@users.noreply.github.com>
+Wine 12 refit: hand-applied: Wine 12 close_handle callback is optional (obj->ops->close_handle may be NULL); that check kept.
+
+diff --git a/server/handle.c b/server/handle.c
+index 1933b2f6a43f5fc368c8a5b17f810660b1a6f41c..d119b7ffdde6e27c645c0150f89e5f7ee4b547b2 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -416,14 +416,28 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+     if (!(entry = get_handle( process, handle ))) return STATUS_INVALID_HANDLE;
+     if (entry->access & RESERVED_CLOSE_PROTECT) return STATUS_HANDLE_NOT_CLOSABLE;
+     obj = entry->ptr;
++
++    /* the close_handle callback may terminate the process itself (e.g. the last
++     * handle to a kill-on-close job containing it), which frees its handle table */
++    grab_object( process );
++    grab_object( obj );
+     if (obj->ops->close_handle && !obj->ops->close_handle( obj, process, handle ))
++    {
++        release_object( obj );
++        release_object( process );
+         return STATUS_HANDLE_NOT_CLOSABLE;
++    }
+ 
+     table = handle_is_global(handle) ? global_table : process->handles;
+-    table->entries[index].ptr = NULL;
+-    if (index < table->free) table->free = index;
+-    if (index == table->last) shrink_handle_table( table );
+-    release_object_from_handle( obj );
++    if (table)  /* otherwise the table teardown already released the handle */
++    {
++        table->entries[index].ptr = NULL;
++        if (index < table->free) table->free = index;
++        if (index == table->last) shrink_handle_table( table );
++        release_object_from_handle( obj );
++    }
++    release_object( obj );
++    release_object( process );
+     return STATUS_SUCCESS;
+ }
+ 
