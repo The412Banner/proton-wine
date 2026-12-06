@@ -226,6 +226,8 @@ do
       "w12/loader_preloader.c_android_low_8g_hole.patch"
       "w12/dlls_winex11.drv_opengl.c_android_null_window.patch"
       "w12/dlls_win32u_opengl.c_no_gpu_probe_without_egl.patch"
+      "w12/dlls_win32u_sysparams.c_bannerlator_emulate_keys.patch"
+      "w12/dlls_win32u_opengl.c_android_no_framebuffer_surface.patch"
     )
 
     # Vanilla wine-10.6 base: the proton_10.0 bionic patch set was authored against Valve's

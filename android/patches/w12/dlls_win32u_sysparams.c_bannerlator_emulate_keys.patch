@@ -1,0 +1,24 @@
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index e83fc5ea7c0..68694cb3086 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6145,10 +6145,19 @@ void sysparams_init(void)
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+         use_egl = IS_OPTION_TRUE( buffer[0] );
++#ifdef __ANDROID__
++    /* Bannerlator writes these keys with the older Proton meaning: "Y" turns the emulation off
++     * (it writes "EmulateModelist"="Y" and "EmulateModeset"="Y" to show the X server's real modes). */
++    if (!get_config_key( hkey, appkey, "EmulateModelist", buffer, sizeof(buffer) ))
++        emulate_modelist = !IS_OPTION_TRUE( buffer[0] );
++    if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
++        emulate_modeset = !IS_OPTION_TRUE( buffer[0] );
++#else
+     if (!get_config_key( hkey, appkey, "EmulateModelist", buffer, sizeof(buffer) ))
+         emulate_modelist = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
++#endif
+ 
+ #undef IS_OPTION_TRUE
+ 

@@ -1,5 +1,18 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 06:06 EST — build 3: Bannerlator EmulateModeset/Modelist keys + GL direct path (wine-12-rc1)
+- Build 2 AIO: Vulkan cube PASS (2179 avg / 599 1% low, picture right). OpenGL: app quit after ~20 s, no result:
+  "Using experimental framebuffer OpenGL surface" then "X connection to :0 broken". Cause: Bannerlator writes
+  "EmulateModeset"="Y" and "EmulateModelist"="Y" meaning "emulation off" (older Proton reading; it only writes
+  "N" when win32u has the Valve InfPath marker) for xrandr-capable layers; build 2 got xrandr, Wine 12 reads the
+  keys literally -> modeset emulation ON -> offscreen framebuffer GL surface -> the Android X server drops the
+  client. My build-1 refit had also made EmulateModelist literal (11.16 kept the inverted reading) = my mistake.
+  Fixes: w12/dlls_win32u_sysparams.c_bannerlator_emulate_keys (Android: "Y" = off for both) +
+  w12/dlls_win32u_opengl.c_android_no_framebuffer_surface (Android: GL windows keep the direct GLX drawable).
+- D3D12 "Could not create the Direct3D 12 swapchain" was MY test setup: copying Container-1 settings also copied
+  its "already extracted" markers (extraData dxwrapper/wincomponents), so Bannerlator never put DXVK/VKD3D into
+  Container-2 and Wine's own dxgi/wined3d ran. Markers restored; next launch extracts DXVK 2.4.1 + VKD3D 3.2.
+
 ## 2026-12-06 05:58 EST — build 2 device test: desktop + Wine file manager PASS (wine-12-rc1)
 - CI: Nightlies run 47639561143 (source 74d41a7d, 53/53 applied; run 47639282478 failed at configure: no
   FONTCONFIG_LIBS export, fixed). Installed on the FIT as contents/Wine/12.0-1-arm64ec-0.

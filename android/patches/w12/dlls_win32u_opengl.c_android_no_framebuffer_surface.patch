@@ -1,0 +1,28 @@
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index d7713bfdbc6..d713f683044 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -2384,13 +2384,21 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
+     {
+         struct client_surface *client;
+ 
+-        if (!(client = get_unused_client_surface( hwnd, format, raw || emulate_modeset )))
++#ifdef __ANDROID__
++        /* The Android X server drops the client on the offscreen framebuffer surface path:
++         * keep OpenGL windows on their direct GLX window drawable. */
++        const BOOL fb_emulation = FALSE;
++#else
++        const BOOL fb_emulation = emulate_modeset;
++#endif
++
++        if (!(client = get_unused_client_surface( hwnd, format, raw || fb_emulation )))
+             WARN( "Failed to create a surface for window %p, format %d\n", hwnd, format );
+         else
+         {
+             if (!(driver_funcs->p_surface_create( client, format, &drawable )))
+                 WARN( "Failed to create a drawable for window %p, format %d\n", hwnd, format );
+-            else if (!raw && emulate_modeset && drawable->funcs != &framebuffer_surface_funcs)
++            else if (!raw && fb_emulation && drawable->funcs != &framebuffer_surface_funcs)
+             {
+                 struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, NULL, drawable );
+                 opengl_drawable_release( drawable );
