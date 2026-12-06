@@ -179,14 +179,14 @@ jobs:
         run: |
           wget https://github.com/GameNative/bionic-prefix-files/raw/main/prefixPack-arm64ec.txz -O $GITHUB_WORKSPACE/prefixPack.txz
 
-      - name: Generate profile.json (Wine type, single-digit versionCode)
+      - name: Generate profile.json (Wine type; versionName 12.0-1 = rc1, Bannerlator WineInfo needs numbers)
         run: |
           cat > $GITHUB_WORKSPACE/profile.json << 'EOF'
           {
             "type": "Wine",
-            "versionName": "12.0-rc1-arm64ec",
+            "versionName": "12.0-1-arm64ec",
             "versionCode": 0,
-            "description": "WineHQ 12.0-rc1 arm64ec (bionic): upstream wine-12.0-rc1 + Android patch overlay. Needs a fresh arm64ec container.",
+            "description": "WineHQ 12.0-rc1 arm64ec (bionic), listed as 12.0-1 (Bannerlator version names are numbers only; 12.0-N = rcN): upstream wine-12.0-rc1 + Android patch overlay. Needs a fresh arm64ec container.",
             "files": [],
             "wine": {
               "binPath": "bin",
