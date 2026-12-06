@@ -1,5 +1,28 @@
 # wine-12-rc1 progress log (newest first)
 
+## 2026-12-06 15:20 EST — build 15 DEVICE-TESTED on the Pocket FIT: full v19 Wayland works (wine-12-rc1)
+- Built: 268c97aa (= build 14 14af513f + WINE_USE_EGL switch), Nightlies run 47693540880 GREEN: 130 applied + 1 fuzzed,
+  GE 14/14, Wayland verify passed. wcp sha256 7abb9144..., staged
+  /sdcard/Download/Bannerlator-Wine-12.0-rc1-arm64ec-268c97aa.wcp (+ .sha256, host == device).
+- Build 14 device test (Wayland, Container-2): desktop + wfm PASS (Windows 10 look, banner_desktop virtual desktop on the
+  compositor, bundled xkb, app-selected Vulkan driver, Zink GL); AIO 6/8 PASS; OpenGL + DX7 FAIL "Could not create a WGL
+  context": our Android win32u keeps EGL off, v19 turned it on with WINE_USE_EGL=1 (set by winewayland) -> build 15.
+  DiRT on Wayland froze at startup once (black screen + dark square, the user saw it; log ends after thread creation,
+  DXVK never initialised) = same as the one-off X11 freeze on build 12.
+- Build 15 device test:
+  - Wayland AIO (avg / 1% low): vk 2637/662, gl 2612/604, dx12 3833/769, dx11 3277/686, dx10 3250/666, dx9 3978/815,
+    dx8 4003/806, dx7 3314/718 (vk..dx8 from build 14, gl/dx7 build 15) = 8/8, 15-27 % above X11 (dx7 about 2x).
+  - Wayland DiRT benchmark: DirectAudio 111.0 / 110.5 / 121.8 fps, PulseAudio 119.3 / 120.5 fps; no startup freeze in 5
+    launches (probe2 at +55 s each time: all threads in poll, game running).
+  - X11 regression: vk 2178/603, gl 2238/604, dx11 2831/609 (build 12: 2138/558, 2203/570, 2778/590). 0 FATAL/ANR.
+  - The black screen after the DiRT benchmark ends is the same on X11 and on the v19 DD-Proton 14.1 reference run
+    (benchmark mode ends there), not a Wine 12 issue.
+- Open: DiRT startup freeze seen 2 of 10 Wine 12 launches (b12 X11 esync first DiRT launch, b14 Wayland), 0 of 5 on
+  build 15 with probes, cause unknown. Taskbar task-button icon, XP style switch untested. Proton/GE in-tree game fixes
+  (GE wine-hotfixes tiers) not carried - user decision. "could not pin" ICD message = v19 parity.
+- Device state: BL has build 15 installed; Container-2 back on X11 / esync / DirectAudio; rollback copy files/w12-prev-142906
+  (build 12). Nothing running.
+
 ## 2026-12-06 14:24 EST — builds 13-14: full v19 Wayland (wine-12-rc1, CI-green, NOT device-tested yet)
 - Why: user asked for the full v19 Wayland work (Bannerlator compositor), not just Wine 12's built-in driver.
 - Correction: I first told the user v19's Wayland was bigger than all of today's work. The code is ~2,200 lines on top of
