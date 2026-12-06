@@ -2087,7 +2087,7 @@ static void apply_xp_controls( BOOL use_xp, UINT scheme )
         else
         {
             /* nothing saved: the default Wine theme */
-            ExpandEnvironmentStringsW( L"%SystemRoot%\\resources\\themes\\light\\light.msstyles", dll, ARRAY_SIZE(dll) );
+            ExpandEnvironmentStringsW( L"%SystemRoot%\\resources\\themes\\aero\\aero.msstyles", dll, ARRAY_SIZE(dll) );
             set_theme_value( theme, L"ColorName", L"Blue" );
             set_theme_value( theme, L"SizeName", L"NormalSize" );
             set_theme_value( theme, L"DllName", dll );
