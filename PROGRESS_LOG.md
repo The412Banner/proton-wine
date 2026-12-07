@@ -2,7 +2,7 @@
 
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer only.
 
-## 2026-12-07 — bcrypt zero IV fix (`proton_11.14-GE`, parent CI = rebuild, not device-tested, not released)
+## 2026-12-07 — bcrypt zero IV fix (`proton_11.14-GE`, parent CI GREEN, not device-tested, not released)
 - **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
   `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. The Bannerlator imagefs GnuTLS 3.8.9 is a
   Termux build with `--disable-hardware-acceleration`; its generic CBC code passes the IV size as the block size, so a bcrypt
@@ -11,7 +11,8 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   non-GCM key without an IV a zero IV of the key block size (the accelerated GnuTLS path starts with a zeroed IV).
   Backup: `refs/backup/20261207/proton_11.14-GE-before-bcrypt-zero-iv` = b00f858660. User decision 2026-12-07 ~14:2x EST: the fix goes into each layer parent on top of the 16k/v20 work.
 - **CI:** pushed after the GitHub Actions outage of ~14:14-15:03 EST (pushes in that window got no run).
-- **Open:** parent CI result; device test; test build for the reporter; separate fix B = Bannerlator ships GnuTLS with hardware
+- **CI result:** run 47907439663 GREEN, headSha cf9bc820 asserted: build (x86_64, 28) + build (aarch64, 28) success, release skipped; aarch64 log: same error/FAILED text count as the v20 build before the fix, gnutls.c compiled, 0 warnings on the changed lines.
+- **Open:** device test; test build for the reporter; separate fix B = Bannerlator ships GnuTLS with hardware
   acceleration (branch fix/gnutls-accel).
 
 ## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.14-GE`, rebuild pending, not released)
