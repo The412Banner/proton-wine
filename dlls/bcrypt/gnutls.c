@@ -873,6 +873,7 @@ static NTSTATUS key_symmetric_vector_reset( void *args )
 
 static NTSTATUS init_cipher_handle( struct key *key )
 {
+    static const UCHAR zero_vector[16];
     gnutls_cipher_algorithm_t cipher;
     gnutls_datum_t secret, vector;
     int ret;
@@ -886,7 +887,17 @@ static NTSTATUS init_cipher_handle( struct key *key )
     vector.data = key->u.s.vector;
     vector.size = key->u.s.vector_len;
 
-    if ((ret = pgnutls_cipher_init( &key_data(key)->cipher, cipher, &secret, key->u.s.vector ? &vector : NULL )))
+    /* No IV for a block mode: use a zero IV of the block size, like the accelerated GnuTLS path (its IV starts
+     * zeroed). GnuTLS built without hardware acceleration (Termux/Android) otherwise takes the block size from
+     * the IV size, passes 0 to nettle and nettle aborts the process (cbc.c assertion). */
+    if (!key->u.s.vector && key->u.s.mode != CHAIN_MODE_GCM &&
+        key->u.s.block_size && key->u.s.block_size <= sizeof(zero_vector))
+    {
+        vector.data = (UCHAR *)zero_vector;
+        vector.size = key->u.s.block_size;
+    }
+
+    if ((ret = pgnutls_cipher_init( &key_data(key)->cipher, cipher, &secret, vector.data ? &vector : NULL )))
     {
         pgnutls_perror( ret );
         return STATUS_INTERNAL_ERROR;
