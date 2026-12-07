@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.14.1-DroidDeck`, rebuild pending, not released)
+- **Why:** user 2026-12-07, shortly before 12:45 EST (FIT session): "also build the layers as v20 without a release as well". The usual
+  rule (versionCode bump only in the release-cut commit) is set aside on the user's word; no GitHub release, no catalog row.
+- **Change:** 317c07bf2d1 = workflow `"versionCode": 20` (profile.json + profile-wine.json) and a v20 description note (arm64ec:
+  16 KB DLL blocks, about 300 MB smaller installed, same speed; x86_64: same code as v19). Backup:
+  `refs/backup/20261207/proton_11.14.1-DroidDeck-before-v20-versioncode` = 2989bdc1.
+- **Open:** CI rebuild + artifact check (versionCode 20); release = user word ("cut it").
+
 ## 2026-12-07 — 16k file alignment MERGED into `proton_11.14.1-DroidDeck` (fast-forward, parent CI = rebuild, device-proven, not released)
 - **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
 - **Merged:** `proton_11.14.1-DroidDeck` fast-forwarded d3710d8522d -> this commit (staging/proton_11.14.1-DroidDeck/file-align-16k head c8721d5d8dc + this log entry). Code change vs
