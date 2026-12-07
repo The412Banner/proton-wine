@@ -2,6 +2,17 @@
 
 Newest entry at the top.
 
+## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.0-2/file-align-16k`, CI pending, NOT device-tested, not merged)
+- **Why:** user (FIT session, 2026-12-07 ~10:00 EST) "rebuild the v19 layers as v20 using this method" -> "1 and 2 for now on a
+  new branch off each layer parent branch". Method proven on DroidDeck-Proton 11.0-14.1 (branch
+  `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI 47736633576; FIT A/B 2026-12-07: AIO 8 APIs + DiRT Showdown same
+  fps/startup/RAM as v19, layer 943 -> 654 MB installed, container system32 734 -> 460 MB).
+- **Change:** cherry-pick of e9714885 (`tools/winegcc/winegcc.c`: default file_align 0x4000 on ARM64/ARM64EC, section_align
+  stays 0x10000). Base = `proton_11.0-2` @ 1c3e8896 (v19 build commit 15543bb7; no code change on the parent since v19).
+- **Scope:** only the arm64ec build changes (aarch64-windows DLLs); x86_64-windows and i386 already use 0x1000.
+- **Next (user scope "1 and 2"):** CI build, then check every aarch64-windows DLL's FileAlignment and the unpacked size vs
+  the v19 asset. Device test, merge and the v20 release = later, user word.
+
 ## 2026-11-29 — v19 RELEASED (Latest): build-bionic-layers-20261129-v19 (6 layers, 10 files)
 - **Why:** user 2026-11-29 (Elite session): "make a v19 release like v18 style and layout"; Latest = yes; extra device check of the bumped files = no.
 - **Release-cut commits** (versionCode 18 -> 19 + a "v19:" line in every description; backups `refs/backup/20261129/<parent>-before-v19`):
