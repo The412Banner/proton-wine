@@ -32,7 +32,13 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
 - **Per container too:** each BL container keeps full copies of the builtin PEs in system32 (FIT: 14.1 container 738 MB,
   Wine 12 container 660 MB), refreshed only at creation or by BL's ContainerLayerUpdater, so the saving repeats per
   container.
-- **Open:** device A/B in Bannerlator (import + test = ask). Release/merge = user word.
+- **2026-12-07 ~04:0x EST, user picked option 2** (new container on the test layer, AIO only, existing containers untouched):
+  test layer installed into Bannerlator on the Pocket FIT as `contents/Proton/11.0-14.1-arm64ec-1916` (root extract,
+  BL closed; owner/modes/label as BL's own install; 2576 files, 14 links, 39 dirs). On device: 653 MB vs v19 943 MB.
+  Undo: delete that folder with BL closed. User creates two fresh containers (test layer + v19 reference, same
+  defaults); harness `/sdcard/Download/perf-harness/bench-fa16.sh <tag> "<cidA> <cidB>"` (AIO --cube per API, A/B
+  alternating, start time, PSS file/anon, system32 size, FATAL check; fan-max before, fan-restore after).
+- **Open:** containers + AIO A/B run on the FIT. Release/merge = user word.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
