@@ -8,7 +8,9 @@ Newest entry at the top.
 - **Change:** 66e0334056d = workflow `"versionCode": 20` (profile.json + profile-wine.json) and a v20 description note (arm64ec:
   16 KB DLL blocks, about 300 MB smaller installed, same speed; x86_64: same code as v19). Backup:
   `refs/backup/20261207/proton_11.0-3-before-v20-versioncode` = 7c44496c.
-- **Open:** CI rebuild + artifact check (versionCode 20); release = user word ("cut it").
+- **CI:** run 47882930160 GREEN (done by 13:04 EST), headSha 02a04dc7 asserted, both arches, release skipped; aarch64 log 0 real errors.
+  Artifacts: arm64ec + x86_64 profile.json versionCode 20 with the matching v20 note; arm64ec 16 KB blocks (760-769 DLLs).
+- **Open:** release = user word ("cut it"); nothing published, no catalog row.
 
 ## 2026-12-07 — 16k file alignment MERGED into `proton_11.0-3` (fast-forward, parent CI = rebuild, device-proven, not released)
 - **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
