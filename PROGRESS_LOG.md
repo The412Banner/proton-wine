@@ -53,6 +53,12 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   Container system32 after the runs: 460 MB vs 734 MB. Results on the device: /sdcard/Download/perf-harness/results/fa16-ab-1207/.
 - **Proof level:** device-proven on the Pocket FIT for the AIO test (8 APIs). Not tested: real games, the other 5 v19
   layers, a 16k-page kernel.
+- **DiRT Showdown A/B (2026-12-07 05:10-05:23 EST, same two containers, user ask):** both containers given Container-1's
+  OpenAL32.dll (system32 + syswow64; DiRT needs it, user reminder after a first attempt hung without it) and DiRT
+  hardware settings; built-in benchmark (Nevada route_2), 1 warm-up each + 3 rounds with the order swapped: 8/8 ok,
+  0 FATAL, every screenshot shows the race. avg fps 16k 98.97 vs v19 98.33 (+0.66 %, run spread 2.2-2.4 %), min fps
+  71.58 vs 71.39; Wine start -> first frame 2.18 vs 2.26 s; RAM 60 s into the race PSS 1467 vs 1468 MB (anon 1335 vs
+  1333, file 101 vs 104). Device at thermal status 3 from the second launch on (same for all measured runs).
 - **Open:** merge into `proton_11.14.1-DroidDeck` / port to the other layers / release = user word.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
