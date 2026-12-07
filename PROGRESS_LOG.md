@@ -38,7 +38,13 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   Undo: delete that folder with BL closed. User creates two fresh containers (test layer + v19 reference, same
   defaults); harness `/sdcard/Download/perf-harness/bench-fa16.sh <tag> "<cidA> <cidB>"` (AIO --cube per API, A/B
   alternating, start time, PSS file/anon, system32 size, FATAL check; fan-max before, fan-restore after).
-- **Open:** containers + AIO A/B run on the FIT. Release/merge = user word.
+- **2026-12-07 ~04:3x-05:0x EST, device handed over ("use root to adjust them yourself", "device is yours test as
+  needed"):** container 4 (made by the user on v1916) renamed fa16-test; container 5 v19-ref = copy of 4 switched to
+  v19 the way Bannerlator's ContainerLayerUpdater does it (wineVersion, patternVersion/dxwrapper extras cleared, builtin
+  copies refreshed from v19: 1429 written, 638 non-builtin kept) + icu.dll/tabtip.exe/winex11.drv from v19. system32:
+  test 460 MB vs v19 725 MB (user's older v19 container 735 MB). FileAlignment in container 5: 720 at 64k, only BL's
+  three bannerin_wine_* wrapper copies at 16k (rewritten by BL per launch when that feature is on; off here).
+- **Open:** AIO A/B run (bench-fa16.sh tag fa16-ab-1207, containers "4 5"). Release/merge = user word.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
