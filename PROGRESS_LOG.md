@@ -8,7 +8,10 @@ Newest entry at the top.
   the parent = tools/winegcc/winegcc.c only (ARM64/ARM64EC default file_align 0x4000, section_align stays 0x10000).
   Backup: `refs/backup/20261207/proton_11.0-3-before-file-align-16k` = 381d38d2ebe.
 - **Proof level:** NOT device-tested (merged on the user's word before a device test; only the 14.1 layer with the same change is device-proven).
-- **Open:** parent CI result + artifact check; v20 release cut (versionCode 20, catalog) = user word.
+- **Parent CI:** run 47859529990 GREEN (2026-12-07, done by 11:28 EST), headSha 093b9fcd asserted: build (aarch64, 28) + build (x86_64, 28)
+  success, release skipped; aarch64 log 0 real errors. arm64ec artifact: 115882915 B download, 679 MB unpacked, aarch64-windows
+  345 MB, FileAlignment 760x 0x4000 / 19x 0x10000 / 1x 0x200, versionCode 19.
+- **Open:** v20 release cut (versionCode 20, catalog) = user word.
 
 ## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.0-3/file-align-16k`, CI GREEN, artifact checked, NOT device-tested, not merged)
 - **Why:** user (FIT session, 2026-12-07 ~10:00 EST) "rebuild the v19 layers as v20 using this method" -> "1 and 2 for now on a
