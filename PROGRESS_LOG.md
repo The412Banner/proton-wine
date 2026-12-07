@@ -2,6 +2,14 @@
 
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer only.
 
+## 2026-12-07 — 16k file alignment MERGED into `proton_11.14-GE` (fast-forward, parent CI = rebuild, device-proven, not released)
+- **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
+- **Merged:** `proton_11.14-GE` fast-forwarded fa630b7a839 -> this commit (staging/proton_11.14-GE/file-align-16k head c86b61c1c4f + this log entry). Code change vs
+  the parent = tools/winegcc/winegcc.c only (ARM64/ARM64EC default file_align 0x4000, section_align stays 0x10000).
+  Backup: `refs/backup/20261207/proton_11.14-GE-before-file-align-16k` = fa630b7a839.
+- **Proof level:** NOT device-tested (merged on the user's word before a device test; only the 14.1 layer with the same change is device-proven).
+- **Open:** parent CI result + artifact check; v20 release cut (versionCode 20, catalog) = user word.
+
 ## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.14-GE/file-align-16k`, CI GREEN, artifact checked, NOT device-tested, not merged)
 - **Why:** user (FIT session, 2026-12-07 ~10:00 EST) "rebuild the v19 layers as v20 using this method" -> "1 and 2 for now on a
   new branch off each layer parent branch". Method proven on DroidDeck-Proton 11.0-14.1 (branch
