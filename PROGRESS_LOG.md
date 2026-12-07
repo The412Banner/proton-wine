@@ -3,7 +3,7 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
-## 2026-12-07 — bcrypt zero IV fix (`proton_11.14.1-DroidDeck`, parent CI = rebuild, not device-tested, not released)
+## 2026-12-07 — bcrypt zero IV fix (`proton_11.14.1-DroidDeck`, parent CI GREEN, not device-tested, not released)
 - **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
   `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. +bcrypt trace: AES key from a SHA1 hash,
   `BCryptDecrypt` 1200 bytes, no IV, BCRYPT_BLOCK_PADDING. The Bannerlator imagefs GnuTLS 3.8.9 is a Termux build with
@@ -14,7 +14,8 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   block size (the accelerated GnuTLS path starts with a zeroed IV). Covers encrypt and decrypt, CBC/ECB/CFB.
   Backup: `refs/backup/20261207/proton_11.14.1-DroidDeck-before-bcrypt-zero-iv` = 21e61a0745. User decision 2026-12-07 ~14:2x EST: the fix goes into each layer parent on top of the 16k/v20 work.
 - **CI:** commits made through the GitHub contents API (fix + 2 log commits) started no run at all (no check suite); this git push starts the parent build. That push (149db442) fell in the GitHub Actions outage of ~14:14-15:03 EST and got no run; re-pushed after it.
-- **Open:** parent CI result; device test (repro exe through Wine on the FIT); test build for the reporter; Wine 10 parents not
+- **CI result:** run 47907650654 GREEN (attempt 2: attempt 1's runners hung 77 min after the outage, cancelled), headSha b1a49b0e asserted: build (x86_64, 28) + build (aarch64, 28) success, release skipped; aarch64 log: same error/FAILED text count as the v20 build before the fix, gnutls.c compiled, 0 warnings on the changed lines.
+- **Open:** device test (repro exe through Wine on the FIT); test build for the reporter; Wine 10 parents not
   changed yet (scope asked); separate fix B = rebuild the imagefs GnuTLS with hardware acceleration.
 
 ## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.14.1-DroidDeck`, rebuild pending, not released)
