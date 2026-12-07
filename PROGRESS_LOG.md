@@ -2,6 +2,17 @@
 
 Newest entry at the top.
 
+## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.0-3/file-align-16k`, CI pending, NOT device-tested, not merged)
+- **Why:** user (FIT session, 2026-12-07 ~10:00 EST) "rebuild the v19 layers as v20 using this method" -> "1 and 2 for now on a
+  new branch off each layer parent branch". Method proven on DroidDeck-Proton 11.0-14.1 (branch
+  `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI 47736633576; FIT A/B 2026-12-07: AIO 8 APIs + DiRT Showdown same
+  fps/startup/RAM as v19, layer 943 -> 654 MB installed, container system32 734 -> 460 MB).
+- **Change:** cherry-pick of e9714885 (`tools/winegcc/winegcc.c`: default file_align 0x4000 on ARM64/ARM64EC, section_align
+  stays 0x10000). Base = `proton_11.0-3` @ 381d38d2 (v19 build commit 381d38d2; no code change on the parent since v19).
+- **Scope:** only the arm64ec build changes (aarch64-windows DLLs); x86_64-windows and i386 already use 0x1000.
+- **Next (user scope "1 and 2"):** CI build, then check every aarch64-windows DLL's FileAlignment and the unpacked size vs
+  the v19 asset. Device test, merge and the v20 release = later, user word.
+
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.0-3` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
 - **Merged:** 5c3bdcc3 = squash of `staging/proton_11.0-3/v19` (3 commits, head f51de1f3); tree identical to the tested head (checked before push).
