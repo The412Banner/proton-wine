@@ -2,6 +2,14 @@
 
 Newest entry at the top.
 
+## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.0-2`, rebuild pending, not released)
+- **Why:** user 2026-12-07, shortly before 12:45 EST (FIT session): "also build the layers as v20 without a release as well". The usual
+  rule (versionCode bump only in the release-cut commit) is set aside on the user's word; no GitHub release, no catalog row.
+- **Change:** 088793452bf = workflow `"versionCode": 20` (profile.json + profile-wine.json) and a v20 description note (arm64ec:
+  16 KB DLL blocks, about 300 MB smaller installed, same speed; x86_64: same code as v19). Backup:
+  `refs/backup/20261207/proton_11.0-2-before-v20-versioncode` = 2c836b36.
+- **Open:** CI rebuild + artifact check (versionCode 20); release = user word ("cut it").
+
 ## 2026-12-07 — 16k file alignment MERGED into `proton_11.0-2` (fast-forward, parent CI = rebuild, device-proven, not released)
 - **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
 - **Merged:** `proton_11.0-2` fast-forwarded 1c3e8896aca -> this commit (staging/proton_11.0-2/file-align-16k head e9c9e37fac7 + this log entry). Code change vs
