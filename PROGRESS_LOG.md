@@ -3,7 +3,7 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
-## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI GREEN, staged, NOT device-tested, not merged)
+## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI GREEN, DEVICE-PROVEN on the FIT (AIO), not merged)
 - **Why:** user (FIT session, 21:2x EST): Bannerlator Wine layers leaner -> "test layer build it". The v19
   DroidDeck-Proton 11.0-14.1 arm64ec layer unpacks to 985 MB; 788 of 789 aarch64-windows DLLs carry 64k file
   alignment (upstream e2686a5dffe sets section_align 0x10000 on ARM64 and file_align follows it), 627 MB on disk.
@@ -44,7 +44,16 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   copies refreshed from v19: 1429 written, 638 non-builtin kept) + icu.dll/tabtip.exe/winex11.drv from v19. system32:
   test 460 MB vs v19 725 MB (user's older v19 container 735 MB). FileAlignment in container 5: 720 at 64k, only BL's
   three bannerin_wine_* wrapper copies at 16k (rewritten by BL per launch when that feature is on; off here).
-- **Open:** AIO A/B run (bench-fa16.sh tag fa16-ab-1207, containers "4 5"). Release/merge = user word.
+- **A/B result (2026-12-07 04:33-04:52 EST, Pocket FIT, Bannerlator cf0ec0d4 code, fan max):** AIO standalone --cube,
+  8 APIs x 2 passes, containers alternating (order swapped on pass 2): 34/34 launches ok, 0 logcat FATAL, 0 crash-buffer
+  lines, every screenshot shows the cube. fps 16k vs v19, mean of per-API differences: avg -0.16 % (each API within
+  +-0.8 %), 1 % low +0.40 % (within -2.5..+3.8 %, run spread up to 2 %) = no difference. Startup, Bannerlator log "Wine
+  start -> first client frame presented": median 1.25 s vs 1.27 s. RAM 8 s into each run (smaps_rollup over all app
+  processes): PSS 601.5 vs 604.5 MB, anon 500 vs 503 MB, file 86 vs 86 MB (no sign of DLLs being copied into RAM).
+  Container system32 after the runs: 460 MB vs 734 MB. Results on the device: /sdcard/Download/perf-harness/results/fa16-ab-1207/.
+- **Proof level:** device-proven on the Pocket FIT for the AIO test (8 APIs). Not tested: real games, the other 5 v19
+  layers, a 16k-page kernel.
+- **Open:** merge into `proton_11.14.1-DroidDeck` / port to the other layers / release = user word.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
