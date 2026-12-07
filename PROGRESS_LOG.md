@@ -9,7 +9,10 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   the parent = tools/winegcc/winegcc.c only (ARM64/ARM64EC default file_align 0x4000, section_align stays 0x10000).
   Backup: `refs/backup/20261207/proton_11.14.1-DroidDeck-before-file-align-16k` = d3710d8522d.
 - **Proof level:** device-proven on the Pocket FIT 2026-12-07 (AIO 8 APIs + DiRT Showdown A/B vs v19: same fps/startup/RAM).
-- **Open:** parent CI result + artifact check; v20 release cut (versionCode 20, catalog) = user word.
+- **Parent CI:** run 47859619818 GREEN (2026-12-07, done by 11:28 EST), headSha 4b5c8f34 asserted: build (aarch64, 28) + build (x86_64, 28)
+  success, release skipped; aarch64 log 0 real errors. arm64ec artifact: 116348239 B download, 682 MB unpacked, aarch64-windows
+  347 MB, FileAlignment 769x 0x4000 / 19x 0x10000 / 1x 0x200, versionCode 19.
+- **Open:** v20 release cut (versionCode 20, catalog) = user word.
 
 ## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI GREEN, DEVICE-PROVEN on the FIT (AIO), not merged)
 - **Why:** user (FIT session, 21:2x EST): Bannerlator Wine layers leaner -> "test layer build it". The v19
