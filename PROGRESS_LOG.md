@@ -3,6 +3,19 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-07 — bcrypt zero IV fix (`proton_11.14.1-DroidDeck`, parent CI = rebuild, not device-tested, not released)
+- **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
+  `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. +bcrypt trace: AES key from a SHA1 hash,
+  `BCryptDecrypt` 1200 bytes, no IV, BCRYPT_BLOCK_PADDING. The Bannerlator imagefs GnuTLS 3.8.9 is a Termux build with
+  `--disable-hardware-acceleration` (termux-packages packages/libgnutls/build.sh); its generic CBC code passes the IV size as
+  the block size (gnutls lib/nettle/cipher.c _cbc_decrypt), so no IV = block size 0 and nettle aborts. Reproduced natively on
+  the Pocket FIT with the imagefs libgnutls/libnettle: no IV aborts with the same assertion, with an IV it works.
+- **Change:** 667f31ebe18 dlls/bcrypt/gnutls.c init_cipher_handle(): a non-GCM key without an IV gets a zero IV of the key
+  block size (the accelerated GnuTLS path starts with a zeroed IV). Covers encrypt and decrypt, CBC/ECB/CFB.
+  Backup: `refs/backup/20261207/proton_11.14.1-DroidDeck-before-bcrypt-zero-iv` = 21e61a0745. User decision 2026-12-07 ~14:2x EST: the fix goes into each layer parent on top of the 16k/v20 work.
+- **Open:** parent CI result; device test (repro exe through Wine on the FIT); test build for the reporter; Wine 10 parents not
+  changed yet (scope asked); separate fix B = rebuild the imagefs GnuTLS with hardware acceleration.
+
 ## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.14.1-DroidDeck`, rebuild pending, not released)
 - **Why:** user 2026-12-07, shortly before 12:45 EST (FIT session): "also build the layers as v20 without a release as well". The usual
   rule (versionCode bump only in the release-cut commit) is set aside on the user's word; no GitHub release, no catalog row.
