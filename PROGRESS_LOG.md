@@ -3,7 +3,7 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
-## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI pending, NOT device-tested, not merged)
+## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI GREEN, staged, NOT device-tested, not merged)
 - **Why:** user (FIT session, 21:2x EST): Bannerlator Wine layers leaner -> "test layer build it". The v19
   DroidDeck-Proton 11.0-14.1 arm64ec layer unpacks to 985 MB; 788 of 789 aarch64-windows DLLs carry 64k file
   alignment (upstream e2686a5dffe sets section_align 0x10000 on ARM64 and file_align follows it), 627 MB on disk.
@@ -18,7 +18,21 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
 - **Estimate (v18 file, script):** aarch64-windows 597 MB at 64k -> ~404 MB at 32k, ~314 MB at 16k, ~248 MB at 4k.
 - **Test plan:** check every aarch64-windows DLL has FileAlignment 0x4000, layer unpacked size vs v19, then on the FIT
   in Bannerlator: same game + container on v19 vs this layer: start time, PSS of the Wine processes, fps, logcat FATAL.
-- **Open:** CI run, artifact check, device test (install = ask). Release/merge = user word.
+- **CI:** run 47736633576 GREEN (21:35-22:11 EST), headSha 84e28461 asserted: build (aarch64, 28) + build (x86_64, 28)
+  success, release skipped (test branch). Cold caches (wine-tools rebuilt because tools/ changed); log: GE patches
+  applied and verified, no errors.
+- **Artifact check (proton-arm64ec-sdk28, `DroidDeck-Proton-11.0-14.1-arm64ec.wcp`):** download 116.3 MB (v19 119.5 MB);
+  unpacked 682 MB vs v19 985 MB (-303 MB, -31 %); aarch64-windows 789 PE = 324 MB (v19 627 MB): 769 at FileAlignment
+  0x4000, 19 still 0x10000 (not winegcc-linked: light.msstyles, security.dll, apisetschema.dll, wmi.dll, mshtml.tlb, ...),
+  1 at 0x200; SectionAlignment 0x10000 on 788 (unchanged). i386-windows unchanged (0x1000).
+- **Staged for Bannerlator:** profile.json versionCode 19 -> 1916 + "TEST 16k file alignment" description so it installs
+  beside v19 (entry Proton-11.0-14.1-arm64ec-1916); the other 2575 files byte-identical to the CI artifact (content hash
+  checked). `/sdcard/Download/Bannerlator-Wine-14.1-arm64ec-filealign16k-84e28461.wcp` 116348529 B, sha256
+  bea1c3fbac8873fc897aa27078b41b5218b7a973347d4b90dcf7f069104a832a (host == device).
+- **Per container too:** each BL container keeps full copies of the builtin PEs in system32 (FIT: 14.1 container 738 MB,
+  Wine 12 container 660 MB), refreshed only at creation or by BL's ContainerLayerUpdater, so the saving repeats per
+  container.
+- **Open:** device A/B in Bannerlator (import + test = ask). Release/merge = user word.
 
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
