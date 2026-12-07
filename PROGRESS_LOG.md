@@ -13,7 +13,7 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
 - **Change:** 667f31ebe18 dlls/bcrypt/gnutls.c init_cipher_handle(): a non-GCM key without an IV gets a zero IV of the key
   block size (the accelerated GnuTLS path starts with a zeroed IV). Covers encrypt and decrypt, CBC/ECB/CFB.
   Backup: `refs/backup/20261207/proton_11.14.1-DroidDeck-before-bcrypt-zero-iv` = 21e61a0745. User decision 2026-12-07 ~14:2x EST: the fix goes into each layer parent on top of the 16k/v20 work.
-- **CI:** commits made through the GitHub contents API (fix + 2 log commits) started no run at all (no check suite); this git push starts the parent build.
+- **CI:** commits made through the GitHub contents API (fix + 2 log commits) started no run at all (no check suite); this git push starts the parent build. That push (149db442) fell in the GitHub Actions outage of ~14:14-15:03 EST and got no run; re-pushed after it.
 - **Open:** parent CI result; device test (repro exe through Wine on the FIT); test build for the reporter; Wine 10 parents not
   changed yet (scope asked); separate fix B = rebuild the imagefs GnuTLS with hardware acceleration.
 
