@@ -2,6 +2,18 @@
 
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer only.
 
+## 2026-12-07 — bcrypt zero IV fix (`proton_11.14-GE`, parent CI = rebuild, not device-tested, not released)
+- **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
+  `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. The Bannerlator imagefs GnuTLS 3.8.9 is a
+  Termux build with `--disable-hardware-acceleration`; its generic CBC code passes the IV size as the block size, so a bcrypt
+  key without an IV gives block size 0 and nettle aborts. Reproduced natively on the Pocket FIT (no IV aborts, with IV works).
+- **Change:** 5a705cf1143 = cherry-pick of proton_11.14.1-DroidDeck 667f31ebe1: dlls/bcrypt/gnutls.c init_cipher_handle() gives a
+  non-GCM key without an IV a zero IV of the key block size (the accelerated GnuTLS path starts with a zeroed IV).
+  Backup: `refs/backup/20261207/proton_11.14-GE-before-bcrypt-zero-iv` = b00f858660. User decision 2026-12-07 ~14:2x EST: the fix goes into each layer parent on top of the 16k/v20 work.
+- **CI:** pushed after the GitHub Actions outage of ~14:14-15:03 EST (pushes in that window got no run).
+- **Open:** parent CI result; device test; test build for the reporter; separate fix B = Bannerlator ships GnuTLS with hardware
+  acceleration (branch fix/gnutls-accel).
+
 ## 2026-12-07 — v20 version number WITHOUT a release (`proton_11.14-GE`, rebuild pending, not released)
 - **Why:** user 2026-12-07, shortly before 12:45 EST (FIT session): "also build the layers as v20 without a release as well". The usual
   rule (versionCode bump only in the release-cut commit) is set aside on the user's word; no GitHub release, no catalog row.
