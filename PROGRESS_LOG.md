@@ -3,6 +3,23 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI pending, NOT device-tested, not merged)
+- **Why:** user (FIT session, 21:2x EST): Bannerlator Wine layers leaner -> "test layer build it". The v19
+  DroidDeck-Proton 11.0-14.1 arm64ec layer unpacks to 985 MB; 788 of 789 aarch64-windows DLLs carry 64k file
+  alignment (upstream e2686a5dffe sets section_align 0x10000 on ARM64 and file_align follows it), 627 MB on disk.
+- **Change:** e9714885 `tools/winegcc/winegcc.c`: default file_align 0x4000 on ARM64/ARM64EC (section_align stays
+  0x10000). Base = parent d3710d85 = the commit the v19 release built (run 46292048837), so the only difference vs v19
+  is the file alignment.
+- **Why 16k (not 4k/32k/64k):** Android kernels use 4k or 16k pages (FIT, Elite, Red Magic 12 measured 4 kB);
+  ntdll/unix/virtual.c maps a section straight from the file when its offset is a multiple of the host page, else
+  it pread-copies it into private memory. 16k keeps the direct mapping on 4k and 16k kernels; 4k would copy on 16k
+  kernels; ARM64 has no 32k page size, so 32k only keeps more padding. server/mapping.c sets ImageMappedFlat from the
+  section alignment (unchanged), so the flat path (virtual.c:3325 FileAlignment == SectionAlignment) is not used.
+- **Estimate (v18 file, script):** aarch64-windows 597 MB at 64k -> ~404 MB at 32k, ~314 MB at 16k, ~248 MB at 4k.
+- **Test plan:** check every aarch64-windows DLL has FileAlignment 0x4000, layer unpacked size vs v19, then on the FIT
+  in Bannerlator: same game + container on v19 vs this layer: start time, PSS of the Wine processes, fps, logcat FATAL.
+- **Open:** CI run, artifact check, device test (install = ask). Release/merge = user word.
+
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_11.14.1-DroidDeck` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
 - **Merged:** e4fb23e8 = squash of `staging/proton_11.14.1-DroidDeck/v19-x86` (1 commit, head 8fe94788); tree identical to the tested head (checked before push).
