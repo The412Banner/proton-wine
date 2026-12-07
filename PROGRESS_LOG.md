@@ -2,7 +2,7 @@
 
 Newest entry at the top.
 
-## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.0-2/file-align-16k`, CI pending, NOT device-tested, not merged)
+## 2026-12-07 — 16k file alignment for ARM64 DLLs (branch `staging/proton_11.0-2/file-align-16k`, CI GREEN, artifact checked, NOT device-tested, not merged)
 - **Why:** user (FIT session, 2026-12-07 ~10:00 EST) "rebuild the v19 layers as v20 using this method" -> "1 and 2 for now on a
   new branch off each layer parent branch". Method proven on DroidDeck-Proton 11.0-14.1 (branch
   `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI 47736633576; FIT A/B 2026-12-07: AIO 8 APIs + DiRT Showdown same
@@ -10,8 +10,13 @@ Newest entry at the top.
 - **Change:** cherry-pick of e9714885 (`tools/winegcc/winegcc.c`: default file_align 0x4000 on ARM64/ARM64EC, section_align
   stays 0x10000). Base = `proton_11.0-2` @ 1c3e8896 (v19 build commit 15543bb7; no code change on the parent since v19).
 - **Scope:** only the arm64ec build changes (aarch64-windows DLLs); x86_64-windows and i386 already use 0x1000.
-- **Next (user scope "1 and 2"):** CI build, then check every aarch64-windows DLL's FileAlignment and the unpacked size vs
-  the v19 asset. Device test, merge and the v20 release = later, user word.
+- **CI:** run 47849528558 GREEN, headSha 58acd151 asserted: build (aarch64, 28) + build (x86_64, 28) success, release skipped. aarch64 log:
+  0 real errors (the 12 "FAILED" grep hits are STATUS_DLL_INIT_FAILED macro warnings + xinput "ok ... WAIT_FAILED" check
+  lines, same 12 as the v19 build).
+- **Artifact check (proton-arm64ec-sdk28):** download 115849017 B (v19 118772954); unpacked 678 MB (v19 978); aarch64-windows 344 MB (v19 644); FileAlignment 760x 0x4000, 19x 0x10000, 1x 0x200
+  (the 19 at 64k are not winegcc-linked, e.g. light.msstyles, security.dll, apisetschema.dll, wmi.dll, mshtml.tlb).
+  versionCode still 19 (bump = release cut).
+- **Open:** device test, merge into `proton_11.0-2`, v20 release = user word.
 
 ## 2026-11-29 — v19 RELEASED (Latest): build-bionic-layers-20261129-v19 (6 layers, 10 files)
 - **Why:** user 2026-11-29 (Elite session): "make a v19 release like v18 style and layout"; Latest = yes; extra device check of the bumped files = no.
