@@ -9,7 +9,9 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
 - **Change:** 317c07bf2d1 = workflow `"versionCode": 20` (profile.json + profile-wine.json) and a v20 description note (arm64ec:
   16 KB DLL blocks, about 300 MB smaller installed, same speed; x86_64: same code as v19). Backup:
   `refs/backup/20261207/proton_11.14.1-DroidDeck-before-v20-versioncode` = 2989bdc1.
-- **Open:** CI rebuild + artifact check (versionCode 20); release = user word ("cut it").
+- **CI:** run 47883145729 GREEN (done by 13:04 EST), headSha 41a17a06 asserted, both arches, release skipped; aarch64 log 0 real errors.
+  Artifacts: arm64ec + x86_64 profile.json versionCode 20 with the matching v20 note; arm64ec 16 KB blocks (760-769 DLLs).
+- **Open:** release = user word ("cut it"); nothing published, no catalog row.
 
 ## 2026-12-07 — 16k file alignment MERGED into `proton_11.14.1-DroidDeck` (fast-forward, parent CI = rebuild, device-proven, not released)
 - **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
