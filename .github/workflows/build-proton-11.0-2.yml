@@ -300,12 +300,19 @@ jobs:
           else
             DESC="$DESC v17: ARM64EC exception fixes: code map covers 47-bit addresses on 39-bit Android kernels + unwind stops at a frame that does not move or an invalid stack pointer (stack overflow at game exit / in JIT code, e.g. Brawlhalla), WMA cutscene audio with mediaconv off, DiRT 3 / DiRT Showdown telemetry fix (error 10038), winex11 offscreen check cache opt-in WINE_OFFSCREEN_CHECK_MS, Sleep(0)/SwitchToThread storm throttle (WINE_SLEEP0_THROTTLE=0 off) + would-block UDP receives without a server round trip (WINE_SOCKET_POLL_FASTPATH=0 off) (GameNative #119), userspace ntsync wait-any with repeated objects (GameNative #128), system call writes into FEX-protected code pages (GameNative #133/#131, Hogwarts Legacy), Battle.net protected-launcher emulator notifications for GameNative FEX gn-7/gn-8 (GameNative #67, ntdll part), Black Ops III ARM64EC start-up crash (DroidDeck-Proton #34). v18: Wayland desktop mode cursor: the program under the pointer sets the cursor (its own shapes, hidden cursor, resize arrows) and a window being dragged or sized keeps it. v19: up to date with DroidDeck-Proton 11.0-14.1: EA app / Epic / GOG Galaxy / Vortex launcher fixes, Epic sign-in keys (ncrypt), desktop icon selection, Windows 10 style desktop as the default, GameNative fixes."
           fi
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            V20_NOTE="v20: same code as v19 for this x86_64 build (the v20 change shrinks the arm64ec build only)."
+          else
+            V20_NOTE="v20: the Windows DLLs are stored in 16 KB blocks instead of 64 KB: about 300 MB smaller once installed, same speed."
+          fi
+          DESC="$DESC $V20_NOTE"
+          DESC_WINE="${DESC_WINE:+$DESC_WINE $V20_NOTE}"
           # Generate Proton profile.json
           cat > $GITHUB_WORKSPACE/profile.json << EOF
           {
             "type": "Proton",
             "versionName": "11.0-2-${ARCH_NAME}",
-            "versionCode": 19,
+            "versionCode": 20,
             "description": "${DESC}",
             "files": [],
             "wine": {
@@ -321,7 +328,7 @@ jobs:
           {
             "type": "Wine",
             "versionName": "11.0-2-${ARCH_NAME}",
-            "versionCode": 19,
+            "versionCode": 20,
             "description": "${DESC}",
             "files": [],
             "wine": {
