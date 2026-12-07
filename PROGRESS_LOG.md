@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-07 — 16k file alignment MERGED into `proton_11.14.1-DroidDeck` (fast-forward, parent CI = rebuild, device-proven, not released)
+- **Why:** user 2026-12-07 ~10:45 EST (FIT session): "merge to each layers main branch and rebuild".
+- **Merged:** `proton_11.14.1-DroidDeck` fast-forwarded d3710d8522d -> this commit (staging/proton_11.14.1-DroidDeck/file-align-16k head c8721d5d8dc + this log entry). Code change vs
+  the parent = tools/winegcc/winegcc.c only (ARM64/ARM64EC default file_align 0x4000, section_align stays 0x10000).
+  Backup: `refs/backup/20261207/proton_11.14.1-DroidDeck-before-file-align-16k` = d3710d8522d.
+- **Proof level:** device-proven on the Pocket FIT 2026-12-07 (AIO 8 APIs + DiRT Showdown A/B vs v19: same fps/startup/RAM).
+- **Open:** parent CI result + artifact check; v20 release cut (versionCode 20, catalog) = user word.
+
 ## 2026-12-06 — 16k file alignment test layer (branch `staging/proton_11.14.1-DroidDeck/file-align-16k`, CI GREEN, DEVICE-PROVEN on the FIT (AIO), not merged)
 - **Why:** user (FIT session, 21:2x EST): Bannerlator Wine layers leaner -> "test layer build it". The v19
   DroidDeck-Proton 11.0-14.1 arm64ec layer unpacks to 985 MB; 788 of 789 aarch64-windows DLLs carry 64k file
