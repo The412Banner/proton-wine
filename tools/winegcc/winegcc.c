@@ -2039,7 +2039,9 @@ int main(int argc, char **argv)
     if (!section_align)
         section_align = (target.cpu == CPU_ARM64 || target.cpu == CPU_ARM64EC) ? "0x10000" : "0x1000";
 
-    if (!file_align) file_align = section_align;
+    /* ARM64 memory layout stays at 64k; 16k file blocks still map directly on 4k and 16k page kernels */
+    if (!file_align)
+        file_align = (target.cpu == CPU_ARM64 || target.cpu == CPU_ARM64EC) ? "0x4000" : section_align;
 
     if (!is_pe && target.cpu != CPU_i386 && target.cpu != CPU_x86_64)
         error( "Non-PE builds are not supported on this platform. You need to use something like '--target=%s-windows'.\n",
