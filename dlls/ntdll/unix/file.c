@@ -3042,18 +3042,25 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  *           find_file_in_dir
  *
  * Find a file in a directory the hard way, by doing a case-insensitive search.
+ * Also matches a Wine reparse point stored with a trailing '?' in the same pass,
+ * preferring any normal file (exact, case-insensitive, or 8.3) over '<name>?'
+ * and an exact-case '<name>?' over a case-insensitive one, setting *is_reparse.
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case )
+                                  BOOLEAN check_case, BOOLEAN *is_reparse )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
-    BOOLEAN is_name_8_dot_3;
+    char reparse_match[MAX_DIR_ENTRY_LEN + 1];
+    BOOLEAN is_name_8_dot_3, reparse_exact;
+    char first_char;
     DIR *dir;
     struct dirent *de;
     struct stat st;
     int fd, ret;
+
+    *is_reparse = FALSE;
 
     /* try a shortcut for this directory */
 
@@ -3064,8 +3071,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
     }
-    if (check_case) goto not_found;  /* we want an exact match */
+    if (check_case)
+    {
+        if (ret > 0 && ret < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos + ret] = '?';
+            unix_name[pos + ret + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;  /* we want an exact match */
+    }
 
+    first_char = (ret > 0 && ret < MAX_DIR_ENTRY_LEN) ? unix_name[pos] : 0;
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
 
@@ -3076,7 +3097,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
-    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name ))
+    {
+        if (ret > 0 && ret < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos - 1] = '/';
+            unix_name[pos] = first_char;
+            unix_name[pos + ret] = '?';
+            unix_name[pos + ret + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;
+    }
 
     /* now look for it through the directory */
 
@@ -3135,15 +3171,28 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         return errno_to_status( errno );
     }
 
+    reparse_match[0] = 0;
+    reparse_exact = FALSE;
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+        size_t d_len = strlen( de->d_name );
+        ret = ntdll_umbstowcs( de->d_name, d_len, buffer, MAX_DIR_ENTRY_LEN );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
             return STATUS_SUCCESS;
+        }
+        if ((!reparse_match[0] || !reparse_exact) && ret == length + 1 && buffer[length] == '?' &&
+            d_len <= MAX_DIR_ENTRY_LEN && !wcsnicmp( buffer, name, length ))
+        {
+            BOOLEAN is_exact = !wcsncmp( buffer, name, length );
+            if (!reparse_match[0] || is_exact)
+            {
+                memcpy( reparse_match, de->d_name, d_len + 1 );
+                reparse_exact = is_exact;
+            }
         }
 
         if (!is_name_8_dot_3) continue;
@@ -3161,6 +3210,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         }
     }
     closedir( dir );
+
+    if (reparse_match[0])
+    {
+        strcpy( unix_name + pos, reparse_match );
+        *is_reparse = TRUE;
+        return STATUS_SUCCESS;
+    }
 
 not_found:
     unix_name[pos - 1] = 0;
@@ -3760,7 +3816,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     while (name_len)
     {
         const WCHAR *end, *next;
-        WCHAR *reparse_name;
+        BOOLEAN is_reparse;
 
         end = name;
         while (end < name + name_len && *end != '\\') end++;
@@ -3778,33 +3834,22 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &is_reparse );
 
         /* try to resolve it as a reparse point */
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+        if (status == STATUS_SUCCESS && is_reparse && (name_len || !open_reparse))
         {
             int reparse_fd;
 
-            memcpy( reparse_name, name, (end - name) * sizeof(WCHAR) );
-            reparse_name[end - name] = '?';
-
-            if (!name_len && open_reparse)
+            if ((reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
+                status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+                                                unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
+                close( reparse_fd );
+                return status;
             }
-            else
-            {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
-                    && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
-                {
-                    status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
-                                                    unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
-                    close( reparse_fd );
-                    free( reparse_name );
-                    return status;
-                }
-            }
-            free( reparse_name );
+            unix_name[pos] = 0;
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
         /* if this is the last element, not finding it is not necessarily fatal */
