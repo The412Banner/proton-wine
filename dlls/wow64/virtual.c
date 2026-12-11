@@ -893,6 +893,19 @@ NTSTATUS WINAPI wow64_NtWow64ReadVirtualMemory64( UINT *args )
 }
 
 
+/* the emulator may have write-protected code it translated from the target pages */
+static NTSTATUS write_virtual_memory( HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *ret_size )
+{
+    BOOL notify = pBTCpuNotifyMemoryWrite && RtlIsCurrentProcess( process );
+    NTSTATUS status;
+
+    if (notify) pBTCpuNotifyMemoryWrite( addr, size, FALSE, 0 );
+    status = NtWriteVirtualMemory( process, addr, buffer, size, ret_size );
+    if (notify) pBTCpuNotifyMemoryWrite( addr, size, TRUE, status );
+    return status;
+}
+
+
 /**********************************************************************
  *           wow64_NtWow64WriteVirtualMemory64
  */
@@ -904,7 +917,7 @@ NTSTATUS WINAPI wow64_NtWow64WriteVirtualMemory64( UINT *args )
     SIZE_T size = get_ulong64( &args );
     SIZE_T *ret_size = get_ptr( &args );
 
-    return NtWriteVirtualMemory( process, addr, buffer, size, ret_size );
+    return write_virtual_memory( process, addr, buffer, size, ret_size );
 }
 
 
@@ -922,7 +935,7 @@ NTSTATUS WINAPI wow64_NtWriteVirtualMemory( UINT *args )
     SIZE_T ret_size;
     NTSTATUS status;
 
-    status = NtWriteVirtualMemory( process, addr, buffer, size, &ret_size );
+    status = write_virtual_memory( process, addr, buffer, size, &ret_size );
     put_size( retlen, ret_size );
     return status;
 }

@@ -52,6 +52,7 @@ C_ASSERT( sizeof(struct xcontext) == 0x670 );
 static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
 static BOOLEAN  (WINAPI *pBTCpu64IsProcessorFeaturePresent)(UINT);
 static void     (WINAPI *pBTCpu64NotifyMemoryDirty)(void*,SIZE_T);
+static void     (WINAPI *pBTCpu64NotifyMemoryWrite)(void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTATUS);
 static void     (WINAPI *pBeginSimulation)(void);
 static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
@@ -241,6 +242,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     GET_PTR( BTCpu64FlushInstructionCache );
     GET_PTR( BTCpu64IsProcessorFeaturePresent );
     GET_PTR( BTCpu64NotifyMemoryDirty );
+    GET_PTR( BTCpu64NotifyMemoryWrite );
     GET_PTR( BTCpu64NotifyReadFile );
     GET_PTR( BeginSimulation );
     GET_PTR( FlushInstructionCacheHeavy );
@@ -647,7 +649,7 @@ DEFINE_SYSCALL(NtWorkerFactoryWorkerReady, (HANDLE handle))
 DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
-DEFINE_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
+DEFINE_WRAPPED_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
 DEFINE_SYSCALL(NtYieldExecution, (void))
 
 NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
@@ -933,6 +935,23 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );
         leave_syscall_callback();
     }
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer, SIZE_T size,
+                                           SIZE_T *bytes_written )
+{
+    NTSTATUS status;
+
+    /* the emulator may have write-protected code it translated from the target pages */
+    if (!pBTCpu64NotifyMemoryWrite || !RtlIsCurrentProcess( process ) || !enter_syscall_callback())
+        return syscall_NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
+
+    /* one callback section, so the thread is not suspended while the emulator holds its locks */
+    pBTCpu64NotifyMemoryWrite( addr, size, FALSE, 0 );
+    status = syscall_NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
+    pBTCpu64NotifyMemoryWrite( addr, size, TRUE, status );
+    leave_syscall_callback();
     return status;
 }
 
