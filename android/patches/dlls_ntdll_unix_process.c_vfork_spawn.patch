@@ -15,21 +15,29 @@ loader_exec() tries them (prepare_wineloader_spawn() in loader.c). The child and
 started with clone(CLONE_VM | CLONE_VFORK) on their own small stacks, as posix_spawn does, so nothing is
 copied or write-protected. They only make raw system calls (setsid, dup3, openat, close, fchdir,
 rt_sigprocmask, execve), so no LD_PRELOAD hook runs in them on the shared address space (Winlator's
-libfakeinput.so hooks close()). All signals are blocked around the clone; the grandchild resets every
-handler that is not SIG_IGN, and SIGPIPE, to SIG_DFL before it restores the thread's mask. The double-fork
-behaviour is kept: the new process is reparented when the intermediate child exits.
+libfakeinput.so hooks close()); the signal handlers are reset with a raw rt_sigaction for the same reason.
+All signals are blocked around the clone; the grandchild resets every handler that is not SIG_IGN, and
+SIGPIPE, to SIG_DFL before it restores the thread's mask. The double-fork behaviour is kept: the new process
+is reparented when the intermediate child exits.
 
 Measured on the same device (ftrace, game start to the main menu): 6 CEF processes, 0.20-0.60 ms per
 spawn including the exec, all of them running and reparented; services, winedevice, explorer and the game
-itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) layer builds the same code
-(HAVE_VFORK_SPAWN: Linux on aarch64, x86_64, arm and i386), not tested there.
+itself also start through it. aarch64 only (HAVE_VFORK_SPAWN): the x86_64 (box64) layers keep fork(), because box64 keeps the signal
+handlers in its own table (shared by a CLONE_VM child) and the x86_64 loader has its own preloader
+fallback (dlls_ntdll_unix_loader.c.x86_64_preloader.patch).
 
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -241,6 +241,22 @@
+@@ -241,6 +241,29 @@
                                    const struct pe_image_info *pe_info, DWORD *info_size );
  extern char *get_alternate_wineloader( WORD machine );
  extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
++
++/* New processes are started without fork() (see spawn_process). aarch64 only for now: on the x86_64
++ * layers box64 keeps the signal handlers in its own table, which a CLONE_VM child would share, and the
++ * x86_64 loader has its own preloader fallback. */
++#if defined(__linux__) && defined(__aarch64__)
++#define HAVE_VFORK_SPAWN
 +
 +/* everything a vfork-style child needs to exec the wine loader, prepared by the parent */
 +struct wineloader_spawn
@@ -46,6 +54,7 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +extern NTSTATUS prepare_wineloader_spawn( struct wineloader_spawn *spawn, char **argv, int socketfd,
 +                                          const struct pe_image_info *pe_info, char *winedebug );
 +extern void free_wineloader_spawn( struct wineloader_spawn *spawn );
++#endif
  extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
                                ANSI_STRING *exp_name, void *version_res, ULONG version_len,
                                USHORT machine, SECTION_IMAGE_INFORMATION *info,
@@ -78,10 +87,12 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
  
  static void preloader_exec( char **argv, WORD machine )
  {
-@@ -627,6 +633,239 @@
+@@ -627,6 +633,221 @@
  }
  
  
++#ifdef HAVE_VFORK_SPAWN
++
 +/* check whether an "NAME=value" environment string has one of the given names */
 +static BOOL env_name_in_list( const char *str, const char * const *names, unsigned int count )
 +{
@@ -106,7 +117,7 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +
 +/* add the exec candidates for one loader: the preloader first, then the loader itself (see preloader_exec) */
 +static BOOL add_loader_candidates( struct wineloader_spawn *spawn, char *loader, char **argv,
-+                                   unsigned int argc, WORD machine )
++                                   unsigned int argc )
 +{
 +    char **args;
 +    unsigned int i;
@@ -123,29 +134,7 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +    for (i = 2; i <= argc; i++) args[i] = argv[i];  /* includes the terminating NULL */
 +
 +#ifdef HAVE_WINE_PRELOADER
-+#if !defined(__arm__) && !defined(__aarch64__)
-+    {
-+        const char *p;
-+
-+        if (machine == IMAGE_FILE_MACHINE_AMD64
-+            && ((p = remove_tail( loader, "x86_64-unix/wine" )) || (p = remove_tail( loader, "i386-unix/wine64" ))))
-+        {
-+            char *loader64 = NULL;
-+
-+            asprintf( &args[0], "%si386-unix/wine64-preloader", p );
-+            asprintf( &loader64, "%si386-unix/wine64", p );
-+            free( (char *)p );
-+            if (loader64)
-+            {
-+                free( loader );
-+                args[1] = loader64;
-+            }
-+        }
-+        else asprintf( &args[0], "%s-preloader", loader );
-+    }
-+#else
-+    asprintf( &args[0], "%s-preloader", loader );
-+#endif
++    asprintf( &args[0], "%s-preloader", loader );  /* preloader_exec() on aarch64 */
 +    if (args[0])
 +    {
 +        spawn->path[spawn->count] = args[0];
@@ -282,8 +271,8 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +    added_count = 0;
 +
 +    /* loader_exec: the alternate loader first, then the default one */
-+    add_loader_candidates( spawn, alternate_wineloader( machine, force_wow64 ), argv, argc, machine );
-+    if (!add_loader_candidates( spawn, strdup( wineloader ), argv, argc, machine )) goto failed;
++    add_loader_candidates( spawn, alternate_wineloader( machine, force_wow64 ), argv, argc );
++    if (!add_loader_candidates( spawn, strdup( wineloader ), argv, argc )) goto failed;
 +
 +    free( debug_name );
 +    return STATUS_SUCCESS;
@@ -314,6 +303,8 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +    memset( spawn, 0, sizeof(*spawn) );
 +}
 +
++#endif  /* HAVE_VFORK_SPAWN */
++
 +
  /***********************************************************************
   *           exec_wineserver
@@ -332,12 +323,11 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
  #ifdef HAVE_SYS_SYSCTL_H
  # include <sys/sysctl.h>
  #endif
-@@ -398,6 +403,112 @@
+@@ -398,6 +403,123 @@
  }
  
  
-+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__) || defined(__arm__) || defined(__i386__))
-+#define HAVE_VFORK_SPAWN
++#ifdef HAVE_VFORK_SPAWN
 +
 +/* The new process is started without fork(): fork() of a large process copies all its page tables
 + * and write-protects every private page, so the parent then takes a copy-on-write fault on the
@@ -360,6 +350,15 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +    ULONG64   sigmask;   /* signal mask of the spawning thread */
 +};
 +
++/* struct sigaction as the arm64 kernel's rt_sigaction takes it */
++struct spawn_kernel_sigaction
++{
++    void         *handler;
++    unsigned long flags;
++    void         *restorer;
++    ULONG64       mask;
++};
++
 +static void spawn_dup2( int src, int dst )
 +{
 +    syscall( __NR_dup3, src, dst, 0 );
@@ -369,21 +368,24 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
 +{
 +    const struct spawn_args *args = arg;
 +    int stdin_fd = args->stdin_fd, stdout_fd = args->stdout_fd;
-+    struct sigaction sa;
++    struct spawn_kernel_sigaction sa;
 +    unsigned int i;
 +    int sig;
 +
 +    /* the signal handlers are not shared (no CLONE_SIGHAND): reset ours before unblocking signals,
-+     * and SIGPIPE to the default like exec_wineloader does */
++     * and SIGPIPE to the default like exec_wineloader does. Raw rt_sigaction, so that no sigaction()
++     * wrapper or hook runs on the shared address space. */
 +    for (sig = 1; sig < 65; sig++)
 +    {
 +        if (sig == SIGKILL || sig == SIGSTOP) continue;
-+        if (sigaction( sig, NULL, &sa )) continue;
-+        if (sa.sa_handler == SIG_IGN && sig != SIGPIPE) continue;
-+        if (sa.sa_handler == SIG_DFL && !(sa.sa_flags & SA_SIGINFO)) continue;
-+        memset( &sa, 0, sizeof(sa) );
-+        sa.sa_handler = SIG_DFL;
-+        sigaction( sig, &sa, NULL );
++        if (syscall( __NR_rt_sigaction, sig, NULL, &sa, sizeof(sa.mask) )) continue;
++        if (sa.handler == (void *)SIG_IGN && sig != SIGPIPE) continue;
++        if (sa.handler == (void *)SIG_DFL && !(sa.flags & SA_SIGINFO)) continue;
++        sa.handler = (void *)SIG_DFL;
++        sa.flags = 0;
++        sa.restorer = NULL;
++        sa.mask = 0;
++        syscall( __NR_rt_sigaction, sig, &sa, NULL, sizeof(sa.mask) );
 +    }
 +
 +    if (args->new_session)
@@ -445,7 +447,7 @@ itself also start through it. Device-tested on arm64ec only; the x86_64 (box64) 
  /***********************************************************************
   *           spawn_process
   */
-@@ -417,6 +528,59 @@
+@@ -417,6 +539,59 @@
          isatty(1) && is_unix_console_handle( params->hStdOutput ))
          stdout_fd = 1;
  
