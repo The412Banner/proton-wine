@@ -237,6 +237,22 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
                                   const struct pe_image_info *pe_info, DWORD *info_size );
 extern char *get_alternate_wineloader( WORD machine );
 extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
+
+/* everything a vfork-style child needs to exec the wine loader, prepared by the parent */
+struct wineloader_spawn
+{
+    char         *path[4];      /* exec candidates in the order loader_exec tries them */
+    char        **argv[4];
+    unsigned int  count;
+    char        **envp;
+    char        **arrays[2];    /* owned argv arrays */
+    unsigned int  array_count;
+    char         *strings[10];  /* owned environment strings */
+    unsigned int  string_count;
+};
+extern NTSTATUS prepare_wineloader_spawn( struct wineloader_spawn *spawn, char **argv, int socketfd,
+                                          const struct pe_image_info *pe_info, char *winedebug );
+extern void free_wineloader_spawn( struct wineloader_spawn *spawn );
 extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
                               ANSI_STRING *exp_name, void *version_res, ULONG version_len,
                               USHORT machine, SECTION_IMAGE_INFORMATION *info,

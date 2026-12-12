@@ -456,10 +456,8 @@ static void init_paths(void)
 /***********************************************************************
  *           get_alternate_wineloader
  */
-char *get_alternate_wineloader( WORD machine )
+static char *alternate_wineloader( WORD machine, BOOL force_wow64 )
 {
-    const char *arch;
-    BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
     char *ret = NULL;
 
     if (is_win64)
@@ -479,6 +477,14 @@ char *get_alternate_wineloader( WORD machine )
         asprintf( &ret, "%s/loader/wine", alt_build_dir );
 
     return ret;
+}
+
+char *get_alternate_wineloader( WORD machine )
+{
+    const char *arch;
+    BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
+
+    return alternate_wineloader( machine, force_wow64 );
 }
 
 
@@ -602,6 +608,239 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
     putenv( socket_env );
 
     return loader_exec( argv, machine );
+}
+
+
+/* check whether an "NAME=value" environment string has one of the given names */
+static BOOL env_name_in_list( const char *str, const char * const *names, unsigned int count )
+{
+    unsigned int i;
+    size_t len;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!names[i]) continue;
+        len = strlen( names[i] );
+        if (!strncmp( str, names[i], len ) && str[len] == '=') return TRUE;
+    }
+    return FALSE;
+}
+
+static char *env_string( const char *name, const char *value )
+{
+    char *ret;
+    if (asprintf( &ret, "%s=%s", name, value ) == -1) return NULL;
+    return ret;
+}
+
+/* add the exec candidates for one loader: the preloader first, then the loader itself (see preloader_exec) */
+static BOOL add_loader_candidates( struct wineloader_spawn *spawn, char *loader, char **argv,
+                                   unsigned int argc, WORD machine )
+{
+    char **args;
+    unsigned int i;
+
+    if (!loader) return FALSE;
+    if (!(args = malloc( (argc + 1) * sizeof(*args) )))
+    {
+        free( loader );
+        return FALSE;
+    }
+    spawn->arrays[spawn->array_count++] = args;
+    args[0] = NULL;
+    args[1] = loader;
+    for (i = 2; i <= argc; i++) args[i] = argv[i];  /* includes the terminating NULL */
+
+#ifdef HAVE_WINE_PRELOADER
+#if !defined(__arm__) && !defined(__aarch64__)
+    {
+        const char *p;
+
+        if (machine == IMAGE_FILE_MACHINE_AMD64
+            && ((p = remove_tail( loader, "x86_64-unix/wine" )) || (p = remove_tail( loader, "i386-unix/wine64" ))))
+        {
+            char *loader64 = NULL;
+
+            asprintf( &args[0], "%si386-unix/wine64-preloader", p );
+            asprintf( &loader64, "%si386-unix/wine64", p );
+            free( (char *)p );
+            if (loader64)
+            {
+                free( loader );
+                args[1] = loader64;
+            }
+        }
+        else asprintf( &args[0], "%s-preloader", loader );
+    }
+#else
+    asprintf( &args[0], "%s-preloader", loader );
+#endif
+    if (args[0])
+    {
+        spawn->path[spawn->count] = args[0];
+        spawn->argv[spawn->count++] = args;
+    }
+#endif
+    spawn->path[spawn->count] = args[1];
+    spawn->argv[spawn->count++] = args + 1;
+    return TRUE;
+}
+
+/***********************************************************************
+ *           prepare_wineloader_spawn
+ *
+ * Do in the parent everything that exec_wineloader does in a forked child, so that the child only
+ * has to call execve(). The child may then share the address space with the parent (vfork-style),
+ * which avoids copying the page tables of a large process and the copy-on-write faults that follow.
+ * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
+ */
+NTSTATUS prepare_wineloader_spawn( struct wineloader_spawn *spawn, char **argv, int socketfd,
+                                   const struct pe_image_info *pe_info, char *winedebug )
+{
+    WORD machine = pe_info->machine;
+    ULONGLONG res_start = pe_info->base;
+    ULONGLONG res_end = pe_info->base + pe_info->map_size;
+    const char *ld_preload = getenv( "LD_PRELOAD" );
+    char socket_env[64], preloader_reserve[64];
+    const char *removed[10], *arch;
+    char *added[10], *debug_name = NULL;
+    BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
+    unsigned int i, env_count, removed_count = 0, added_count = 0, argc;
+    char **envp;
+
+    memset( spawn, 0, sizeof(*spawn) );
+    for (argc = 0; argv[argc + 2]; argc++) ;
+    argc += 2;
+
+    if (pe_info->wine_fakedll) res_start = res_end = 0;
+    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+        machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+
+    /* spawn_process: putenv( winedebug ) */
+    if (winedebug)
+    {
+        char *eq = strchr( winedebug, '=' );
+        if (eq)
+        {
+            if (!(debug_name = strndup( winedebug, eq - winedebug ))) goto failed;
+            removed[removed_count++] = debug_name;
+            if (!(added[added_count++] = strdup( winedebug ))) goto failed;
+        }
+    }
+
+    /* exec_wineloader: unsetenv( "WINE_LD_PRELOAD" ) */
+    removed[removed_count++] = "WINE_LD_PRELOAD";
+
+    /* HACK: Unset LD_PRELOAD before executing explorer.exe to disable buggy gameoverlayrenderer.so */
+    if (ld_preload && argv[2] && !strcmp( argv[2], "C:\\windows\\system32\\explorer.exe" ) &&
+        argv[3] && !strcmp( argv[3], "/desktop" ))
+    {
+        static char const gorso[] = "gameoverlayrenderer.so";
+        static int gorso_len = sizeof(gorso) - 1;
+        int len = strlen( ld_preload );
+        char *next, *tmp, *env = malloc( sizeof("LD_PRELOAD=") + len );
+
+        if (!env) goto failed;
+        removed[removed_count++] = "EXPLORER_LD_PRELOAD";
+        if (!(added[added_count++] = env_string( "EXPLORER_LD_PRELOAD", ld_preload )))
+        {
+            free( env );
+            goto failed;
+        }
+        strcpy( env, "LD_PRELOAD=" );
+        strcat( env, ld_preload );
+
+        tmp = env + 11;
+        do
+        {
+            if (!(next = strchr( tmp, ':' ))) next = tmp + strlen( tmp );
+            if (next - tmp >= gorso_len && strncmp( next - gorso_len, gorso, gorso_len ) == 0)
+            {
+                if (*next) memmove( tmp, next + 1, strlen(next) );
+                else *tmp = 0;
+                next = tmp;
+            }
+            else tmp = next + 1;
+        }
+        while (*next);
+
+        removed[removed_count++] = "LD_PRELOAD";
+        added[added_count++] = env;
+        ld_preload = NULL;
+    }
+
+    if (ld_preload && !(added[added_count++] = env_string( "WINE_LD_PRELOAD", ld_preload ))) goto failed;
+
+    /* HACK: NCSOFT PURPLE's VMProtect-packed purple-agent.exe fails its loader check
+     * ("Initialization Error 1") in old-style WoW64, but runs in new WoW64 mode. */
+    if (machine == IMAGE_FILE_MACHINE_I386 && is_machine_64bit( native_machine ) && argv[2])
+    {
+        const char *name = argv[2], *p;
+
+        for (p = argv[2]; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+        if (!strcasecmp( name, "purple-agent.exe" ))
+        {
+            removed[removed_count++] = "WINEARCH";
+            if (!(added[added_count++] = strdup( "WINEARCH=wow64" ))) goto failed;
+            force_wow64 = TRUE;
+        }
+    }
+
+    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd );
+    snprintf( preloader_reserve, sizeof(preloader_reserve), "WINEPRELOADRESERVE=%x%08x-%x%08x",
+             (UINT)(res_start >> 32), (UINT)res_start, (UINT)(res_end >> 32), (UINT)res_end );
+    removed[removed_count++] = "WINEPRELOADRESERVE";
+    if (!(added[added_count++] = strdup( preloader_reserve ))) goto failed;
+    removed[removed_count++] = "WINESERVERSOCKET";
+    if (!(added[added_count++] = strdup( socket_env ))) goto failed;
+    /* loader_exec: putenv( "WINELOADERNOEXEC=1" ) */
+    removed[removed_count++] = "WINELOADERNOEXEC";
+    if (!(added[added_count++] = strdup( "WINELOADERNOEXEC=1" ))) goto failed;
+
+    for (env_count = 0; environ[env_count]; env_count++) ;
+    if (!(envp = malloc( (env_count + added_count + 1) * sizeof(*envp) ))) goto failed;
+    spawn->envp = envp;
+    for (i = 0; i < env_count; i++)
+        if (!env_name_in_list( environ[i], removed, removed_count )) *envp++ = environ[i];
+    for (i = 0; i < added_count; i++)
+    {
+        *envp++ = added[i];
+        spawn->strings[spawn->string_count++] = added[i];
+    }
+    *envp = NULL;
+    added_count = 0;
+
+    /* loader_exec: the alternate loader first, then the default one */
+    add_loader_candidates( spawn, alternate_wineloader( machine, force_wow64 ), argv, argc, machine );
+    if (!add_loader_candidates( spawn, strdup( wineloader ), argv, argc, machine )) goto failed;
+
+    free( debug_name );
+    return STATUS_SUCCESS;
+
+failed:
+    for (i = 0; i < added_count; i++) free( added[i] );
+    free( debug_name );
+    free_wineloader_spawn( spawn );
+    return STATUS_NO_MEMORY;
+}
+
+
+/***********************************************************************
+ *           free_wineloader_spawn
+ */
+void free_wineloader_spawn( struct wineloader_spawn *spawn )
+{
+    unsigned int i;
+
+    for (i = 0; i < spawn->array_count; i++)
+    {
+        free( spawn->arrays[i][0] );  /* preloader path */
+        free( spawn->arrays[i][1] );  /* loader path */
+        free( spawn->arrays[i] );
+    }
+    for (i = 0; i < spawn->string_count; i++) free( spawn->strings[i] );
+    free( spawn->envp );
+    memset( spawn, 0, sizeof(*spawn) );
 }
 
 

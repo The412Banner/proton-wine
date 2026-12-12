@@ -40,6 +40,11 @@
 #endif
 #include <sys/types.h>
 #include <sys/wait.h>
+#ifdef __linux__
+# include <sched.h>
+# include <sys/mman.h>
+# include <sys/syscall.h>
+#endif
 #ifdef HAVE_SYS_SYSCTL_H
 # include <sys/sysctl.h>
 #endif
@@ -398,6 +403,112 @@ static BOOL is_unix_console_handle( HANDLE handle )
 }
 
 
+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__) || defined(__arm__) || defined(__i386__))
+#define HAVE_VFORK_SPAWN
+
+/* The new process is started without fork(): fork() of a large process copies all its page tables
+ * and write-protects every private page, so the parent then takes a copy-on-write fault on the
+ * first write to each page. Instead the child and the grandchild share the address space with the
+ * parent (CLONE_VM | CLONE_VFORK, as posix_spawn does), and everything that needs memory
+ * allocation or changes the environment is done in the parent beforehand. The children only make
+ * raw system calls, so LD_PRELOAD hooks of close() and friends do not run in them either.
+ */
+
+#define SPAWN_STACK_SIZE 0x10000
+
+struct spawn_args
+{
+    const struct wineloader_spawn *loader;
+    int       new_session;
+    int       stdin_fd;
+    int       stdout_fd;
+    int       unixdir;
+    char     *grandchild_stack;
+    ULONG64   sigmask;   /* signal mask of the spawning thread */
+};
+
+static void spawn_dup2( int src, int dst )
+{
+    syscall( __NR_dup3, src, dst, 0 );
+}
+
+static int spawn_grandchild( void *arg )
+{
+    const struct spawn_args *args = arg;
+    int stdin_fd = args->stdin_fd, stdout_fd = args->stdout_fd;
+    struct sigaction sa;
+    unsigned int i;
+    int sig;
+
+    /* the signal handlers are not shared (no CLONE_SIGHAND): reset ours before unblocking signals,
+     * and SIGPIPE to the default like exec_wineloader does */
+    for (sig = 1; sig < 65; sig++)
+    {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        if (sigaction( sig, NULL, &sa )) continue;
+        if (sa.sa_handler == SIG_IGN && sig != SIGPIPE) continue;
+        if (sa.sa_handler == SIG_DFL && !(sa.sa_flags & SA_SIGINFO)) continue;
+        memset( &sa, 0, sizeof(sa) );
+        sa.sa_handler = SIG_DFL;
+        sigaction( sig, &sa, NULL );
+    }
+
+    if (args->new_session)
+    {
+        int fd;
+
+        syscall( __NR_setsid );
+        /* set_stdio_fd( -1, -1 ) */
+        fd = syscall( __NR_openat, AT_FDCWD, "/dev/null", O_RDWR );
+        if (fd != 0) spawn_dup2( fd, 0 );
+        if (fd != 1) spawn_dup2( fd, 1 );
+        if (fd != -1) syscall( __NR_close, fd );
+    }
+    else
+    {
+        /* set_stdio_fd( stdin_fd, stdout_fd ) */
+        int fd = -1, in = stdin_fd, out = stdout_fd;
+
+        if (in == -1 || out == -1)
+        {
+            fd = syscall( __NR_openat, AT_FDCWD, "/dev/null", O_RDWR );
+            if (in == -1) in = fd;
+            if (out == -1) out = fd;
+        }
+        if (in != 0) spawn_dup2( in, 0 );
+        if (out != 1) spawn_dup2( out, 1 );
+        if (fd != -1) syscall( __NR_close, fd );
+    }
+
+    if (stdin_fd != -1 && stdin_fd != 0) syscall( __NR_close, stdin_fd );
+    if (stdout_fd != -1 && stdout_fd != 1) syscall( __NR_close, stdout_fd );
+
+    if (args->unixdir != -1)
+    {
+        syscall( __NR_fchdir, args->unixdir );
+        syscall( __NR_close, args->unixdir );
+    }
+
+    syscall( __NR_rt_sigprocmask, SIG_SETMASK, &args->sigmask, NULL, sizeof(args->sigmask) );
+
+    for (i = 0; i < args->loader->count; i++)
+        syscall( __NR_execve, args->loader->path[i], args->loader->argv[i], args->loader->envp );
+    return 1;
+}
+
+static int spawn_child( void *arg )
+{
+    const struct spawn_args *args = arg;
+
+    /* the grandchild is reparented when we exit, so nobody has to wait for it */
+    if (clone( spawn_grandchild, args->grandchild_stack + SPAWN_STACK_SIZE,
+               CLONE_VM | CLONE_VFORK | SIGCHLD, (void *)args ) == -1) return 1;
+    return 0;
+}
+
+#endif  /* __linux__ */
+
+
 /***********************************************************************
  *           spawn_process
  */
@@ -416,6 +527,59 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     if (wine_server_handle_to_fd( params->hStdOutput, FILE_WRITE_DATA, &stdout_fd, NULL ) &&
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
+
+#ifdef HAVE_VFORK_SPAWN
+    {
+        struct wineloader_spawn loader;
+        struct spawn_args args;
+        ULONG64 all_signals = ~(ULONG64)0;
+        char *stacks;
+
+        if (!(argv = build_argv( &params->CommandLine, 2 ))) status = STATUS_NO_MEMORY;
+        else status = prepare_wineloader_spawn( &loader, argv, socketfd, pe_info, winedebug );
+
+        if (!status)
+        {
+            stacks = mmap( NULL, 2 * SPAWN_STACK_SIZE, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0 );
+            if (stacks == MAP_FAILED) status = STATUS_NO_MEMORY;
+            else
+            {
+                args.loader = &loader;
+                args.new_session = ((peb->ProcessParameters &&
+                                     params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
+                                    params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+                                    params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
+                                    params->ConsoleHandle == NULL);
+                args.stdin_fd = stdin_fd;
+                args.stdout_fd = stdout_fd;
+                args.unixdir = unixdir;
+                args.grandchild_stack = stacks + SPAWN_STACK_SIZE;
+
+                /* none of our signal handlers may run in the children on the shared address space */
+                syscall( __NR_rt_sigprocmask, SIG_SETMASK, &all_signals, &args.sigmask, sizeof(all_signals) );
+                pid = clone( spawn_child, stacks + SPAWN_STACK_SIZE, CLONE_VM | CLONE_VFORK | SIGCHLD, &args );
+                syscall( __NR_rt_sigprocmask, SIG_SETMASK, &args.sigmask, NULL, sizeof(args.sigmask) );
+
+                if (pid != -1)
+                {
+                    /* reap child */
+                    pid_t wret;
+                    do {
+                        wret = waitpid(pid, NULL, 0);
+                    } while (wret < 0 && errno == EINTR);
+                }
+                else status = STATUS_NO_MEMORY;
+                munmap( stacks, 2 * SPAWN_STACK_SIZE );
+            }
+            free_wineloader_spawn( &loader );
+        }
+        free( argv );
+        if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+        if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+        return status;
+    }
+#endif
 
     if (!(pid = fork()))  /* child */
     {
