@@ -611,6 +611,8 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
 }
 
 
+#ifdef HAVE_VFORK_SPAWN
+
 /* check whether an "NAME=value" environment string has one of the given names */
 static BOOL env_name_in_list( const char *str, const char * const *names, unsigned int count )
 {
@@ -635,7 +637,7 @@ static char *env_string( const char *name, const char *value )
 
 /* add the exec candidates for one loader: the preloader first, then the loader itself (see preloader_exec) */
 static BOOL add_loader_candidates( struct wineloader_spawn *spawn, char *loader, char **argv,
-                                   unsigned int argc, WORD machine )
+                                   unsigned int argc )
 {
     char **args;
     unsigned int i;
@@ -652,29 +654,7 @@ static BOOL add_loader_candidates( struct wineloader_spawn *spawn, char *loader,
     for (i = 2; i <= argc; i++) args[i] = argv[i];  /* includes the terminating NULL */
 
 #ifdef HAVE_WINE_PRELOADER
-#if !defined(__arm__) && !defined(__aarch64__)
-    {
-        const char *p;
-
-        if (machine == IMAGE_FILE_MACHINE_AMD64
-            && ((p = remove_tail( loader, "x86_64-unix/wine" )) || (p = remove_tail( loader, "i386-unix/wine64" ))))
-        {
-            char *loader64 = NULL;
-
-            asprintf( &args[0], "%si386-unix/wine64-preloader", p );
-            asprintf( &loader64, "%si386-unix/wine64", p );
-            free( (char *)p );
-            if (loader64)
-            {
-                free( loader );
-                args[1] = loader64;
-            }
-        }
-        else asprintf( &args[0], "%s-preloader", loader );
-    }
-#else
-    asprintf( &args[0], "%s-preloader", loader );
-#endif
+    asprintf( &args[0], "%s-preloader", loader );  /* preloader_exec() on aarch64 */
     if (args[0])
     {
         spawn->path[spawn->count] = args[0];
@@ -811,8 +791,8 @@ NTSTATUS prepare_wineloader_spawn( struct wineloader_spawn *spawn, char **argv, 
     added_count = 0;
 
     /* loader_exec: the alternate loader first, then the default one */
-    add_loader_candidates( spawn, alternate_wineloader( machine, force_wow64 ), argv, argc, machine );
-    if (!add_loader_candidates( spawn, strdup( wineloader ), argv, argc, machine )) goto failed;
+    add_loader_candidates( spawn, alternate_wineloader( machine, force_wow64 ), argv, argc );
+    if (!add_loader_candidates( spawn, strdup( wineloader ), argv, argc )) goto failed;
 
     free( debug_name );
     return STATUS_SUCCESS;
@@ -842,6 +822,8 @@ void free_wineloader_spawn( struct wineloader_spawn *spawn )
     free( spawn->envp );
     memset( spawn, 0, sizeof(*spawn) );
 }
+
+#endif  /* HAVE_VFORK_SPAWN */
 
 
 /***********************************************************************

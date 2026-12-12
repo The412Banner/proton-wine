@@ -238,6 +238,12 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
 extern char *get_alternate_wineloader( WORD machine );
 extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
 
+/* New processes are started without fork() (see spawn_process). aarch64 only for now: on the x86_64
+ * layers box64 keeps the signal handlers in its own table, which a CLONE_VM child would share, and the
+ * x86_64 loader has its own preloader fallback. */
+#if defined(__linux__) && defined(__aarch64__)
+#define HAVE_VFORK_SPAWN
+
 /* everything a vfork-style child needs to exec the wine loader, prepared by the parent */
 struct wineloader_spawn
 {
@@ -253,6 +259,7 @@ struct wineloader_spawn
 extern NTSTATUS prepare_wineloader_spawn( struct wineloader_spawn *spawn, char **argv, int socketfd,
                                           const struct pe_image_info *pe_info, char *winedebug );
 extern void free_wineloader_spawn( struct wineloader_spawn *spawn );
+#endif
 extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
                               ANSI_STRING *exp_name, void *version_res, ULONG version_len,
                               USHORT machine, SECTION_IMAGE_INFORMATION *info,

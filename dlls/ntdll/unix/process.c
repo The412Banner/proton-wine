@@ -403,8 +403,7 @@ static BOOL is_unix_console_handle( HANDLE handle )
 }
 
 
-#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__) || defined(__arm__) || defined(__i386__))
-#define HAVE_VFORK_SPAWN
+#ifdef HAVE_VFORK_SPAWN
 
 /* The new process is started without fork(): fork() of a large process copies all its page tables
  * and write-protects every private page, so the parent then takes a copy-on-write fault on the
@@ -427,6 +426,15 @@ struct spawn_args
     ULONG64   sigmask;   /* signal mask of the spawning thread */
 };
 
+/* struct sigaction as the arm64 kernel's rt_sigaction takes it */
+struct spawn_kernel_sigaction
+{
+    void         *handler;
+    unsigned long flags;
+    void         *restorer;
+    ULONG64       mask;
+};
+
 static void spawn_dup2( int src, int dst )
 {
     syscall( __NR_dup3, src, dst, 0 );
@@ -436,21 +444,24 @@ static int spawn_grandchild( void *arg )
 {
     const struct spawn_args *args = arg;
     int stdin_fd = args->stdin_fd, stdout_fd = args->stdout_fd;
-    struct sigaction sa;
+    struct spawn_kernel_sigaction sa;
     unsigned int i;
     int sig;
 
     /* the signal handlers are not shared (no CLONE_SIGHAND): reset ours before unblocking signals,
-     * and SIGPIPE to the default like exec_wineloader does */
+     * and SIGPIPE to the default like exec_wineloader does. Raw rt_sigaction, so that no sigaction()
+     * wrapper or hook runs on the shared address space. */
     for (sig = 1; sig < 65; sig++)
     {
         if (sig == SIGKILL || sig == SIGSTOP) continue;
-        if (sigaction( sig, NULL, &sa )) continue;
-        if (sa.sa_handler == SIG_IGN && sig != SIGPIPE) continue;
-        if (sa.sa_handler == SIG_DFL && !(sa.sa_flags & SA_SIGINFO)) continue;
-        memset( &sa, 0, sizeof(sa) );
-        sa.sa_handler = SIG_DFL;
-        sigaction( sig, &sa, NULL );
+        if (syscall( __NR_rt_sigaction, sig, NULL, &sa, sizeof(sa.mask) )) continue;
+        if (sa.handler == (void *)SIG_IGN && sig != SIGPIPE) continue;
+        if (sa.handler == (void *)SIG_DFL && !(sa.flags & SA_SIGINFO)) continue;
+        sa.handler = (void *)SIG_DFL;
+        sa.flags = 0;
+        sa.restorer = NULL;
+        sa.mask = 0;
+        syscall( __NR_rt_sigaction, sig, &sa, NULL, sizeof(sa.mask) );
     }
 
     if (args->new_session)
