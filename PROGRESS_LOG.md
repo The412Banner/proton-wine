@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-12 — v20 release cut (`proton_11.14.1-DroidDeck`, CI running, not released)
+- **Why:** user 2026-12-12 ~20:00 EST (Odin session): "do it" (Proton 10 layers rebuilt as v20 too) + "v20 release using the same style and layout as previous v19 v18 v17 releases". Proton 10 left at v19 would sit under "Older" in Bannerlator's list (LayerList.kt:175-179 on BL main 4bacb3f2).
+- **Built:** release-cut commit `007ddea0`: the v20 description (V20_NOTE) now also names the bcrypt zero IV fix (was missing; the x86_64 note said "same code as v19", wrong since 667f31eb-style bcrypt fix is in both arches). versionCode was already 20.
+- **Backup:** `refs/backup/20261212/proton_11.14.1-DroidDeck-before-v20`.
+- **CI:** run 49047975996 (headSha `007ddea0`), result pending.
+- **Device test:** pending (AYN Odin 3 Portal).
+- **Open / next:** CI green + logs -> Odin smoke test -> v20 release (v19 layout) + winlator-contents mirror + catalog rows.
+
 ## 2026-12-07 — bcrypt zero IV fix (`proton_11.14.1-DroidDeck`, parent CI GREEN, DEVICE-PROVEN on the FIT (test program), not released)
 - **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
   `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. +bcrypt trace: AES key from a SHA1 hash,
