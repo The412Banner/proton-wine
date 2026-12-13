@@ -2,6 +2,14 @@
 
 Newest entry first. The full proton-wine log is PROGRESS_LOG.md on proton_11.0-2.
 
+## 2026-12-12 — v20 release cut (`proton_10.34-GE`, CI running, not released)
+- **Why:** user 2026-12-12 ~20:00 EST (Odin session): "do it" (Proton 10 layers rebuilt as v20 too) + "v20 release using the same style and layout as previous v19 v18 v17 releases". Proton 10 left at v19 would sit under "Older" in Bannerlator's list (LayerList.kt:175-179 on BL main 4bacb3f2).
+- **Built:** bcrypt zero IV fix cherry-picked from proton_11.14.1-DroidDeck 667f31eb (dlls/bcrypt/gnutls.c, applied unchanged; Wine 10 has the same init_cipher_handle code) + release-cut commit `a30d39aa` (workflow versionCode 19 -> 20 in both profiles, description gets a v20 note). No 16 KB change: Wine 10 already links its DLLs at 4 KB.
+- **Backup:** `refs/backup/20261212/proton_10.34-GE-before-v20`.
+- **CI:** run 49047969515 (headSha `a30d39aa`), result pending.
+- **Device test:** pending (AYN Odin 3 Portal).
+- **Open / next:** CI green + logs -> Odin smoke test -> v20 release (v19 layout) + winlator-contents mirror + catalog rows.
+
 ## 2026-11-29 — v19 SQUASH-MERGED into `proton_10.34-GE` (device-tested on the Pocket FIT Elite, parent CI green, NOT released)
 - **Why:** user 2026-11-29 ~12:00 EST (Elite session): "squash and merge all 6 into their parents".
 - **Merged:** c98f829a = squash of `staging/proton_10.34-GE/v19` (6 commits, head f6497e17); tree identical to the tested head (checked before push).
