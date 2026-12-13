@@ -2,6 +2,12 @@
 
 Newest entry at the top.
 
+## 2026-12-12 — v20 RELEASED (`proton_11.0-3`, Latest, CI green, not device-tested)
+- **Why:** user 2026-12-12 ~20:20 EST: "just build and release them like usual, add to bannerlator catalog" (device tests skipped by the user; the Odin test run was stopped before any result and cleaned up).
+- **CI:** run 49047973435 GREEN (headSha `62da60c8`); logs read: verify-layer PASS, versionCode=20, 0 errors, 0 patch failures.
+- **Release:** proton-wine `build-bionic-layers-20261212-v20` (Latest, tag -> b28e8f77 = proton_11.0-2 cut commit, 10 files attached from the 6 CI runs by tmp/release-v20 run 49050743189, versionCode 20 checked inside each). Delivery copies: winlator-contents `bionic-layers-20261212-v20` (sha256 == build release); catalog rows v19 -> v20 in winlator-contents main 960712c.
+- **Open:** in-app update v19 -> v20 not tested; tmp/release-v20 branch left (delete = user word).
+
 ## 2026-12-12 — v20 release cut (`proton_11.0-3`, CI running, not released)
 - **Why:** user 2026-12-12 ~20:00 EST (Odin session): "do it" (Proton 10 layers rebuilt as v20 too) + "v20 release using the same style and layout as previous v19 v18 v17 releases". Proton 10 left at v19 would sit under "Older" in Bannerlator's list (LayerList.kt:175-179 on BL main 4bacb3f2).
 - **Built:** release-cut commit `62da60c8`: the v20 description (V20_NOTE) now also names the bcrypt zero IV fix (was missing; the x86_64 note said "same code as v19", wrong since 667f31eb-style bcrypt fix is in both arches). versionCode was already 20.
