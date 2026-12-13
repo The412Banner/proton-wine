@@ -323,9 +323,9 @@ jobs:
           fi
 
           if [ "${{ matrix.arch }}" == "x86_64" ]; then
-            V20_NOTE="v20: same code as v19 for this x86_64 build (the v20 change shrinks the arm64ec build only)."
+            V20_NOTE="v20: save files that are decrypted without an IV load again (bcrypt zero IV; A Plague Tale: Requiem crashed on every save load). The 16 KB DLL change is arm64ec only."
           else
-            V20_NOTE="v20: the Windows DLLs are stored in 16 KB blocks instead of 64 KB: about 300 MB smaller once installed, same speed."
+            V20_NOTE="v20: the Windows DLLs are stored in 16 KB blocks instead of 64 KB: about 300 MB smaller once installed, same speed. Save files that are decrypted without an IV load again (bcrypt zero IV; A Plague Tale: Requiem crashed on every save load)."
           fi
           DESC="$DESC $V20_NOTE"
           DESC_WINE="${DESC_WINE:+$DESC_WINE $V20_NOTE}"
