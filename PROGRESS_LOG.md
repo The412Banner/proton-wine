@@ -2,6 +2,14 @@
 
 Newest entry at the top.
 
+## 2026-12-12 — v20 release cut (`proton_11.0-2`, CI running, not released)
+- **Why:** user 2026-12-12 ~20:00 EST (Odin session): "do it" (Proton 10 layers rebuilt as v20 too) + "v20 release using the same style and layout as previous v19 v18 v17 releases". Proton 10 left at v19 would sit under "Older" in Bannerlator's list (LayerList.kt:175-179 on BL main 4bacb3f2).
+- **Built:** release-cut commit `b28e8f77`: the v20 description (V20_NOTE) now also names the bcrypt zero IV fix (was missing; the x86_64 note said "same code as v19", wrong since 667f31eb-style bcrypt fix is in both arches). versionCode was already 20.
+- **Backup:** `refs/backup/20261212/proton_11.0-2-before-v20`.
+- **CI:** run 49047971322 (headSha `b28e8f77`), result pending.
+- **Device test:** pending (AYN Odin 3 Portal).
+- **Open / next:** CI green + logs -> Odin smoke test -> v20 release (v19 layout) + winlator-contents mirror + catalog rows.
+
 ## 2026-12-07 — bcrypt zero IV fix (`proton_11.0-2`, parent CI GREEN, not device-tested, not released)
 - **Why:** A Plague Tale: Requiem (BannerHub report from Aizen, S25 Ultra) dies on every save load in Bannerlator:
   `cbc.c:72: nettle_cbc_decrypt ... assertion "!(length % block_size)" failed`. The Bannerlator imagefs GnuTLS 3.8.9 is a
