@@ -610,6 +610,10 @@ do
       'loader/wine.inf.in|regfile\shell\open\command,,2,"regedit.exe ""%1"""|wine.inf .reg association without a system32 path (CachyOS 269aa2a2699, upstream 8b5e0701)'
       'loader/wine.inf.in|HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86,"Version",2,"14.51.36247.00"|VC runtime x86 key (Valve 2f1d5923 copy error fixed)'
       'loader/wine.inf.in|HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\arm64,"Version",2,"14.51.36247.00"|VC runtime arm64 key (Valve 2f1d5923 copy error fixed)'
+      # CachyOS ARM futex spin lock series (optional commit group, last on the branch)
+      "dlls/ntdll/sync.c|static struct futex_queue futex_queues[1024];|1024 futex queues (CachyOS f7683f61afd)"
+      "dlls/ntdll/sync.c|if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))|adaptive futex spin lock with acquire/release barriers (CachyOS 905ceeb129e, 99ae2945067)"
+      'dlls/ntdll/sync.c|__asm__ __volatile__( "isb" : : : "memory" );|ARM isb yield in the futex spin lock (CachyOS 3e1657b6ff1)'
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
