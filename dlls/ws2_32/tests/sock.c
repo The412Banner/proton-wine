@@ -163,6 +163,7 @@ static HANDLE     server_ready;
 static HANDLE     client_ready[MAX_CLIENTS];
 static int        client_id;
 static GUID       WSARecvMsg_GUID = WSAID_WSARECVMSG;
+static GUID       WSASendMsg_GUID = WSAID_WSASENDMSG;
 
 /**************** General utility functions ***************/
 
@@ -2911,6 +2912,7 @@ static void test_ipv4_cmsg(void)
     ok(state == 1, "expected 1, got %lu\n", state);
     rc = send(client, payload, sizeof(payload), 0);
     ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
+    memset(control, 0xcc, sizeof(control));
     rc = pWSARecvMsg(server, &msg, &count, NULL, NULL);
     ok(!rc, "WSARecvMsg failed, error %u\n", WSAGetLastError());
     ok(count == sizeof(payload), "expected length %Iu, got %lu\n", sizeof(payload), count);
@@ -2922,6 +2924,23 @@ static void test_ipv4_cmsg(void)
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
     rc = setsockopt(server, IPPROTO_IP, IP_RECVTOS, (const char *)&off, sizeof(off));
     ok(!rc, "failed to clear IP_RECVTOS, error %u\n", WSAGetLastError());
+
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "got error %u\n", WSAGetLastError());
+    rc = send(client, payload, sizeof(payload), 0);
+    ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
+    memset(control, 0xcc, sizeof(control));
+    rc = pWSARecvMsg(server, &msg, &count, NULL, NULL);
+    ok(!rc, "WSARecvMsg failed, error %u\n", WSAGetLastError());
+    ok(count == sizeof(payload), "expected length %Iu, got %lu\n", sizeof(payload), count);
+    ok(header->cmsg_level == IPPROTO_IP, "expected IPPROTO_IP, got %i\n", header->cmsg_level);
+    ok(header->cmsg_type == IP_ECN,
+       "expected IP_ECN, got %i\n", header->cmsg_type);
+    ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
+       "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
+    ok(*int_data == 0, "expected 0, got %i\n", *int_data);
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&off, sizeof(on));
+    ok(!rc, "got error %u\n", WSAGetLastError());
 
     closesocket(server);
     closesocket(client);
@@ -3022,6 +3041,7 @@ static void test_ipv6_cmsg(void)
     ok(state == 1, "expected 1, got %lu\n", state);
     rc = send(client, payload, sizeof(payload), 0);
     ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
+    memset(control, 0xcc, sizeof(control));
     rc = pWSARecvMsg(server, &msg, &count, NULL, NULL);
     ok(!rc, "WSARecvMsg failed, error %u\n", WSAGetLastError());
     ok(count == sizeof(payload), "expected length %Iu, got %lu\n", sizeof(payload), count);
@@ -3032,6 +3052,23 @@ static void test_ipv6_cmsg(void)
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
     rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (const char *)&off, sizeof(off));
     ok(!rc, "failed to clear IPV6_RECVTCLASS, error %u\n", WSAGetLastError());
+
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "got error %u\n", WSAGetLastError());
+    rc = send(client, payload, sizeof(payload), 0);
+    ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
+    memset(control, 0xcc, sizeof(control));
+    rc = pWSARecvMsg(server, &msg, &count, NULL, NULL);
+    ok(!rc, "WSARecvMsg failed, error %u\n", WSAGetLastError());
+    ok(count == sizeof(payload), "expected length %Iu, got %lu\n", sizeof(payload), count);
+    ok(header->cmsg_level == IPPROTO_IPV6, "expected IPPROTO_IPV6, got %i\n", header->cmsg_level);
+    ok(header->cmsg_type == IPV6_ECN, "expected IPV6_ECN, got %i\n", header->cmsg_type);
+    ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
+       "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
+    ok(*int_data == 0, "expected 0, got %i\n", *int_data);
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (const char *)&off, sizeof(off));
+    ok(!rc, "got error %u\n", WSAGetLastError());
+
 
 cleanup:
     closesocket(server);
@@ -5870,6 +5907,109 @@ static void test_fionbio(void)
     closesocket(s);
 }
 
+static void multicast_roundtrip(struct in_addr interface)
+{
+    static const char multicast_group[] = "239.255.250.250";
+    SOCKET receiver, sender = INVALID_SOCKET;
+    struct sockaddr_in addr;
+    struct ip_mreq mreq;
+    char buffer[256];
+    int ret, len;
+
+    receiver = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ok(receiver != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    ret = bind(receiver, (struct sockaddr *)&addr, sizeof(addr));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    len = sizeof(addr);
+    ret = getsockname(receiver, (struct sockaddr *)&addr, &len);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr.s_addr = inet_addr(multicast_group);
+    mreq.imr_interface = interface;
+    ret = setsockopt(receiver, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq) + 8);
+    ok(!ret, "got error %u.\n", WSAGetLastError());
+    if (ret) goto done;
+
+    sender = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ok(sender != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+    WSASetLastError(0xdeadbeef);
+    ret = setsockopt(sender, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&interface, sizeof(interface) + 8);
+    ok(!ret, "got error %u.\n", WSAGetLastError());
+    if (ret) goto done;
+
+    len = sizeof(buffer);
+    memset(buffer, 0xcc, sizeof(buffer));
+    ret = getsockopt(sender, IPPROTO_IP, IP_MULTICAST_IF, buffer, &len);
+    ok(!ret, "got error %u.\n", WSAGetLastError());
+    ok(len == 4, "got %d.\n", len);
+
+    todo_wine_if(!*(BYTE *)&interface)
+    ok(*(int *)buffer == interface.s_addr, "got %#x, expected %#lx.\n",  *(int *)buffer, interface.s_addr);
+
+    addr.sin_addr.s_addr = inet_addr(multicast_group);
+    ret = sendto(sender, "multicast", 10, 0, (struct sockaddr *)&addr, sizeof(addr));
+    ok(ret == 10, "got error %u.\n", WSAGetLastError());
+
+    memset(buffer, 0, sizeof(buffer));
+    ret = recv(receiver, buffer, sizeof(buffer), 0);
+    ok(ret == 10, "got %d, error %u\n", ret, WSAGetLastError());
+    ok(!strcmp(buffer, "multicast"), "got %s\n", debugstr_an(buffer, ret));
+
+    ret = setsockopt(receiver, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&mreq, sizeof(mreq) + 8);
+    ok(!ret, "got %d, error %u\n", ret, WSAGetLastError());
+
+done:
+    closesocket(sender);
+    closesocket(receiver);
+}
+
+static void test_multicast_interface_index(void)
+{
+    IP_ADAPTER_ADDRESSES *adapters, *adapter;
+    struct in_addr if_addr, if_index;
+    BOOL found = FALSE;
+    ULONG size = 0;
+    int ret;
+
+    ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                               NULL, NULL, &size);
+    if (ret != ERROR_BUFFER_OVERFLOW)
+    {
+        skip("No network adapter found.\n");
+        return;
+    }
+    adapters = malloc(size);
+    ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                               NULL, adapters, &size);
+    ok(!ret, "got error %d\n", ret);
+
+    for (adapter = adapters; adapter && !ret && !found; adapter = adapter->Next)
+    {
+        if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter->OperStatus != IfOperStatusUp
+            || !adapter->IfIndex || !adapter->FirstUnicastAddress || (adapter->Flags & IP_ADAPTER_NO_MULTICAST))
+            continue;
+
+        if_addr = ((struct sockaddr_in *)adapter->FirstUnicastAddress->Address.lpSockaddr)->sin_addr;
+        winetest_push_context("interface addr %s", inet_ntoa(if_addr));
+        multicast_roundtrip(if_addr);
+        winetest_pop_context();
+
+        /* The interface can be given as an index encoded as 0.0.0.<index> (in network byte order). */
+        if_index.s_addr = htonl(adapter->IfIndex);
+        winetest_push_context("interface index %lu", adapter->IfIndex);
+        multicast_roundtrip(if_index);
+        winetest_pop_context();
+        found = TRUE;
+    }
+    if (!found) skip("No multicast capable network adapter found.\n");
+
+    free(adapters);
+}
+
 static void test_keepalive_vals(void)
 {
     OVERLAPPED overlapped = {0}, *overlapped_ptr;
@@ -7468,24 +7608,20 @@ static void test_ipv6only(void)
     v4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     ok(v4 != INVALID_SOCKET, "Could not create IPv4 socket (LastError: %d)\n", WSAGetLastError());
 
-todo_wine {
     enabled = 2;
     ret = getsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, &len);
     ok(!ret, "getsockopt(IPV6_V6ONLY) failed (LastError: %d)\n", WSAGetLastError());
     ok(enabled == 1, "expected 1, got %d\n", enabled);
-}
 
     enabled = 0;
     len = sizeof(enabled);
     ret = setsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, len);
     ok(!ret, "setsockopt(IPV6_V6ONLY) failed (LastError: %d)\n", WSAGetLastError());
 
-todo_wine {
     enabled = 2;
     ret = getsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, &len);
     ok(!ret, "getsockopt(IPV6_V6ONLY) failed (LastError: %d)\n", WSAGetLastError());
-    ok(!enabled, "expected 0, got %d\n", enabled);
-}
+    todo_wine ok(!enabled, "expected 0, got %d\n", enabled);
 
     enabled = 1;
     len = sizeof(enabled);
@@ -7496,24 +7632,20 @@ todo_wine {
     ret = bind(v4, (struct sockaddr*)&sin4, sizeof(sin4));
     ok(!ret, "Could not bind IPv4 address (LastError: %d)\n", WSAGetLastError());
 
-todo_wine {
     enabled = 2;
     ret = getsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, &len);
     ok(!ret, "getsockopt(IPV6_V6ONLY) failed (LastError: %d)\n", WSAGetLastError());
     ok(enabled == 1, "expected 1, got %d\n", enabled);
-}
 
     enabled = 0;
     len = sizeof(enabled);
     ret = setsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, len);
     ok(ret, "setsockopt(IPV6_V6ONLY) succeeded (LastError: %d)\n", WSAGetLastError());
 
-todo_wine {
     enabled = 0;
     ret = getsockopt(v4, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&enabled, &len);
     ok(!ret, "getsockopt(IPV6_V6ONLY) failed (LastError: %d)\n", WSAGetLastError());
     ok(enabled == 1, "expected 1, got %d\n", enabled);
-}
 
     enabled = 1;
     len = sizeof(enabled);
@@ -7584,7 +7716,6 @@ static void test_WSASendMsg(void)
 {
     SOCKET sock, dst;
     struct sockaddr_in sendaddr, sockaddr;
-    GUID WSASendMsg_GUID = WSAID_WSASENDMSG;
     LPFN_WSASENDMSG pWSASendMsg = NULL;
     char teststr[12] = "hello world", buffer[32];
     WSABUF iovec[2];
@@ -7763,6 +7894,304 @@ todo_wine {
     todo_wine
     ok(err == WSAEINVAL, "expected 10014, got %ld instead\n", err);
     closesocket(sock);
+}
+
+static void test_WSASendMsg_control(void)
+{
+    LPFN_WSASENDMSG pWSASendMsg = NULL;
+    LPFN_WSARECVMSG pWSARecvMsg = NULL;
+    struct sockaddr_in6 localhost6;
+    struct sockaddr_in sendaddr;
+    char data_buffer[32768];
+    char control_buffer[1024], recv_control_buffer[1024];
+    WSABUF iovec = { .buf = data_buffer };
+    SOCKET sock, server;
+    WSAMSG msg =
+    {
+        .name = (struct sockaddr *)&sendaddr,
+        .namelen = sizeof(sendaddr),
+        .lpBuffers = &iovec,
+        .dwBufferCount = 1,
+    };
+    WSAMSG recvmsg =
+    {
+        .lpBuffers = &iovec,
+        .dwBufferCount = 1,
+        .Control = { .buf = recv_control_buffer, .len = sizeof(recv_control_buffer) },
+    };
+    int ret, value, control_len, size;
+    DWORD err, sent;
+    WSACMSGHDR *cmsg;
+    int *data;
+
+    sock = socket( AF_INET, SOCK_DGRAM, 0 );
+    ok( sock != INVALID_SOCKET, "got error %u.\n", WSAGetLastError() );
+
+    WSAIoctl( sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &WSASendMsg_GUID, sizeof(WSASendMsg_GUID),
+              &pWSASendMsg, sizeof(pWSASendMsg), &err, NULL, NULL );
+    if (!pWSASendMsg)
+    {
+        closesocket( sock );
+        win_skip( "WSASendMsg is unsupported, skipping tests.\n" );
+        return;
+    }
+    WSAIoctl( sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &WSARecvMsg_GUID, sizeof(WSARecvMsg_GUID),
+              &pWSARecvMsg, sizeof(pWSARecvMsg), &err, NULL, NULL );
+    ok( !!pWSARecvMsg, "got NULL.\n" );
+
+    sendaddr.sin_family = AF_INET;
+    sendaddr.sin_port = htons( 139 );
+    /* localhost doesn't have MTU limit and is not suitable for this test. */
+    sendaddr.sin_addr.s_addr = inet_addr( "8.8.8.8" );
+
+    iovec.len = 4096;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    value = 1;
+    ret = setsockopt( sock, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&value, sizeof(value) );
+    ok(!ret, "got error %u.\n", WSAGetLastError() );
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEMSGSIZE, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    memset( control_buffer, 0xcc, sizeof(control_buffer) );
+    msg.Control.buf = control_buffer;
+    msg.Control.len = sizeof(control_buffer);
+    control_len = 0;
+
+    cmsg = WSA_CMSG_FIRSTHDR(&msg);
+    ok(!!cmsg, "got NULL.\n");
+    cmsg->cmsg_level = IPPROTO_UDP;
+    cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+    *(DWORD *)WSA_CMSG_DATA(cmsg) = 1200;
+    control_len += WSA_CMSG_ALIGN(WSA_CMSG_LEN(sizeof(DWORD)));
+
+    msg.Control.len = control_len - 4;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    msg.Control.len = control_len + 8;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    if (sizeof(void *) == 4)
+    {
+        ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+        msg.Control.len = control_len;
+        ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    }
+    if (ret && WSAGetLastError() == WSAEINVAL)
+    {
+        /* Before Win10 2009 */
+        win_skip( "UDP_SEND_MSG_SIZE is not supported, skipping tests.\n" );
+        closesocket( sock );
+        return;
+    }
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    msg.Control.len = 0;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEFAULT, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    msg.Control.buf = NULL;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEMSGSIZE, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    value = 0xdeadbeef;
+    size = sizeof(value) - 1;
+    ret = getsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, &size );
+    ok( ret && WSAGetLastError() == WSAEFAULT, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+    ok( value == 0xdeadbeef, "got %#x.\n", value );
+
+    value = 0xdeadbeef;
+    size = sizeof(value) + 1;
+    ret = getsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, &size );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ok( size == sizeof(value), "got %d.\n", size );
+    ok( !value, "got %#x.\n", value );
+
+    value = 0xdeadbeef;
+    size = sizeof(value);
+    ret = getsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, &size );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ok( !value, "got %d.\n", value );
+
+    value = 1200;
+
+    ret = setsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, sizeof(value) - 1 );
+    ok( ret && WSAGetLastError() == WSAEFAULT, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+    ret = setsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, sizeof(value) * 2 );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    ret = setsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, sizeof(value) );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    value = 0xdeadbeef;
+    size = sizeof(value);
+    ret = getsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, &size );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ok( value == 1200, "got %d.\n", value );
+
+    value = 0;
+    ret = setsockopt( sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, sizeof(value) );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEMSGSIZE, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    sendaddr.sin_family = AF_INET;
+    sendaddr.sin_port = 0;
+    sendaddr.sin_addr.s_addr = inet_addr( "127.0.0.1" );
+
+    server = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
+    ok(server != INVALID_SOCKET, "got error %u.\n", WSAGetLastError() );
+
+    ret = bind( server, (SOCKADDR *)&sendaddr, sizeof(sendaddr) );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    memset(&sendaddr, 0, sizeof(sendaddr));
+    size = sizeof(sendaddr);
+    ret = getsockname( server, (struct sockaddr *)&sendaddr, &size );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ok( sendaddr.sin_port, "got 0.\n");
+
+    value = 1;
+    ret = setsockopt( server, IPPROTO_IP, IP_RECVECN, (const char *)&value, sizeof(value) );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    iovec.buf = data_buffer;
+    iovec.len = sizeof(data_buffer);
+    recvmsg.Control.buf = recv_control_buffer;
+    recvmsg.Control.len = sizeof(recv_control_buffer);
+    ret = pWSARecvMsg(server, &recvmsg, &sent, NULL, NULL);
+    ok(!ret, "got error %u.\n", WSAGetLastError() );
+    cmsg = WSA_CMSG_FIRSTHDR(&recvmsg);
+    ok(!!cmsg, "got NULL.\n");
+    data = (int *)(cmsg + 1);
+    ok(cmsg->cmsg_level == IPPROTO_IP, "got %d.\n", cmsg->cmsg_level);
+    ok(cmsg->cmsg_type == IP_ECN, "got %d.\n", cmsg->cmsg_type);
+    ok(cmsg->cmsg_len == sizeof(*cmsg) + sizeof(int), "got %Iu.\n", cmsg->cmsg_len);
+    ok(*data == 0, "got %d\n", *data);
+
+    iovec.buf = data_buffer;
+    iovec.len = sizeof(data_buffer);
+    memset( control_buffer, 0, sizeof(control_buffer) );
+    msg.Control.buf = control_buffer;
+    msg.Control.len = sizeof(control_buffer);
+    cmsg = WSA_CMSG_FIRSTHDR(&msg);
+    ok(!!cmsg, "got NULL.\n");
+
+    control_len = 0;
+    cmsg->cmsg_level = IPPROTO_UDP;
+    cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+    *(DWORD *)WSA_CMSG_DATA(cmsg) = 1200;
+    control_len += WSA_CMSG_ALIGN(cmsg->cmsg_len);
+
+    cmsg = WSA_CMSG_NXTHDR(&msg, cmsg);
+    ok(!!cmsg, "got NULL.\n");
+    cmsg->cmsg_level = IPPROTO_IP;
+    cmsg->cmsg_type = IP_ECN;
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(int));
+    *(int *)WSA_CMSG_DATA(cmsg) = 3;
+    control_len += WSA_CMSG_ALIGN(WSA_CMSG_LEN(sizeof(int)));
+
+    msg.Control.len = control_len;
+
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    *(int *)WSA_CMSG_DATA(cmsg) = 4;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    *(int *)WSA_CMSG_DATA(cmsg) = 2;
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    ret = pWSARecvMsg(server, &recvmsg, &sent, NULL, NULL);
+    ok(!ret, "got error %u.\n", WSAGetLastError() );
+    cmsg = WSA_CMSG_FIRSTHDR(&recvmsg);
+    ok(!!cmsg, "got NULL.\n");
+    data = (int *)(cmsg + 1);
+    ok(cmsg->cmsg_level == IPPROTO_IP, "got %d.\n", cmsg->cmsg_level);
+    ok(cmsg->cmsg_type == IP_ECN, "got %d.\n", cmsg->cmsg_type);
+    ok(cmsg->cmsg_len == sizeof(*cmsg) + sizeof(int), "got %Iu.\n", cmsg->cmsg_len);
+    ok(*data == 2, "got %d\n", *data);
+
+    closesocket( server );
+    closesocket( sock );
+
+    sock = socket( AF_INET6, SOCK_DGRAM, IPPROTO_UDP );
+    ok( sock != INVALID_SOCKET, "got error %u.\n", WSAGetLastError() );
+    server = socket( AF_INET6, SOCK_DGRAM, IPPROTO_UDP );
+    ok(server != INVALID_SOCKET, "got error %u.\n", WSAGetLastError() );
+
+    value = 1;
+    ret = setsockopt( server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&value, sizeof(value) );
+    ok(!ret, "got error %u.\n", WSAGetLastError() );
+
+    localhost6.sin6_family = AF_INET6;
+    localhost6.sin6_port = 0;
+    inet_pton( AF_INET6, "::1", &localhost6.sin6_addr );
+
+    ret = bind( server, (SOCKADDR *)&localhost6, sizeof(localhost6) );
+    ok( ret != SOCKET_ERROR || WSAGetLastError() == WSAEADDRNOTAVAIL, "bind failed, error %u.\n", WSAGetLastError() );
+    if (WSAGetLastError() == WSAEADDRNOTAVAIL)
+    {
+        skip( "IPv6 not supported, skipping test\n" );
+        closesocket( server );
+        closesocket( sock );
+        return;
+    }
+
+    size = sizeof(localhost6);
+    ret = getsockname( server, (struct sockaddr *)&localhost6, &size );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+    ok( localhost6.sin6_port, "got 0.\n");
+
+    msg.name = (struct sockaddr *)&localhost6;
+    msg.namelen = sizeof(localhost6);
+
+    iovec.buf = data_buffer;
+    iovec.len = sizeof(data_buffer);
+    memset( control_buffer, 0, sizeof(control_buffer) );
+    msg.Control.buf = control_buffer;
+    msg.Control.len = sizeof(control_buffer);
+    cmsg = WSA_CMSG_FIRSTHDR(&msg);
+    ok(!!cmsg, "got NULL.\n");
+
+    control_len = 0;
+
+    cmsg->cmsg_level = IPPROTO_IPV6;
+    cmsg->cmsg_type = IPV6_ECN;
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(int));
+    *(int *)WSA_CMSG_DATA(cmsg) = 2;
+    control_len += WSA_CMSG_ALIGN(WSA_CMSG_LEN(sizeof(int)));
+
+    msg.Control.len = control_len;
+
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( !ret, "got error %u.\n", WSAGetLastError() );
+
+    memset( recv_control_buffer, 0xcc, sizeof(recv_control_buffer) );
+    recvmsg.Control.buf = recv_control_buffer;
+    recvmsg.Control.len = sizeof(recv_control_buffer);
+    ret = pWSARecvMsg(server, &recvmsg, &sent, NULL, NULL);
+    ok(!ret, "got error %u.\n", WSAGetLastError() );
+    cmsg = WSA_CMSG_FIRSTHDR(&recvmsg);
+    ok(!!cmsg, "got NULL.\n");
+    data = (int *)(cmsg + 1);
+    ok(cmsg->cmsg_level == IPPROTO_IPV6, "got %d.\n", cmsg->cmsg_level);
+    ok(cmsg->cmsg_type == IPV6_ECN, "got %d.\n", cmsg->cmsg_type);
+    ok(cmsg->cmsg_len == sizeof(*cmsg) + sizeof(int), "got %Iu.\n", cmsg->cmsg_len);
+    ok(*data == 2, "got %d\n", *data);
+
+    closesocket( server );
+    closesocket( sock );
 }
 
 static void test_WSASendTo(void)
@@ -13687,7 +14116,7 @@ static void test_sockopt_validity(void)
         { IP_RECVRTHDR,               WSAEINVAL,       0,          TRUE },
         { IP_RECVTOS,                 WSAEINVAL                         },
         { IP_ORIGINAL_ARRIVAL_IF,     WSAEINVAL,       0,          TRUE },
-        { IP_ECN,                     WSAEINVAL,       0,          TRUE },
+        { IP_RECVECN,                 WSAEINVAL,       0,               },
         { IP_PKTINFO_EX,              WSAEINVAL,       0,          TRUE },
         { IP_WFP_REDIRECT_RECORDS,    WSAEINVAL,       0,          TRUE },
         { IP_WFP_REDIRECT_CONTEXT,    WSAEINVAL,       0,          TRUE },
@@ -13722,7 +14151,7 @@ static void test_sockopt_validity(void)
         { IP_RECVRTHDR,               0,               0,          TRUE },
         { IP_RECVTOS                                                    },
         { IP_ORIGINAL_ARRIVAL_IF,     0,               0,          TRUE },
-        { IP_ECN,                     0,               0,          TRUE },
+        { IP_RECVECN,                 0,               0,               },
         { IP_PKTINFO_EX,              0,               0,          TRUE },
         { IP_WFP_REDIRECT_RECORDS,    0,               0,          TRUE },
         { IP_WFP_REDIRECT_CONTEXT,    0,               0,          TRUE },
@@ -13757,7 +14186,7 @@ static void test_sockopt_validity(void)
         { IP_RECVRTHDR,               0,               0,          TRUE },
         { IP_RECVTOS                                                    },
         { IP_ORIGINAL_ARRIVAL_IF,     0,               0,          TRUE },
-        { IP_ECN,                     0,               0,          TRUE },
+        { IP_RECVECN,                 0,               0,          TRUE },
         { IP_PKTINFO_EX,              0,               0,          TRUE },
         { IP_WFP_REDIRECT_RECORDS,    0,               0,          TRUE },
         { IP_WFP_REDIRECT_CONTEXT,    0,               0,          TRUE },
@@ -13792,7 +14221,7 @@ static void test_sockopt_validity(void)
         { IPV6_RECVRTHDR,             WSAEINVAL,       0,          TRUE },
         { IPV6_RECVTCLASS,            WSAEINVAL                         },
         { IP_ORIGINAL_ARRIVAL_IF,     WSAEINVAL,       0,          TRUE },
-        { IPV6_ECN,                   WSAEINVAL,       0,          TRUE },
+        { IPV6_RECVECN,               WSAEINVAL,       0,               },
         { IPV6_PKTINFO_EX,            WSAEINVAL,       0,          TRUE },
         { IPV6_WFP_REDIRECT_RECORDS,  WSAEINVAL,       0,          TRUE },
         { IPV6_WFP_REDIRECT_CONTEXT,  WSAEINVAL,       0,          TRUE },
@@ -13827,7 +14256,7 @@ static void test_sockopt_validity(void)
         { IPV6_RECVRTHDR,             0,               0,          TRUE },
         { IPV6_RECVTCLASS                                               },
         { IP_ORIGINAL_ARRIVAL_IF,     0,               0,          TRUE },
-        { IPV6_ECN,                   0,               0,          TRUE },
+        { IPV6_RECVECN,               0,               0,               },
         { IPV6_PKTINFO_EX,            0,               0,          TRUE },
         { IPV6_WFP_REDIRECT_RECORDS,  0,               0,          TRUE },
         { IPV6_WFP_REDIRECT_CONTEXT,  0,               0,          TRUE },
@@ -13862,7 +14291,7 @@ static void test_sockopt_validity(void)
         { IPV6_RECVRTHDR,             0,               0,          TRUE },
         { IPV6_RECVTCLASS                                               },
         { IP_ORIGINAL_ARRIVAL_IF,     0,               0,          TRUE },
-        { IPV6_ECN,                   0,               0,          TRUE },
+        { IPV6_RECVECN,                   0,               0,           },
         { IPV6_PKTINFO_EX,            0,               0,          TRUE },
         { IPV6_WFP_REDIRECT_RECORDS,  0,               0,          TRUE },
         { IPV6_WFP_REDIRECT_CONTEXT,  0,               0,          TRUE },
@@ -14985,6 +15414,7 @@ START_TEST( sock )
     test_backlog_query();
     test_get_interface_list();
     test_keepalive_vals();
+    test_multicast_interface_index();
     test_sioRoutingInterfaceQuery();
     test_sioAddressListChange();
     test_base_handle();
@@ -14993,6 +15423,7 @@ START_TEST( sock )
     test_unsupported_ioctls();
 
     test_WSASendMsg();
+    test_WSASendMsg_control();
     test_WSASendTo();
     test_WSARecv();
     test_WSAPoll();

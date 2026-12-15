@@ -291,6 +291,12 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
 #define IOCTL_AFD_WINE_SET_TCP_KEEPCNT                  WINE_AFD_IOC(302)
 #define IOCTL_AFD_WINE_GET_TCP_KEEPINTVL                WINE_AFD_IOC(303)
 #define IOCTL_AFD_WINE_SET_TCP_KEEPINTVL                WINE_AFD_IOC(304)
+#define IOCTL_AFD_WINE_GET_UDP_SEND_MSG_SIZE            WINE_AFD_IOC(305)
+#define IOCTL_AFD_WINE_SET_UDP_SEND_MSG_SIZE            WINE_AFD_IOC(306)
+#define IOCTL_AFD_WINE_GET_IP_RECVECN                   WINE_AFD_IOC(307)
+#define IOCTL_AFD_WINE_SET_IP_RECVECN                   WINE_AFD_IOC(308)
+#define IOCTL_AFD_WINE_GET_IPV6_RECVECN                 WINE_AFD_IOC(309)
+#define IOCTL_AFD_WINE_SET_IPV6_RECVECN                 WINE_AFD_IOC(310)
 
 struct afd_iovec
 {
@@ -335,6 +341,7 @@ C_ASSERT( sizeof(struct afd_recvmsg_params) == 48 );
 
 struct afd_sendmsg_params
 {
+    ULONGLONG control_ptr; /* WSABUF */
     ULONGLONG addr_ptr; /* const struct WS(sockaddr) */
     unsigned int addr_len;
     unsigned int ws_flags;
@@ -342,7 +349,7 @@ struct afd_sendmsg_params
     unsigned int count;
     ULONGLONG buffers_ptr; /* const WSABUF[] */
 };
-C_ASSERT( sizeof(struct afd_sendmsg_params) == 32 );
+C_ASSERT( sizeof(struct afd_sendmsg_params) == 40 );
 
 struct afd_transmit_params
 {

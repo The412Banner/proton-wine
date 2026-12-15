@@ -42,6 +42,9 @@
 #ifdef HAVE_NETINET_TCP_H
 # include <netinet/tcp.h>
 #endif
+#ifdef HAVE_NETINET_UDP_H
+# include <netinet/udp.h>
+#endif
 
 #ifdef HAVE_NETIPX_IPX_H
 # include <netipx/ipx.h>
@@ -118,12 +121,19 @@ struct async_recv_ioctl
     int unix_flags;
     unsigned int count;
     BOOL icmp_over_dgram;
+    unsigned int ctrlrecv_options;
     struct iovec iov[1];
 };
 
 struct async_send_ioctl
 {
     struct async_fileio io;
+    struct
+    {
+        unsigned int len;
+        char buf[512];
+    }
+    control;
     const struct WS_sockaddr *addr;
     int addr_len;
     int unix_flags;
@@ -372,7 +382,7 @@ static int sockaddr_from_unix( const union unix_sockaddr *uaddr, struct WS_socka
     }
 }
 
-static WSACMSGHDR *fill_control_message( int level, int type, WSACMSGHDR *current, ULONG *maxsize, void *data, int len )
+static WSACMSGHDR *fill_win_control_message( int level, int type, WSACMSGHDR *current, ULONG *maxsize, void *data, int len )
 {
     ULONG msgsize = sizeof(WSACMSGHDR) + WSA_CMSG_ALIGN(len);
     char *ptr = (char *) current + sizeof(WSACMSGHDR);
@@ -387,7 +397,7 @@ static WSACMSGHDR *fill_control_message( int level, int type, WSACMSGHDR *curren
     return (WSACMSGHDR *)(ptr + WSA_CMSG_ALIGN(len));
 }
 
-static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
+static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, unsigned int ctrlrecv_options)
 {
     WSACMSGHDR *cmsg_win = (WSACMSGHDR *)control->buf, *ptr;
     ULONG ctlsize = control->len;
@@ -409,8 +419,8 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 
                         memcpy( &data_win.ipi_addr, &data_unix->ipi_addr.s_addr, 4 ); /* 4 bytes = 32 address bits */
                         data_win.ipi_ifindex = data_unix->ipi_ifindex;
-                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
-                                                    (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
+                                                       (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -422,8 +432,8 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 
                         memcpy( &data_win.ipi_addr, &addr_unix->s_addr, 4 ); /* 4 bytes = 32 address bits */
                         data_win.ipi_ifindex = 0; /* FIXME */
-                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
-                                                    (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
+                                                        (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -433,9 +443,19 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
                     case IP_TOS:
                     {
                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
-                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
-                                                    &tos, sizeof(INT) );
-                        if (!ptr) goto error;
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_TOS)
+                        {
+                            ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
+                                                            &tos, sizeof(INT) );
+                            if (!ptr) goto error;
+                        }
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
+                        {
+                            tos &= 3;
+                            ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_ECN, ptr, &ctlsize,
+                                                            &tos, sizeof(INT) );
+                            if (!ptr) goto error;
+                        }
                         break;
                     }
 #endif /* IP_TOS */
@@ -443,8 +463,8 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 #if defined(IP_TTL)
                     case IP_TTL:
                     {
-                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
-                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
+                                                        CMSG_DATA(cmsg_unix), sizeof(INT) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -462,8 +482,8 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 #if defined(IPV6_HOPLIMIT)
                     case IPV6_HOPLIMIT:
                     {
-                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_HOPLIMIT, ptr, &ctlsize,
-                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_HOPLIMIT, ptr, &ctlsize,
+                                                        CMSG_DATA(cmsg_unix), sizeof(INT) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -477,8 +497,8 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 
                         memcpy(&data_win.ipi6_addr, &data_unix->ipi6_addr.s6_addr, 16);
                         data_win.ipi6_ifindex = data_unix->ipi6_ifindex;
-                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_PKTINFO, ptr, &ctlsize,
-                                                    (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_PKTINFO, ptr, &ctlsize,
+                                                       (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -487,9 +507,20 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 #if defined(IPV6_TCLASS)
                     case IPV6_TCLASS:
                     {
-                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_TCLASS, ptr, &ctlsize,
-                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
-                        if (!ptr) goto error;
+                        INT tclass = *(unsigned char *)CMSG_DATA(cmsg_unix);
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_TCLASS)
+                        {
+                            ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_TCLASS, ptr, &ctlsize,
+                                                            &tclass, sizeof(INT) );
+                            if (!ptr) goto error;
+                        }
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
+                        {
+                            tclass &= 3;
+                            ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_ECN, ptr, &ctlsize,
+                                                            &tclass, sizeof(INT) );
+                            if (!ptr) goto error;
+                        }
                         break;
                     }
 #endif /* IPV6_TCLASS */
@@ -512,6 +543,88 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 error:
     control->len = 0;
     return 0;
+}
+
+static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, struct cmsghdr **cmsg, int win_level,
+                                             int win_type, ULONG *maxsize, void *data, int len )
+{
+    struct cmsghdr *current = *cmsg;
+    ULONG msgsize;
+
+    TRACE( "message level %d, type %d.\n", win_level, win_type );
+
+#if defined(UDP_SEGMENT)
+    if (win_level == WS_IPPROTO_UDP && win_type == WS_UDP_SEND_MSG_SIZE)
+    {
+        DWORD seg_size;
+
+        if (len != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
+        if ((seg_size = *(DWORD *)data) >= 65536) return STATUS_INVALID_PARAMETER;
+        msgsize = CMSG_SPACE(sizeof(uint16_t));
+        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
+        current->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+        current->cmsg_level = IPPROTO_UDP;
+        current->cmsg_type = UDP_SEGMENT;
+        *(uint16_t *)(CMSG_DATA(current)) = seg_size;
+    }
+    else
+#endif
+#if defined(IP_TOS)
+    if (win_level == WS_IPPROTO_IP && win_type == WS_IP_ECN)
+    {
+        socklen_t len;
+        int ecn, tos;
+
+        len = sizeof(tos);
+        if (getsockopt( sock_fd, IPPROTO_IP, IP_TOS, &tos, &len ))
+        {
+            ERR( "getsockopt: %s\n", strerror( errno ) );
+            tos = 0;
+        }
+        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
+        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
+        msgsize = CMSG_SPACE(sizeof(int));
+        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
+        current->cmsg_len = CMSG_LEN(sizeof(int));
+        current->cmsg_level = IPPROTO_IP;
+        current->cmsg_type = IP_TOS;
+        *(int *)(CMSG_DATA(current)) = (tos & ~3) | ecn;
+    }
+    else
+#endif
+#if defined(IPV6_TCLASS)
+    if (win_level == WS_IPPROTO_IPV6 && win_type == WS_IPV6_ECN)
+    {
+        socklen_t len;
+        int ecn, tclass;
+
+        len = sizeof(tclass);
+        if (getsockopt( sock_fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, &len ))
+        {
+            ERR( "getsockopt: %s\n", strerror( errno ) );
+            tclass = 0;
+        }
+        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
+        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
+        msgsize = CMSG_SPACE(sizeof(int));
+        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
+        current->cmsg_len = CMSG_LEN(sizeof(int));
+        current->cmsg_level = IPPROTO_IPV6;
+        current->cmsg_type = IPV6_TCLASS;
+        *(int *)(CMSG_DATA(current)) = (tclass & ~3) | ecn;
+    }
+    else
+#endif
+    {
+        WARN( "message level %d, type %d is not implemented.\n", win_level, win_type );
+        /* Don't fail on unrecognized messages even if Windows does, or the things which can work
+         * without will be failing until all of them are supported. */
+        return STATUS_SUCCESS;
+    }
+
+    *maxsize -= msgsize;
+    if (!(*cmsg = CMSG_NXTHDR(hdr, current))) return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
 }
 
 struct cmsghdr_32
@@ -540,24 +653,25 @@ static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_3
     {
         struct cmsghdr_32 *cmsg32 = (struct cmsghdr_32 *)ptr32;
         const WSACMSGHDR *cmsg64 = (const WSACMSGHDR *)ptr64;
+        ULONG cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
 
-        if (ptr32 + sizeof(*cmsg32) + cmsg_align_32( cmsg64->cmsg_len ) > buf32 + max_len)
+        if (ptr32 + cmsg_align_32( cmsg_len ) > buf32 + max_len)
         {
             control32->len = 0;
             return 0;
         }
 
-        cmsg32->cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
+        cmsg32->cmsg_len = cmsg_len;
         cmsg32->cmsg_level = cmsg64->cmsg_level;
         cmsg32->cmsg_type = cmsg64->cmsg_type;
-        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg64->cmsg_len );
+        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg_len - cmsg_align_32( sizeof(*cmsg32) ));
 
         ptr64 += WSA_CMSG_ALIGN( cmsg64->cmsg_len );
         ptr32 += cmsg_align_32( cmsg32->cmsg_len );
     }
 
     control32->len = ptr32 - buf32;
-    FIXME("-> %d\n", control32->len);
+    TRACE("-> %d\n", control32->len);
     return 1;
 }
 
@@ -834,7 +948,7 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
 
             wsabuf.len = sizeof(control_buffer64);
             wsabuf.buf = control_buffer64;
-            if (convert_control_headers( &hdr, &wsabuf ))
+            if (convert_unix_control_headers( &hdr, &wsabuf, async->ctrlrecv_options ))
             {
                 if (!wow64_translate_control( &wsabuf, async->control ))
                 {
@@ -852,7 +966,7 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
         }
         else
         {
-            if (!convert_control_headers( &hdr, async->control ))
+            if (!convert_unix_control_headers( &hdr, async->control, async->ctrlrecv_options ))
             {
                 WARN( "Application passed insufficient room for control headers.\n" );
                 *async->ret_flags |= WS_MSG_CTRUNC;
@@ -940,6 +1054,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
         nonblocking = reply->nonblocking;
+        async->ctrlrecv_options = reply->ctrlrecv_options;
     }
     SERVER_END_REQ;
 
@@ -1012,6 +1127,7 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
     async->addr_len = addr_len;
     async->ret_flags = ret_flags;
     async->icmp_over_dgram = is_icmp_over_dgram( fd );
+    async->ctrlrecv_options = 0;
 
     return sock_recv( handle, event, apc, apc_user, io, fd, async, force_async );
 }
@@ -1035,6 +1151,7 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     async->addr_len = NULL;
     async->ret_flags = NULL;
     async->icmp_over_dgram = is_icmp_over_dgram( fd );
+    async->ctrlrecv_options = 0;
 
     return sock_recv( handle, event, apc, apc_user, io, fd, async, 1 );
 }
@@ -1043,6 +1160,7 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
 static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 {
     union unix_sockaddr unix_addr;
+    char control_buffer[512];
     struct msghdr hdr;
     int attempt = 0;
     int sock_type;
@@ -1090,6 +1208,67 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 
     hdr.msg_iov = async->iov + async->iov_cursor;
     hdr.msg_iovlen = async->count - async->iov_cursor;
+
+    if (async->control.len)
+    {
+        SIZE_T input_len = async->control.len;
+        ULONG maxsize = sizeof(control_buffer), msg_size;
+        struct cmsghdr *cmsg;
+        NTSTATUS status;
+
+        hdr.msg_control = control_buffer;
+        hdr.msg_controllen = sizeof(control_buffer);
+
+        cmsg = CMSG_FIRSTHDR(&hdr);
+
+        if (in_wow64_call())
+        {
+            struct cmsghdr_32 *win_cmsg;
+
+            if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
+            win_cmsg = (struct cmsghdr_32 *)async->control.buf;
+            while (input_len)
+            {
+                if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_INVALID_PARAMETER;
+                msg_size = cmsg_align_32(win_cmsg->cmsg_len);
+                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
+                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
+                                                           win_cmsg + 1, win_cmsg->cmsg_len - cmsg_align_32(sizeof(*win_cmsg)) )))
+                {
+                    WARN( "Failed to convert control message, status %#x.\n", status );
+                    return status;
+                }
+                win_cmsg = (struct cmsghdr_32 *)((char *)win_cmsg + msg_size);
+                input_len -= msg_size;
+            }
+        }
+        else
+        {
+            WSACMSGHDR *win_cmsg;
+
+            if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
+            win_cmsg = (WSACMSGHDR *)async->control.buf;
+            while (input_len)
+            {
+                if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg)))
+                {
+                    if (is_old_wow64()) return STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                msg_size = WSA_CMSG_ALIGN(win_cmsg->cmsg_len);
+                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
+                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
+                                                           win_cmsg + 1, win_cmsg->cmsg_len - WSA_CMSG_ALIGN(sizeof(*win_cmsg)) )))
+                {
+                    WARN( "Failed to convert control message, status %#x.\n", status );
+                    return status;
+                }
+                win_cmsg = (WSACMSGHDR *)((char *)win_cmsg + msg_size);
+                input_len -= msg_size;
+            }
+        }
+        hdr.msg_controllen = sizeof(control_buffer) - maxsize;
+    }
 
     while ((ret = sendmsg( fd, &hdr, async->unix_flags )) == -1)
     {
@@ -1273,6 +1452,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                 rem_async->unix_flags = async->unix_flags;
                 memcpy( p, async->addr, addr_size );
                 rem_async->addr = (const struct WS_sockaddr *)p;
+                rem_async->control = async->control;
                 p += addr_size;
                 rem_async->addr_len = async->addr_len;
                 rem_async->iov_cursor = 0;
@@ -1307,8 +1487,9 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
 }
 
 static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
-                                 IO_STATUS_BLOCK *io, int fd, const void *buffers_ptr, unsigned int count,
-                                 const struct WS_sockaddr *addr, unsigned int addr_len, int unix_flags, int force_async )
+                                 IO_STATUS_BLOCK *io, int fd, const void *buffers_ptr, const void *control_ptr,
+                                 unsigned int count, const struct WS_sockaddr *addr, unsigned int addr_len,
+                                 int unix_flags, int force_async )
 {
     struct async_send_ioctl *async;
     DWORD async_size;
@@ -1320,24 +1501,47 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         return STATUS_NO_MEMORY;
 
     async->count = count;
+    async->control.len = 0;
     if (in_wow64_call())
     {
-        const struct afd_wsabuf_32 *buffers = buffers_ptr;
+        const struct afd_wsabuf_32 *wsabuf32 = buffers_ptr;
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = ULongToPtr( buffers[i].buf );
-            async->iov[i].iov_len = buffers[i].len;
+            async->iov[i].iov_base = ULongToPtr( wsabuf32[i].buf );
+            async->iov[i].iov_len = wsabuf32[i].len;
+        }
+        if ((wsabuf32 = control_ptr))
+        {
+            if (!wsabuf32->len != !wsabuf32->buf) return STATUS_ACCESS_VIOLATION;
+            if (wsabuf32->len > sizeof(async->control.buf))
+            {
+                FIXME( "len %u, buffer too small.\n", wsabuf32->len );
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            async->control.len = wsabuf32->len;
+            memcpy( async->control.buf, ULongToPtr( wsabuf32->buf ), async->control.len );
         }
     }
     else
     {
-        const WSABUF *buffers = buffers_ptr;
+        const WSABUF *wsabuf = buffers_ptr;
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = buffers[i].buf;
-            async->iov[i].iov_len = buffers[i].len;
+            async->iov[i].iov_base = wsabuf[i].buf;
+            async->iov[i].iov_len = wsabuf[i].len;
+        }
+        if ((wsabuf = control_ptr))
+        {
+            if (!wsabuf->len != !wsabuf->buf) return STATUS_ACCESS_VIOLATION;
+            if (wsabuf->len > sizeof(async->control.buf))
+            {
+                FIXME( "len %u, buffer too small.\n", wsabuf->len );
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            async->control.len = wsabuf->len;
+            memcpy( async->control.buf, wsabuf->buf, async->control.len );
         }
     }
     async->fd = -1;
@@ -1369,6 +1573,7 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     async->addr_len = 0;
     async->iov_cursor = 0;
     async->sent_len = 0;
+    async->control.len = 0;
 
     return sock_send( handle, event, apc, apc_user, io, fd, async, SERVER_SOCKET_IO_FORCE_ASYNC );
 }
@@ -1614,12 +1819,74 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
 }
 
 
+#ifdef __linux__
+static NTSTATUS do_ip_multicast_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int option,
+                                            const void *in_buffer, ULONG in_size )
+{
+    const struct ip_mreq *mreq = in_buffer;
+    struct in_addr address;
+    struct ip_mreqn mreqn;
+
+    memset( &mreqn, 0, sizeof(mreqn) );
+    if (option == IP_MULTICAST_IF)
+    {
+        if (in_size < sizeof(struct in_addr)) return STATUS_ACCESS_VIOLATION;
+        address = *(struct in_addr *)in_buffer;
+    }
+    else
+    {
+        if (in_size < sizeof(*mreq)) return STATUS_ACCESS_VIOLATION;
+        address = mreq->imr_interface;
+        mreqn.imr_multiaddr = mreq->imr_multiaddr;
+    }
+    if (*(BYTE *)&address)
+        mreqn.imr_address = address;
+    else
+        mreqn.imr_ifindex = ntohl(address.s_addr);
+
+    return do_setsockopt( handle, io, IPPROTO_IP, option, &mreqn, sizeof(mreqn) );
+}
+#else
+static NTSTATUS do_ip_multicast_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int option,
+                                             const void *in_buffer, ULONG in_size )
+{
+    if (option == IP_MULTICAST_IF)
+    {
+        if (in_size < sizeof(struct in_addr)) return STATUS_ACCESS_VIOLATION;
+        return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, sizeof(struct in_addr) );
+    }
+    if (in_size < sizeof(WS_IP_MREQ)) return STATUS_ACCESS_VIOLATION;
+    return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, sizeof(WS_IP_MREQ) );
+}
+#endif
+
+
 static int get_sock_type( HANDLE handle )
 {
     int sock_type;
     if (do_getsockopt( handle, NULL, SOL_SOCKET, SO_TYPE, &sock_type, sizeof(sock_type) ) != STATUS_SUCCESS)
         return -1;
     return sock_type;
+}
+
+
+/* Returns the address family of a socket, or AF_UNSPEC if it cannot be determined.
+ * If addr is not NULL, it receives the local address of the socket. */
+static int get_socket_af( HANDLE handle, union unix_sockaddr *addr )
+{
+    union unix_sockaddr local;
+    socklen_t len = sizeof(local);
+    int fd, needs_close = FALSE, af = AF_UNSPEC;
+
+    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return AF_UNSPEC;
+
+    if (!getsockname( fd, &local.addr, &len ))
+    {
+        af = local.addr.sa_family;
+        if (addr) *addr = local;
+    }
+    if (needs_close) close( fd );
+    return af;
 }
 
 
@@ -1825,6 +2092,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             if (params->ws_flags & ~(WS_MSG_OOB | WS_MSG_PARTIAL))
                 FIXME( "unknown flags %#x\n", params->ws_flags );
             status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, u64_to_user_ptr( params->buffers_ptr ),
+                                      u64_to_user_ptr( params->control_ptr ),
                                       params->count, u64_to_user_ptr( params->addr_ptr ), params->addr_len,
                                       unix_flags, params->force_async );
             if (needs_close) close( fd );
@@ -2139,7 +2407,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, in_buffer, in_size );
 
         case IOCTL_AFD_WINE_SET_IP_ADD_MEMBERSHIP:
-            return do_setsockopt( handle, io, IPPROTO_IP, IP_ADD_MEMBERSHIP, in_buffer, in_size );
+            return do_ip_multicast_setsockopt( handle, io, IP_ADD_MEMBERSHIP, in_buffer, in_size );
 
 #ifdef IP_ADD_SOURCE_MEMBERSHIP
         case IOCTL_AFD_WINE_SET_IP_ADD_SOURCE_MEMBERSHIP:
@@ -2211,7 +2479,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_SET_IP_DROP_MEMBERSHIP:
-            return do_setsockopt( handle, io, IPPROTO_IP, IP_DROP_MEMBERSHIP, in_buffer, in_size );
+            return do_ip_multicast_setsockopt( handle, io, IP_DROP_MEMBERSHIP, in_buffer, in_size );
 
 #ifdef IP_ADD_SOURCE_MEMBERSHIP
         case IOCTL_AFD_WINE_SET_IP_DROP_SOURCE_MEMBERSHIP:
@@ -2239,7 +2507,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_IF, in_buffer, in_size );
+            return do_ip_multicast_setsockopt( handle, io, IP_MULTICAST_IF, in_buffer, in_size );
         }
 
         case IOCTL_AFD_WINE_GET_IP_MULTICAST_LOOP:
@@ -2303,22 +2571,6 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
             return do_setsockopt( handle, io, IPPROTO_IP, IP_RECVDSTADDR, in_buffer, in_size );
-        }
-#endif
-
-#ifdef IP_RECVTOS
-        case IOCTL_AFD_WINE_GET_IP_RECVTOS:
-        {
-            int sock_type = get_sock_type( handle );
-            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, out_buffer, out_size );
-        }
-
-        case IOCTL_AFD_WINE_SET_IP_RECVTOS:
-        {
-            int sock_type = get_sock_type( handle );
-            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_setsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, in_buffer, in_size );
         }
 #endif
 
@@ -2505,22 +2757,6 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         }
 #endif
 
-#ifdef IPV6_RECVTCLASS
-        case IOCTL_AFD_WINE_GET_IPV6_RECVTCLASS:
-        {
-            int sock_type = get_sock_type( handle );
-            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, out_buffer, out_size );
-        }
-
-        case IOCTL_AFD_WINE_SET_IPV6_RECVTCLASS:
-        {
-            int sock_type = get_sock_type( handle );
-            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, in_buffer, in_size );
-        }
-#endif
-
         case IOCTL_AFD_WINE_GET_IPV6_UNICAST_HOPS:
             return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_HOPS, out_buffer, out_size );
 
@@ -2536,28 +2772,32 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:
+            if (get_socket_af( handle, NULL ) == AF_INET)
+            {
+                /* querying IPV6_V6ONLY succeeds on an IPv4 socket, and returns 1 */
+                memset( out_buffer, 0, out_size );
+                if (out_size) *(char *)out_buffer = 1;
+                if (io)
+                {
+                    io->Status = STATUS_SUCCESS;
+                    io->Information = out_size;
+                }
+                return STATUS_SUCCESS;
+            }
             return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
         {
             union unix_sockaddr addr;
-            socklen_t len = sizeof(addr);
-            int ret;
 
-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
-                return status;
-
-            if (!getsockname( fd, &addr.addr, &len ) && addr.addr.sa_family == AF_INET && !addr.in.sin_port)
+            if (get_socket_af( handle, &addr ) == AF_INET && !addr.in.sin_port)
             {
                 /* changing IPV6_V6ONLY succeeds on an unbound IPv4 socket */
                 WARN( "ignoring IPV6_V6ONLY on an unbound IPv4 socket\n" );
-                status = STATUS_SUCCESS;
-                break;
+                if (io) io->Status = STATUS_SUCCESS;
+                return STATUS_SUCCESS;
             }
-
-            ret = setsockopt( fd, IPPROTO_IPV6, IPV6_V6ONLY, in_buffer, in_size );
-            status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS;
-            break;
+            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, in_buffer, in_size );
         }
 
 #ifdef HAS_IPX
@@ -2677,6 +2917,14 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
         case IOCTL_AFD_WINE_SET_TCP_KEEPCNT:
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size );
+
+#if defined(UDP_SEGMENT)
+        case IOCTL_AFD_WINE_GET_UDP_SEND_MSG_SIZE:
+            return do_getsockopt( handle, io, IPPROTO_UDP, UDP_SEGMENT, out_buffer, out_size );
+
+        case IOCTL_AFD_WINE_SET_UDP_SEND_MSG_SIZE:
+            return do_setsockopt( handle, io, IPPROTO_UDP, UDP_SEGMENT, in_buffer, in_size );
+#endif
 
         default:
         {

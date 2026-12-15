@@ -288,6 +288,7 @@ struct sock
     }
     icmp_fixup_data[MAX_ICMP_HISTORY_LENGTH]; /* Sent ICMP packets history used to fixup reply id. */
     struct bound_addr  *bound_addr[2]; /* Links to the entries in bound addresses tree. */
+    unsigned int        ctrlrecv_options; /* control message receive SERVER_SOCKET_RECV_* options */
     unsigned int        icmp_fixup_data_len;  /* Sent ICMP packets history length. */
     unsigned int        rd_shutdown : 1; /* is the read end shut down? */
     unsigned int        wr_shutdown : 1; /* is the write end shut down? */
@@ -304,6 +305,15 @@ struct sock
 static int is_tcp_socket( struct sock *sock )
 {
     return sock->type == WS_SOCK_STREAM && (sock->family == WS_AF_INET || sock->family == WS_AF_INET6);
+}
+
+static void reset_tcp_user_timeout( int sock_fd )
+{
+#ifdef TCP_USER_TIMEOUT
+    int value = 0;
+
+    setsockopt( sock_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &value, sizeof(value) );
+#endif
 }
 
 static int addr_compare( const void *key, const struct wine_rb_entry *entry )
@@ -1437,6 +1447,7 @@ static void sock_poll_event( struct fd *fd, int event )
             sock->state = SOCK_CONNECTED;
             sock->connect_time = current_time;
             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
+            reset_tcp_user_timeout( get_unix_fd( fd ));
         }
         break;
 
@@ -1819,6 +1830,7 @@ static struct sock *create_socket(void)
     sock->sndbuf = 0;
     sock->rcvtimeo = 0;
     sock->sndtimeo = 0;
+    sock->ctrlrecv_options = 0;
     sock->icmp_fixup_data_len = 0;
     sock->bound_addr[0] = sock->bound_addr[1] = NULL;
     init_async_queue( &sock->read_q );
@@ -2044,9 +2056,11 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     {
         value = 1;
         setsockopt( sockfd, SOL_SOCKET, SO_REUSEADDR, &value, sizeof(value) );
-#ifdef TCP_SYNCNT
-        value = 4;
-        setsockopt( sockfd, IPPROTO_TCP, TCP_SYNCNT, &value, sizeof(value) );
+#ifdef TCP_USER_TIMEOUT
+        /* 4 retransmissions, initial RTT wait time 1sec, but with default settings the last wait is only 6 sec
+         * on Windows. */
+        value = 21 * 1000;
+        setsockopt( sockfd, IPPROTO_TCP, TCP_USER_TIMEOUT, &value, sizeof(value) );
 #endif
     }
 
@@ -2110,6 +2124,8 @@ static struct sock *accept_socket( struct sock *sock )
             close( acceptfd );
             return NULL;
         }
+
+        reset_tcp_user_timeout( acceptfd );
 
         /* newly created socket gets the same properties of the listening socket */
         acceptsock->state               = SOCK_CONNECTED;
@@ -2800,6 +2816,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             {
                 sock->state = SOCK_CONNECTED;
                 sock->connect_time = current_time;
+                reset_tcp_user_timeout( unix_fd );
             }
 
             if (!send_len) return;
@@ -3570,6 +3587,106 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         return;
     }
 
+#ifdef IP_RECVTOS
+    case IOCTL_AFD_WINE_GET_IP_RECVECN:
+    case IOCTL_AFD_WINE_GET_IP_RECVTOS:
+    {
+        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IP_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TOS);
+        int value;
+        socklen_t len = sizeof(value);
+
+        if ((sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW) || sock->family != WS_AF_INET)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        if (get_reply_max_size() < len)
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        value = !!(sock->ctrlrecv_options & flag);
+        set_reply_data( &value, sizeof(value) );
+        return;
+    }
+
+    case IOCTL_AFD_WINE_SET_IP_RECVECN:
+    case IOCTL_AFD_WINE_SET_IP_RECVTOS:
+    {
+        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IP_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TOS);
+        int value;
+
+        if (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        if (get_req_data_size() < sizeof(value))
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        value = *(int *)get_req_data();
+        if (setsockopt( unix_fd, IPPROTO_IP, IP_RECVTOS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
+        else
+        {
+            if (value) sock->ctrlrecv_options |= flag;
+            else       sock->ctrlrecv_options &= ~flag;
+        }
+        return;
+    }
+#endif
+
+#ifdef IPV6_RECVTCLASS
+    case IOCTL_AFD_WINE_GET_IPV6_RECVECN:
+    case IOCTL_AFD_WINE_GET_IPV6_RECVTCLASS:
+    {
+        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IPV6_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TCLASS);
+        int value;
+        socklen_t len = sizeof(value);
+
+        if ((sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW) || sock->family != WS_AF_INET6)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        if (get_reply_max_size() < len)
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        value = !!(sock->ctrlrecv_options & flag);
+        set_reply_data( &value, sizeof(value) );
+        return;
+    }
+
+    case IOCTL_AFD_WINE_SET_IPV6_RECVECN:
+    case IOCTL_AFD_WINE_SET_IPV6_RECVTCLASS:
+    {
+        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IPV6_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TCLASS);
+        int value;
+
+        if (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        if (get_req_data_size() < sizeof(value))
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        value = *(int *)get_req_data();
+        if (setsockopt( unix_fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
+        else
+        {
+            if (value) sock->ctrlrecv_options |= flag;
+            else       sock->ctrlrecv_options &= ~flag;
+        }
+        return;
+    }
+#endif
+
     default:
         set_error( STATUS_NOT_SUPPORTED );
         return;
@@ -4044,6 +4161,7 @@ DECL_HANDLER(recv_socket)
         reply->wait = async_handoff( async, NULL, 0 );
         reply->options = get_fd_options( fd );
         reply->nonblocking = sock->nonblocking;
+        reply->ctrlrecv_options = sock->ctrlrecv_options;
         release_object( async );
     }
     release_object( sock );
