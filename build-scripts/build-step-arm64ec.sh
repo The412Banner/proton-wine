@@ -676,6 +676,19 @@ do
       "programs/explorer/startmenu.c|void do_win10_startmenu( HWND tray )|Windows 10 style start menu"
       "programs/explorer/desktop.c|static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )|Windows 10 style desktop icon selection"
       "dlls/win32u/defwnd.c|static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,|Windows 10 style window frames"
+      # GE-Proton11-19 base (11.0-19.1): original Xbox fixes, CachyOS picks, VC runtime keys (in-tree commits)
+      "dlls/kernelbase/file.c|status = NtSetInformationFile( file, &io, info, size, FileAllocationInformation );|kernelbase FileAllocationInfo passed to NtSetInformationFile (original Xbox titles)"
+      'dlls/ntdll/unix/thread.c|getenv( "WINE_SPECIAL_APC_INTERRUPT" )|special user APC delivery on ARM64EC, WINE_SPECIAL_APC_INTERRUPT (original Xbox titles)'
+      "dlls/mfplat/mediatype.c|if (size) *size = format_size;|MFCreateWaveFormatExFromMFMediaType accepts a NULL size (original Xbox boot video)"
+      "dlls/winegstreamer/mfplat.c|WINE_MF_DISPLAY_APERTURE|optional full-frame minimum display aperture (WINE_MF_DISPLAY_APERTURE)"
+      'dlls/ntdll/unix/sync.c|getenv( "WINE_PRECISE_SLEEP" )|optional timer resolution 0 (WINE_PRECISE_SLEEP)'
+      "server/mapping.c|static int compare_memory_views( const void *key, const struct rb_entry *entry )|wineserver memory views in an rbtree (CachyOS ee113e966bd, upstream 3217449b)"
+      "dlls/win32u/vulkan.c|it breaks AMD (black screen) as it relies on them for DCC|fshack FSR image barriers (CachyOS 1901e5c3bee)"
+      "dlls/win32u/vulkan.c|c.uint[2] = swapchain->host_extents.width - 1;|fshack FSR RCAS loads clamped to the image (CachyOS c521e83e0f1)"
+      "dlls/ntdll/path.c|info->Name.Length)|get_unix_full_path ignores nameless files (CachyOS 34ad397203e, upstream 673e09be)"
+      'loader/wine.inf.in|regfile\shell\open\command,,2,"regedit.exe ""%1"""|wine.inf .reg association without a system32 path (CachyOS 269aa2a2699, upstream 8b5e0701)'
+      'loader/wine.inf.in|HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86,"Version",2,"14.51.36247.00"|VC runtime x86 key (Valve 2f1d5923 copy error fixed)'
+      'loader/wine.inf.in|HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\arm64,"Version",2,"14.51.36247.00"|VC runtime arm64 key (Valve 2f1d5923 copy error fixed)'
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
