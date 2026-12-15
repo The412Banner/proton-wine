@@ -332,6 +332,7 @@ jobs:
             V20_NOTE="v20: the Windows DLLs are stored in 16 KB blocks instead of 64 KB: about 300 MB smaller once installed, same speed. Save files that are decrypted without an IV load again (bcrypt zero IV; A Plague Tale: Requiem crashed on every save load)."
           fi
           WIP_NOTE="11.0-19.1 (work in progress, not released): Valve Wine 7f082c6b base (GE-Proton11-19); original Xbox fixes (special APC delivery, FileAllocationInfo, MF NULL size, timer resolution 0) + stable MAC; CachyOS wineserver memory views in an rbtree, fullscreen FSR fixes, get_unix_full_path and regedit fixes; VC runtime keys for arm64 and x86 again."
+          WIP_NOTE="$WIP_NOTE CachyOS ARM futex spin lock series (adaptive spin, isb yield, acquire/release barriers, 1024 queues)."
           DESC="$DESC $V20_NOTE $WIP_NOTE"
           DESC_WINE="${DESC_WINE:+$DESC_WINE $V20_NOTE $WIP_NOTE}"
           # Generate Proton profile.json
