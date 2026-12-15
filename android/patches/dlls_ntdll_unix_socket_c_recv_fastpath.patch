@@ -13,18 +13,20 @@ now drops a reported READ event whose data is already gone.
 
 Switch: WINE_SOCKET_POLL_FASTPATH=0 disables it.
 
-The poll_fastpath reply field takes the old padding slot of recv_socket_reply,
-so the layout and SERVER_PROTOCOL_VERSION stay the same; the generated
-server_protocol.h, request_handlers.h and request_trace.h hunks are what
-tools/make_requests produces for it.
+Valve 7f082c6b (GE-Proton11-19 base) put ctrlrecv_options into the padding
+slot of recv_socket_reply that poll_fastpath used before, so poll_fastpath now
+follows it: the reply grows from 24 to 32 bytes and SERVER_PROTOCOL_VERSION goes
+up by one. The generated server_protocol.h, request_handlers.h and
+request_trace.h hunks are what tools/make_requests produces for it after the
+build's step 0 (server_protocol.def.patch + autogen.sh).
 
 PR: https://github.com/GameNative/proton-wine/pull/119
 
 diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
-index 964752c..0a81d2e 100644
+index aa3c4f39dcb4..b27a559ad599 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
-@@ -7150,8 +7150,11 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
+@@ -7163,8 +7163,11 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
      }
  
      if (status == STATUS_NOT_SUPPORTED || status == STATUS_BAD_DEVICE_TYPE)
@@ -39,10 +41,10 @@ index 964752c..0a81d2e 100644
  }
  
 diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
-index ff51533..7d06767 100644
+index 0236dbab625a..2bd6e45bfc5c 100644
 --- a/dlls/ntdll/unix/server.c
 +++ b/dlls/ntdll/unix/server.c
-@@ -1939,6 +1939,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+@@ -1936,6 +1936,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
      }
      SERVER_END_REQ;
  
@@ -52,7 +54,7 @@ index ff51533..7d06767 100644
      server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
  
      if (fd != -1) close( fd );
-@@ -2003,6 +2006,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+@@ -2000,6 +2003,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
          ret = wine_server_call( req );
      }
      SERVER_END_REQ;
@@ -61,7 +63,7 @@ index ff51533..7d06767 100644
      server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
  
 diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
-index 96e8152..dba1167 100644
+index c7d5ad806f99..e020a61f4aab 100644
 --- a/dlls/ntdll/unix/socket.c
 +++ b/dlls/ntdll/unix/socket.c
 @@ -28,6 +28,7 @@
@@ -72,7 +74,7 @@ index 96e8152..dba1167 100644
  #include <unistd.h>
  #ifdef HAVE_IFADDRS_H
  # include <ifaddrs.h>
-@@ -897,6 +898,113 @@ static BOOL async_recv_proc( void *user, ULONG_PTR *info, unsigned int *status )
+@@ -1011,6 +1012,113 @@ static BOOL async_recv_proc( void *user, ULONG_PTR *info, unsigned int *status )
      return TRUE;
  }
  
@@ -186,7 +188,7 @@ index 96e8152..dba1167 100644
  static BOOL is_icmp_over_dgram( int fd )
  {
  #ifdef linux
-@@ -918,9 +1026,10 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+@@ -1032,9 +1140,10 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                             int fd, struct async_recv_ioctl *async, int force_async )
  {
      HANDLE wait_handle;
@@ -199,7 +201,7 @@ index 96e8152..dba1167 100644
  
      for (i = 0; i < async->count; ++i)
      {
-@@ -931,6 +1040,20 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+@@ -1045,6 +1154,20 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
          }
      }
  
@@ -220,7 +222,7 @@ index 96e8152..dba1167 100644
      SERVER_START_REQ( recv_socket )
      {
          req->force_async = force_async;
-@@ -940,9 +1063,12 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+@@ -1392,9 +1515,12 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
          wait_handle = wine_server_ptr_handle( reply->wait );
          options     = reply->options;
          nonblocking = reply->nonblocking;
@@ -234,10 +236,10 @@ index 96e8152..dba1167 100644
      assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
  
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index 30ede20..d40fc5f 100644
+index b02c10398f69..e8ed35a5fc91 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -378,6 +378,8 @@ extern NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE
+@@ -387,6 +387,8 @@ extern NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE
                             IO_STATUS_BLOCK *io, void *buffer, ULONG length );
  extern NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                              IO_STATUS_BLOCK *io, const void *buffer, ULONG length );
@@ -247,59 +249,69 @@ index 30ede20..d40fc5f 100644
                                        IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
                                        UINT in_size, void *out_buffer, UINT out_size );
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
-index d908717..0bce873 100644
+index d756c430d417..778528ae3da5 100644
 --- a/include/wine/server_protocol.h
 +++ b/include/wine/server_protocol.h
-@@ -2040,7 +2040,7 @@ struct recv_socket_reply
-     obj_handle_t wait;
+@@ -2068,6 +2068,8 @@ struct recv_socket_reply
      unsigned int options;
      int          nonblocking;
--    char __pad_20[4];
+     unsigned int ctrlrecv_options;
 +    int          poll_fastpath;
++    char __pad_28[4];
  };
  
+ #define SERVER_SOCKET_RECV_TOS       0x00000001
+@@ -7238,6 +7240,6 @@ union generic_reply
+     struct fsync_free_shm_idx_reply fsync_free_shm_idx_reply;
+ };
  
+-#define SERVER_PROTOCOL_VERSION 931
++#define SERVER_PROTOCOL_VERSION 932
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/server/protocol.def b/server/protocol.def
-index ac38076..f522dfc 100644
+index 7dddbc76f637..449b78e27773 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
-@@ -1732,6 +1732,7 @@ enum server_fd_type
-     obj_handle_t wait;          /* handle to wait on for blocking recv */
+@@ -1743,6 +1743,7 @@ enum server_fd_type
      unsigned int options;       /* device open options */
      int          nonblocking;   /* is socket non-blocking? */
+     unsigned int ctrlrecv_options; /* SERVER_SOCKET_RECV_* flags */
 +    int          poll_fastpath; /* may the client fail would-block receives without asking us? */
  @END
  
- 
+ #define SERVER_SOCKET_RECV_TOS       0x00000001
 diff --git a/server/request_handlers.h b/server/request_handlers.h
-index 42eb7da..f3778f8 100644
+index ebd76b99ea16..5c6cf8945c0e 100644
 --- a/server/request_handlers.h
 +++ b/server/request_handlers.h
-@@ -1032,6 +1032,7 @@ C_ASSERT( sizeof(struct recv_socket_request) == 64 );
- C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
+@@ -1045,7 +1045,8 @@ C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
  C_ASSERT( offsetof(struct recv_socket_reply, options) == 12 );
  C_ASSERT( offsetof(struct recv_socket_reply, nonblocking) == 16 );
-+C_ASSERT( offsetof(struct recv_socket_reply, poll_fastpath) == 20 );
- C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
+ C_ASSERT( offsetof(struct recv_socket_reply, ctrlrecv_options) == 20 );
+-C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
++C_ASSERT( offsetof(struct recv_socket_reply, poll_fastpath) == 24 );
++C_ASSERT( sizeof(struct recv_socket_reply) == 32 );
  C_ASSERT( offsetof(struct send_socket_request, flags) == 12 );
  C_ASSERT( offsetof(struct send_socket_request, async) == 16 );
+ C_ASSERT( sizeof(struct send_socket_request) == 56 );
 diff --git a/server/request_trace.h b/server/request_trace.h
-index 5e94ddf..41c4648 100644
+index 2a5708d77cb6..4957dd75ba49 100644
 --- a/server/request_trace.h
 +++ b/server/request_trace.h
-@@ -764,6 +764,7 @@ static void dump_recv_socket_reply( const struct recv_socket_reply *req )
-     fprintf( stderr, " wait=%04x", req->wait );
+@@ -773,6 +773,7 @@ static void dump_recv_socket_reply( const struct recv_socket_reply *req )
      fprintf( stderr, ", options=%08x", req->options );
      fprintf( stderr, ", nonblocking=%d", req->nonblocking );
+     fprintf( stderr, ", ctrlrecv_options=%08x", req->ctrlrecv_options );
 +    fprintf( stderr, ", poll_fastpath=%d", req->poll_fastpath );
  }
  
  static void dump_send_socket_request( const struct send_socket_request *req )
 diff --git a/server/sock.c b/server/sock.c
-index 0337d8d..e54f586 100644
+index 2aef2a135723..9227e961e0bf 100644
 --- a/server/sock.c
 +++ b/server/sock.c
-@@ -2975,6 +2975,17 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+@@ -2992,6 +2992,17 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
          sock->wparam = 0;
          sock->nonblocking = 1;
  
@@ -317,7 +329,7 @@ index 0337d8d..e54f586 100644
          sock_reselect( sock );
  
          /* Explicitly wake the socket up if the mask matches pending_events.
-@@ -3988,6 +3999,7 @@ DECL_HANDLER(recv_socket)
+@@ -4105,6 +4116,7 @@ DECL_HANDLER(recv_socket)
      timeout_t timeout = 0;
      struct async *async;
      struct fd *fd;
@@ -325,7 +337,7 @@ index 0337d8d..e54f586 100644
  
      if (!sock) return;
      fd = sock->fd;
-@@ -4025,6 +4037,19 @@ DECL_HANDLER(recv_socket)
+@@ -4142,6 +4154,19 @@ DECL_HANDLER(recv_socket)
      if (status == STATUS_PENDING && !req->force_async && sock->nonblocking)
          status = STATUS_DEVICE_NOT_READY;
  
@@ -345,7 +357,7 @@ index 0337d8d..e54f586 100644
      sock->pending_events &= ~(req->oob ? AFD_POLL_OOB : AFD_POLL_READ);
      sock->reported_events &= ~(req->oob ? AFD_POLL_OOB : AFD_POLL_READ);
  
-@@ -4044,6 +4069,7 @@ DECL_HANDLER(recv_socket)
+@@ -4287,6 +4312,7 @@ DECL_HANDLER(send_socket)
          reply->wait = async_handoff( async, NULL, 0 );
          reply->options = get_fd_options( fd );
          reply->nonblocking = sock->nonblocking;
