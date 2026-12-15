@@ -751,6 +751,46 @@ DWORD WINAPI GetFileVersionInfoSizeA( LPCSTR filename, LPDWORD handle )
     return GetFileVersionInfoSizeExA( FILE_VER_GET_LOCALISED, filename, handle );
 }
 
+/***********************************************************************
+ *           open_substituted_native_file
+ *
+ * LoadLibraryExW( LOAD_LIBRARY_AS_IMAGE_RESOURCE ) may map a Wine builtin in
+ * place of a native DLL found on disk (e.g. amd_ags_x64.dll shipped with a
+ * game). Windows reports the version resource of the file itself, and some
+ * applications check it before loading the library, so in that case return a
+ * handle to the native file to read the version resource from.
+ */
+static HANDLE open_substituted_native_file( HMODULE module, LPCWSTR filename )
+{
+    static const char builtin_signature[] = "Wine builtin DLL";
+    static const char fakedll_signature[] = "Wine placeholder DLL";
+    HMODULE mod = (HMODULE)((ULONG_PTR)module & ~(ULONG_PTR)3);
+    const char *signature = (const char *)((IMAGE_DOS_HEADER *)mod + 1);
+    char buffer[sizeof(IMAGE_DOS_HEADER) + sizeof(fakedll_signature)];
+    const char *file_signature = buffer + sizeof(IMAGE_DOS_HEADER);
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+    DWORD read;
+
+    if (memcmp( signature, builtin_signature, sizeof(builtin_signature) )) return INVALID_HANDLE_VALUE;
+    if (!SearchPathW( NULL, filename, L".dll", ARRAY_SIZE(path), path, NULL )) return INVALID_HANDLE_VALUE;
+
+    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
+    if (file == INVALID_HANDLE_VALUE) return file;
+
+    if (!ReadFile( file, buffer, sizeof(buffer), &read, NULL ) || read < sizeof(buffer)
+            || ((IMAGE_DOS_HEADER *)buffer)->e_magic != IMAGE_DOS_SIGNATURE
+            || !memcmp( file_signature, builtin_signature, sizeof(builtin_signature) )
+            || !memcmp( file_signature, fakedll_signature, sizeof(fakedll_signature) ))
+    {
+        CloseHandle( file );
+        return INVALID_HANDLE_VALUE;
+    }
+
+    TRACE( "builtin mapped for native %s, reading version resource from file.\n", debugstr_w(path) );
+    return file;
+}
+
 /******************************************************************************
  *           GetFileVersionInfoSizeExW       (kernelbase.@)
  */
@@ -758,6 +798,7 @@ DWORD WINAPI GetFileVersionInfoSizeExW( DWORD flags, LPCWSTR filename, LPDWORD r
 {
     DWORD len, offset, magic = 1;
     HMODULE hModule;
+    HANDLE native;
 
     TRACE("(0x%lx,%s,%p)\n", flags, debugstr_w(filename), ret_handle );
 
@@ -805,6 +846,14 @@ DWORD WINAPI GetFileVersionInfoSizeExW( DWORD flags, LPCWSTR filename, LPDWORD r
             return 0;
         }
 
+        if ((native = open_substituted_native_file( hModule, filename )) != INVALID_HANDLE_VALUE)
+        {
+            FreeLibrary( hModule );
+            magic = find_version_resource( native, &len, &offset, flags );
+            CloseHandle( native );
+            goto done;
+        }
+
         if (!(flags & FILE_VER_GET_LOCALISED))
         {
             LANGID english = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
@@ -830,6 +879,7 @@ DWORD WINAPI GetFileVersionInfoSizeExW( DWORD flags, LPCWSTR filename, LPDWORD r
         CloseHandle( handle );
     }
 
+done:
     switch (magic)
     {
     case IMAGE_OS2_SIGNATURE:
@@ -894,6 +944,7 @@ BOOL WINAPI GetFileVersionInfoExW( DWORD flags, LPCWSTR filename, DWORD ignored,
     static const char signature[4] = "FE2X";
     DWORD len, offset, magic = 1;
     HMODULE hModule;
+    HANDLE native;
     VS_VERSION_INFO_STRUCT32* vvis = data;
 
     TRACE("(0x%lx,%s,%ld,size=%ld,data=%p)\n",
@@ -907,7 +958,15 @@ BOOL WINAPI GetFileVersionInfoExW( DWORD flags, LPCWSTR filename, DWORD ignored,
     if (flags & ~FILE_VER_GET_LOCALISED)
         FIXME("flags 0x%lx ignored\n", flags & ~FILE_VER_GET_LOCALISED);
 
-    if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE )))
+    if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE ))
+            && (native = open_substituted_native_file( hModule, filename )) != INVALID_HANDLE_VALUE)
+    {
+        FreeLibrary( hModule );
+        if ((magic = find_version_resource( native, &len, &offset, flags )))
+            len = read_data( native, offset, data, min( len, datasize ));
+        CloseHandle( native );
+    }
+    else if (hModule)
     {
         HRSRC hRsrc = NULL;
         if (!(flags & FILE_VER_GET_LOCALISED))
@@ -1004,6 +1063,17 @@ BOOL WINAPI GetFileVersionInfoW( LPCWSTR filename, DWORD handle, DWORD datasize,
 BOOL WINAPI GetFileVersionInfoA( LPCSTR filename, DWORD handle, DWORD datasize, LPVOID data )
 {
     return GetFileVersionInfoExA(FILE_VER_GET_LOCALISED, filename, handle, datasize, data);
+}
+
+/***********************************************************************
+ *           GetFileVersionInfoByHandle        (kernelbase.@)
+ */
+BOOL WINAPI GetFileVersionInfoByHandle( DWORD flags, DWORD handle, DWORD datasize, LPVOID data )
+{
+    FIXME("(%#lx,%#lx,%lu,%p): stub\n", flags, handle, datasize, data);
+
+    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+    return FALSE;
 }
 
 /***********************************************************************
