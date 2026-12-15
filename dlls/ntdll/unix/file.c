@@ -5527,7 +5527,22 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             const FILE_POSITION_INFORMATION *info = ptr;
 
             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+            {
+                if (status == STATUS_BAD_DEVICE_TYPE)
+                {
+                    FILE_PIPE_INFORMATION pipe_info;
+                    IO_STATUS_BLOCK pipe_io;
+
+                    if (!NtQueryInformationFile( handle, &pipe_io, &pipe_info,
+                                                 sizeof(pipe_info), FilePipeInformation ))
+                    {
+                        io->Status = STATUS_SUCCESS;
+                        io->Information = 0;
+                        return STATUS_SUCCESS;
+                    }
+                }
                 return io->Status = status;
+            }
 
             if (lseek( fd, info->CurrentByteOffset.QuadPart, SEEK_SET ) == (off_t)-1)
                 status = errno_to_status( errno );
