@@ -57,7 +57,7 @@ the 10038 error and the game exits cleanly.
 @@ -3273,7 +3299,14 @@
      wsabuf.buf = (char*) buf;
  
-     if ( WS2_sendto(s, &wsabuf, 1, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
+     if ( WS2_sendto(s, &wsabuf, 1, NULL, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
 +    {
 +        if (GetLastError() == WSAENOTSOCK && ignore_sendto_on_closed_socket())
 +        {
