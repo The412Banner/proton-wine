@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-15 — reconcile: OG Xbox + stable MAC pin merged with the parent (`staging/proton_11.14.1-DroidDeck/reconcile`, CI green, not device-tested, not released)
+- **Why:** prep for the DroidDeck Bionic layer on GE-Proton11-19. The layer DroidDeck ships (Droid-Deck/DroidDeck `tools/bionic-runtime/build.sh:47`, prerelease `build-bionic-layers-20261212-ogxbox-stablemac`) is `8e23ab05` = `1a5735e7` + 13 commits; `proton_11.14.1-DroidDeck` (`067aba2b`) is 92 commits ahead of it and lacks those 13. One tree must have both before the port, or one side is lost.
+- **Built:** `dab98b46` = `merge --no-ff 8e23ab05` into `067aba2b`. Code delta identical to the pin's. Conflicts only in both build-step scripts: `8e23ab05` (stable MAC) is a cherry-pick of `83b31019`, already here (patch file identical); resolved to this branch's lists and markers (stable MAC listed once). Parent branch not touched.
+- **Backups:** `refs/backup/20261215/proton_11.14.1-DroidDeck-before-reconcile` = `067aba2b`, `refs/backup/20261215/ogxbox-stablemac` = `8e23ab05`.
+- **CI:** run 49526821461 GREEN (headSha `dab98b46` asserted; both legs success, release skipped). Logs: 117/117 + 103/103 android patches, all source markers, GE game-fixes 15/15, verify-layer PASS both legs, 0 errors. arm64ec wcp 116,775,216 B sha256 58053684…; x86_64 66,464,228 B sha256 202185a4…; versionCode 20 (unchanged).
+- **Device test:** none.
+- **Open / next:** Bionic layer on Valve 7f082c6b (GE-Proton11-19 base) on a new wip branch; trial merge has 2 conflicts (crypt32 chain.c -> Valve, mfreadwrite reader.c by hand) and 2 android patches to re-port (DiRT telemetry, GameNative #119 receive fast path).
+
 ## 2026-12-12 — v20 RELEASED (`proton_11.14.1-DroidDeck`, Latest, CI green, arm64ec code device-tested on the FIT 12-07)
 - **Why:** user 2026-12-12 ~20:20 EST: "just build and release them like usual, add to bannerlator catalog" (device tests skipped by the user; the Odin test run was stopped before any result and cleaned up).
 - **CI:** run 49047975996 GREEN (headSha `007ddea0`); logs read: verify-layer PASS, versionCode=20, 0 errors, 0 patch failures.
