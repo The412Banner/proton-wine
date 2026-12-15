@@ -1568,9 +1568,15 @@ HBITMAP WINAPI NtGdiCreateDIBSection( HDC hdc, HANDLE section, DWORD offset, con
     else
     {
         SIZE_T size = bmp->dib.dsBmih.biSizeImage;
+        /* Window surfaces of high resolution monitors take tens of MB each,
+         * allocate such bitmaps from the top of the address space: old games
+         * may lose the high bits of their own addresses once these push them
+         * above 256 MB (Age of Wonders on Wayland). */
+        ULONG type = MEM_RESERVE | MEM_COMMIT | (size >= 16 * 1024 * 1024 ? MEM_TOP_DOWN : 0);
+
         offset = 0;
         if (NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
-                                     &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+                                     &size, type, PAGE_READWRITE ))
             goto error;
     }
     bmp->dib.dshSection = section;

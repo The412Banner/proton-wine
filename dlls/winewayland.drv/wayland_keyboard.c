@@ -38,6 +38,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
 WINE_DECLARE_DEBUG_CHANNEL(key);
+WINE_DECLARE_DEBUG_CHANNEL(focus);
 
 struct layout
 {
@@ -151,6 +152,47 @@ static const USHORT scan2vk_dvorak[0x280] =
     T2A, T2B, VK_OEM_1, 'Q', 'J', 'K', 'X', 'B', 'M', 'W', 'V', 'Z',
     EXTRA_SCAN2VK
 };
+
+static BOOL is_printable_keysym(xkb_keysym_t keysym)
+{
+    uint32_t ch = xkb_keysym_to_utf32(keysym);
+
+    /* Space keeps its name, as in Windows layouts. */
+    return ch > 0x20 && ch != 0x7f && !(ch >= 0x80 && ch < 0xa0);
+}
+
+/* The names that the Windows US layout has for the keys that don't type a
+ * character, and for the keypad, by the scan codes of key2scan(). */
+static const struct
+{
+    WORD scan;
+    const char *name;
+}
+windows_key_names[] =
+{
+    {0x001, "Esc"}, {0x00e, "Backspace"}, {0x00f, "Tab"}, {0x01c, "Enter"}, {0x01d, "Ctrl"},
+    {0x02a, "Shift"}, {0x036, "Right Shift"}, {0x037, "Num *"}, {0x038, "Alt"}, {0x039, "Space"},
+    {0x03a, "Caps Lock"}, {0x03b, "F1"}, {0x03c, "F2"}, {0x03d, "F3"}, {0x03e, "F4"}, {0x03f, "F5"},
+    {0x040, "F6"}, {0x041, "F7"}, {0x042, "F8"}, {0x043, "F9"}, {0x044, "F10"}, {0x045, "Num Lock"},
+    {0x046, "Scroll Lock"}, {0x047, "Num 7"}, {0x048, "Num 8"}, {0x049, "Num 9"}, {0x04a, "Num -"},
+    {0x04b, "Num 4"}, {0x04c, "Num 5"}, {0x04d, "Num 6"}, {0x04e, "Num +"}, {0x04f, "Num 1"},
+    {0x050, "Num 2"}, {0x051, "Num 3"}, {0x052, "Num 0"}, {0x053, "Num Del"}, {0x054, "Prnt Scrn"},
+    {0x057, "F11"}, {0x058, "F12"},
+    {0x11c, "Num Enter"}, {0x11d, "Right Ctrl"}, {0x135, "Num /"}, {0x137, "Prnt Scrn"},
+    {0x138, "Right Alt"}, {0x146, "Break"}, {0x147, "Home"}, {0x148, "Up"}, {0x149, "Page Up"},
+    {0x14b, "Left"}, {0x14d, "Right"}, {0x14f, "End"}, {0x150, "Down"}, {0x151, "Page Down"},
+    {0x152, "Insert"}, {0x153, "Delete"}, {0x15b, "Left Windows"}, {0x15c, "Right Windows"},
+    {0x15d, "Application"}, {0x21d, "Pause"},
+};
+
+static const char *get_windows_key_name(WORD scan)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(windows_key_names); i++)
+        if (windows_key_names[i].scan == scan) return windows_key_names[i].name;
+    return NULL;
+}
 
 static WORD key2scan(UINT key)
 {
@@ -491,8 +533,10 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     for (names_len = 0, keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
         const xkb_keysym_t *keysym;
+        const char *win_name;
         if (!xkb_keymap_key_get_syms_by_level(xkb_keymap, keyc, xkb_group, 0, &keysym)) continue;
         names_len += xkb_keysym_get_name(*keysym, NULL, 0) + 1;
+        if ((win_name = get_windows_key_name(key2scan(keyc - 8)))) names_len += strlen(win_name) + 1;
     }
 
     /* both tables are zero-terminated */
@@ -600,6 +644,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     {
         WORD scan = key2scan(keyc - 8);
         const xkb_keysym_t *keysym;
+        const char *win_name;
         VSC_LPWSTR *entry;
         char name[256];
 
@@ -607,8 +652,34 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         len = xkb_keysym_get_name(*keysym, name, sizeof(name));
 
         if (!(scan & 0xff) || !len) continue;
+        /* Like Windows layouts, only name keys that don't type a character.
+         * GetKeyNameText() then returns the character from MapVirtualKey()
+         * for the others, the uppercase letter for letter keys, instead of
+         * xkb keysym names such as "a" or "comma".
+         *
+         * The keys that Windows layouts name get the names of the US layout,
+         * "Ctrl" and "Page Up" instead of "Control_L" and "Prior":
+         * applications show these names as they are (the hotkey labels of
+         * Company of Heroes 3). Any other key keeps the name of its keysym. */
+        if ((win_name = get_windows_key_name(scan)))
+        {
+            len = strlen(win_name);
+            memcpy(name, win_name, len + 1);
+        }
+        else if (is_printable_keysym(*keysym)) continue;
         if (!(scan & 0x300)) entry = names_entry++;
-        else entry = names_ext_entry++;
+        else
+        {
+            /* The names of the extended keys are found by the low byte of
+             * the scan code, and the keys that key2scan() makes up a scan
+             * code for are in that table as well. A key with a scan code of
+             * its own goes before one of those: the left Windows key was
+             * "Hiragana", the menu key "Hiragana_Katakana". */
+            for (entry = layout->tables.pKeyNamesExt; entry != names_ext_entry; entry++)
+                if (entry->vsc == (BYTE)scan) break;
+            if (entry == names_ext_entry) names_ext_entry++;
+            else if (scan & 0x200) continue;
+        }
 
         entry->vsc = (BYTE)scan;
         entry->pwsz = names_str;
@@ -985,6 +1056,8 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
     keyboard->focused_hwnd = hwnd;
     pthread_mutex_unlock(&keyboard->mutex);
 
+    TRACE_(focus)("host keyboard enter %p, foreground %p\n", hwnd, NtUserGetForegroundWindow());
+
     NtUserPostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, 0 /*FIXME*/, (LPARAM)keyboard_hkl);
     NtUserPostMessage(hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
 
@@ -1003,7 +1076,7 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
     wayland_win_data_release(data);
 }
 
-static BOOL wayland_disable_focus_loss(void)
+BOOL wayland_disable_focus_loss(void)
 {
     static int disabled = -1;
 
@@ -1046,15 +1119,22 @@ static void keyboard_handle_leave(void *private, struct wl_keyboard *wl_keyboard
         wayland_cancel_layer_menu(hwnd);
     else if (hwnd == foreground || wayland_is_menu_popup(hwnd))
     {
+        /* Post, don't send: this runs on the event dispatcher thread, and the
+         * window's thread may be waiting for Wayland events itself, e.g. while
+         * tearing down its swapchain in WM_DESTROY. */
         if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
-            send_message(hwnd, WM_CANCELMODE, 0, 0);
+            NtUserPostMessage(hwnd, WM_CANCELMODE, 0, 0);
     }
 
     if (hwnd == foreground)
     {
+        TRACE_(focus)("host keyboard leave %p, foreground %p: %s\n", hwnd, foreground,
+                      wayland_disable_focus_loss() ? "focus loss disabled" : "posting focus loss");
         if (!wayland_disable_focus_loss())
             NtUserPostMessage(hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
     }
+    else
+        TRACE_(focus)("host keyboard leave %p, foreground %p: not foreground, ignored\n", hwnd, foreground);
 }
 
 static inline void update_keystate(uint32_t key, uint32_t state)

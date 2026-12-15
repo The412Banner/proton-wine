@@ -1335,7 +1335,15 @@ enum
     NtUserGetFullWindowHandle,
     NtUserIsCurrentProcessWindow,
     NtUserIsCurrentThreadWindow,
+    /* Wine-specific exports */
+    NtUserCallHwnd_KeepsSurfaceForChildren,
 };
+
+/* Wine-specific: whether an exclusive fullscreen window draws children into its window surface */
+static inline BOOL NtUserKeepsSurfaceForChildren( HWND hwnd )
+{
+    return NtUserCallHwnd( hwnd, NtUserCallHwnd_KeepsSurfaceForChildren );
+}
 
 static inline void NtUserActivateOtherWindow( HWND hwnd )
 {

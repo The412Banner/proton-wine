@@ -94,7 +94,10 @@ typedef struct
 
     BOOL ole_initialized;
     LPITEMIDLIST places[5];
+    UINT initial_view_mode;
 } FileOpenDlgInfos;
+
+BOOL FILEDLG95_ShowItemDialog(FileOpenDlgInfos *info, BOOL save, BOOL *ret);
 
 /***********************************************************************
  * Control IDs
@@ -116,6 +119,11 @@ typedef struct
 #define IDS_LISTVIEW                    152
 #define IDS_REPORTVIEW                  153
 #define IDS_TODESKTOP                   154
+#define IDS_VIEW_MENU                   155
+#define IDS_LARGEICONS                  156
+#define IDS_SMALLICONS                  157
+#define IDS_OPEN_BUTTON                 158
+#define IDS_OPEN_READONLY               159
 
 #define IDC_OPENREADONLY                chx1
 

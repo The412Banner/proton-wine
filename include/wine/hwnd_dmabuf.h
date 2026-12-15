@@ -14,6 +14,9 @@
 #define HWND_DMABUF_ALPHA_MODE_IGNORE          3
 
 #define HWND_DMABUF_HOST_CAP_CONSUMER_STATE    0x00000001
+/* win32u-internal: the producer renders on another GPU than the compositor.
+ * Same value as in nanomatters/wine-salkim, to avoid aliasing on backports. */
+#define HWND_DMABUF_HOST_CAP_CROSS_DEVICE      0x00000008
 
 enum hwnd_dmabuf_wake_flags
 {
@@ -46,6 +49,9 @@ typedef struct
 {
     unsigned int     format_modifier_count;
     unsigned int     flags;
+    unsigned int     main_pci_address; /* compositor GPU: domain << 16 | bus << 8 | devfn, 0 if unknown */
+    unsigned int     main_device_major; /* compositor GPU DRM node, 0:0 if unknown */
+    unsigned int     main_device_minor;
 } hwnd_dmabuf_host_caps_t;
 
 #define HWND_DMABUF_TRANCHE_FLAG_SCANOUT       0x1

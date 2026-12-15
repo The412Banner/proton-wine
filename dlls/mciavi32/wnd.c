@@ -205,8 +205,13 @@ DWORD	MCIAVI_mciPut(UINT wDevID, DWORD dwFlags, LPMCI_DGV_PUT_PARMS lpParms)
         return MCIERR_UNRECOGNIZED_COMMAND;
     }
     if (dwFlags & MCI_DGV_PUT_WINDOW) {
+        UINT pos_flags = SWP_NOZORDER;
+
         TRACE("PUT_WINDOW %s\n", wine_dbgstr_rect(&rc));
-        SetWindowPos(wma->hWndPaint, NULL, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER);
+
+        if (lpParms->rc.right == 0 && lpParms->rc.bottom == 0)
+            pos_flags |= SWP_NOSIZE;
+        SetWindowPos(wma->hWndPaint, NULL, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, pos_flags);
     }
     LeaveCriticalSection(&wma->cs);
     return 0;

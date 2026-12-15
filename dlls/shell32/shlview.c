@@ -61,6 +61,7 @@
 #include "pidl.h"
 #include "shell32_main.h"
 #include "shellfolder.h"
+#include "shlview_sort.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
@@ -104,12 +105,6 @@ typedef struct
 } SFVCOLUMNINFO;
 
 typedef struct
-{   BOOL    bIsAscending;
-    INT     nHeaderID;
-    INT     nLastHeaderID;
-}LISTVIEW_SORT_INFO, *LPLISTVIEW_SORT_INFO;
-
-typedef struct
 {
         IShellView3       IShellView3_iface;
         IOleCommandTarget IOleCommandTarget_iface;
@@ -132,7 +127,6 @@ typedef struct
 	UINT		uState;
 	UINT		cidl;
 	LPITEMIDLIST	*apidl;
-        LISTVIEW_SORT_INFO ListViewSortInfo;
 	ULONG			hNotify;	/* change notification handle */
 	HANDLE		hAccel;
 	DWORD		dwAspects;
@@ -144,6 +138,7 @@ typedef struct
         UINT            cScrollDelay;   /* Send a WM_*SCROLL msg every 250 ms during drag-scroll */
         POINT           ptLastMousePos; /* Mouse position at last DragOver call */
         UINT            columns;        /* Number of shell folder columns */
+        struct shlview_sort *sort;      /* Sorting and per-folder sort order */
 } IShellViewImpl;
 
 static inline IShellViewImpl *impl_from_IShellView3(IShellView3 *iface)
@@ -185,13 +180,6 @@ static inline IShellViewImpl *impl_from_IShellFolderViewDual3(IShellFolderViewDu
 {
     return CONTAINING_RECORD(iface, IShellViewImpl, IShellFolderViewDual3_iface);
 }
-
-/* ListView Header IDs */
-#define LISTVIEW_COLUMN_NAME 0
-#define LISTVIEW_COLUMN_SIZE 1
-#define LISTVIEW_COLUMN_TYPE 2
-#define LISTVIEW_COLUMN_TIME 3
-#define LISTVIEW_COLUMN_ATTRIB 4
 
 /*menu items */
 #define IDM_VIEW_FILES  (FCIDM_SHVIEWFIRST + 0x500)
@@ -321,6 +309,8 @@ static void SetStyle(IShellViewImpl * This, DWORD dwAdd, DWORD dwRemove)
 
 	tmpstyle = GetWindowLongW(This->hWndList, GWL_STYLE);
 	SetWindowLongW(This->hWndList, GWL_STYLE, dwAdd | (tmpstyle & ~dwRemove));
+	if (dwRemove & LVS_TYPEMASK)
+	    shlview_sort_update_arrows(This->sort);
 }
 
 static DWORD ViewModeToListStyle(UINT ViewMode)
@@ -381,10 +371,6 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
 
 	if(!This->hWndList)
 	  return FALSE;
-
-        This->ListViewSortInfo.bIsAscending = TRUE;
-        This->ListViewSortInfo.nHeaderID = -1;
-        This->ListViewSortInfo.nLastHeaderID = -1;
 
         if (This->FolderSettings.fFlags & FWF_DESKTOP) {
           /*
@@ -478,107 +464,6 @@ static INT CALLBACK ShellView_CompareItems(LPARAM lParam1, LPARAM lParam2, LPARA
     ret = (SHORT)HRESULT_CODE(IShellFolder_CompareIDs(folder, 0, pidl1, pidl2));
     TRACE("ret=%i\n", ret);
     return ret;
-}
-
-/*************************************************************************
- * ShellView_ListViewCompareItems
- *
- * Compare Function for the Listview (FileOpen Dialog)
- *
- * PARAMS
- *     lParam1       [I] the first ItemIdList to compare with
- *     lParam2       [I] the second ItemIdList to compare with
- *     lpData        [I] The column ID for the header Ctrl to process
- *
- * RETURNS
- *     A negative value if the first item should precede the second,
- *     a positive value if the first item should follow the second,
- *     or zero if the two items are equivalent
- *
- * NOTES
- *	FIXME: function does what ShellView_CompareItems is supposed to do.
- *	unify it and figure out how to use the undocumented first parameter
- *	of IShellFolder_CompareIDs to do the job this function does and
- *	move this code to IShellFolder.
- *	make LISTVIEW_SORT_INFO obsolete
- *	the way this function works is only usable if we had only
- *	filesystemfolders  (25/10/99 jsch)
- */
-static INT CALLBACK ShellView_ListViewCompareItems(LPVOID lParam1, LPVOID lParam2, LPARAM lpData)
-{
-    INT nDiff=0;
-    FILETIME fd1, fd2;
-    char strName1[MAX_PATH], strName2[MAX_PATH];
-    BOOL bIsFolder1, bIsFolder2,bIsBothFolder;
-    LPITEMIDLIST pItemIdList1 = lParam1;
-    LPITEMIDLIST pItemIdList2 = lParam2;
-    LISTVIEW_SORT_INFO *pSortInfo = (LPLISTVIEW_SORT_INFO) lpData;
-
-
-    bIsFolder1 = _ILIsFolder(pItemIdList1);
-    bIsFolder2 = _ILIsFolder(pItemIdList2);
-    bIsBothFolder = bIsFolder1 && bIsFolder2;
-
-    /* When sorting between a File and a Folder, the Folder gets sorted first */
-    if( (bIsFolder1 || bIsFolder2) && !bIsBothFolder)
-    {
-        nDiff = bIsFolder1 ? -1 : 1;
-    }
-    else
-    {
-        /* Sort by Time: Folders or Files can be sorted */
-
-        if(pSortInfo->nHeaderID == LISTVIEW_COLUMN_TIME)
-        {
-            _ILGetFileDateTime(pItemIdList1, &fd1);
-            _ILGetFileDateTime(pItemIdList2, &fd2);
-            nDiff = CompareFileTime(&fd2, &fd1);
-        }
-        /* Sort by Attribute: Folder or Files can be sorted */
-        else if(pSortInfo->nHeaderID == LISTVIEW_COLUMN_ATTRIB)
-        {
-            _ILGetFileAttributes(pItemIdList1, strName1, MAX_PATH);
-            _ILGetFileAttributes(pItemIdList2, strName2, MAX_PATH);
-            nDiff = lstrcmpiA(strName1, strName2);
-        }
-        /* Sort by FileName: Folder or Files can be sorted */
-        else if(pSortInfo->nHeaderID == LISTVIEW_COLUMN_NAME || bIsBothFolder)
-        {
-            /* Sort by Text */
-            _ILSimpleGetText(pItemIdList1, strName1, MAX_PATH);
-            _ILSimpleGetText(pItemIdList2, strName2, MAX_PATH);
-            nDiff = lstrcmpiA(strName1, strName2);
-        }
-        /* Sort by File Size, Only valid for Files */
-        else if(pSortInfo->nHeaderID == LISTVIEW_COLUMN_SIZE)
-        {
-            nDiff = (INT)(_ILGetFileSize(pItemIdList1, NULL, 0) - _ILGetFileSize(pItemIdList2, NULL, 0));
-        }
-        /* Sort by File Type, Only valid for Files */
-        else if(pSortInfo->nHeaderID == LISTVIEW_COLUMN_TYPE)
-        {
-            /* Sort by Type */
-            _ILGetFileType(pItemIdList1, strName1, MAX_PATH);
-            _ILGetFileType(pItemIdList2, strName2, MAX_PATH);
-            nDiff = lstrcmpiA(strName1, strName2);
-        }
-    }
-    /*  If the Date, FileSize, FileType, Attrib was the same, sort by FileName */
-
-    if(nDiff == 0)
-    {
-        _ILSimpleGetText(pItemIdList1, strName1, MAX_PATH);
-        _ILSimpleGetText(pItemIdList2, strName2, MAX_PATH);
-        nDiff = lstrcmpiA(strName1, strName2);
-    }
-
-    if(!pSortInfo->bIsAscending)
-    {
-        nDiff = -nDiff;
-    }
-
-    return nDiff;
-
 }
 
 /**********************************************************
@@ -691,7 +576,8 @@ static HRESULT ShellView_FillList(IShellViewImpl *This)
             ILFree(pidl);
     }
 
-    SendMessageW(This->hWndList, LVM_SORTITEMS, (WPARAM)This->pSFParent, (LPARAM)ShellView_CompareItems);
+    if (!shlview_sort_apply(This->sort))
+        SendMessageW(This->hWndList, LVM_SORTITEMS, (WPARAM)This->pSFParent, (LPARAM)ShellView_CompareItems);
 
     IFolderView2_SetRedraw(folderview, TRUE);
 
@@ -714,6 +600,7 @@ static LRESULT ShellView_OnCreate(IShellViewImpl *This)
     if (ShellView_CreateList(This))
     {
         ShellView_InitList(This);
+        This->sort = shlview_sort_create(This->hWndList, This->pSFParent, This->columns);
         ShellView_FillList(This);
     }
 
@@ -1000,6 +887,38 @@ static HRESULT ShellView_OpenSelectedItems(IShellViewImpl * This)
 }
 
 /**********************************************************
+ *	mark the view mode and sort order in the background menu
+ */
+static void ShellView_CheckBackgroundMenu(IShellViewImpl *This, HMENU menu)
+{
+    static const UINT view_modes[] = { FVM_ICON, FVM_SMALLICON, FVM_LIST, FVM_DETAILS };
+    static const UINT view_ids[] = { FCIDM_SHVIEW_BIGICON, FCIDM_SHVIEW_SMALLICON, FCIDM_SHVIEW_LISTVIEW,
+                                     FCIDM_SHVIEW_REPORTVIEW };
+    /* ids as merged by QueryContextMenu(FCIDM_SHVIEWFIRST) */
+    const UINT offset = FCIDM_SHVIEWFIRST - FCIDM_BASE;
+    DWORD style;
+    BOOL icons;
+    UINT i;
+
+    if (!This->hWndList) return;
+    style = GetWindowLongW(This->hWndList, GWL_STYLE);
+    icons = (style & LVS_TYPEMASK) == LVS_ICON || (style & LVS_TYPEMASK) == LVS_SMALLICON;
+
+    for (i = 0; i < ARRAY_SIZE(view_modes); i++)
+        if (This->FolderSettings.ViewMode == view_modes[i])
+            CheckMenuRadioItem(menu, FCIDM_SHVIEW_BIGICON + offset, FCIDM_SHVIEW_REPORTVIEW + offset,
+                    view_ids[i] + offset, MF_BYCOMMAND);
+
+    shlview_sort_check_menu(This->sort, menu, offset);
+
+    CheckMenuItem(menu, FCIDM_SHVIEW_AUTOARRANGE + offset,
+            MF_BYCOMMAND | ((style & LVS_AUTOARRANGE) ? MF_CHECKED : MF_UNCHECKED));
+    EnableMenuItem(menu, FCIDM_SHVIEW_AUTOARRANGE + offset, MF_BYCOMMAND | (icons ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, FCIDM_SHVIEW_SNAPTOGRID + offset,
+            MF_BYCOMMAND | (icons && !(style & LVS_AUTOARRANGE) ? MF_ENABLED : MF_GRAYED));
+}
+
+/**********************************************************
  *	ShellView_DoContextMenu()
  */
 static void ShellView_DoContextMenu(IShellViewImpl * This, WORD x, WORD y, BOOL bDefault)
@@ -1073,17 +992,21 @@ static void ShellView_DoContextMenu(IShellViewImpl * This, WORD x, WORD y, BOOL 
 
 	  BackgroundMenu_Constructor(This->pSFParent, FALSE, &IID_IContextMenu2, (void**)&pCM);
 	  IContextMenu2_QueryContextMenu(pCM, hMenu, 0, FCIDM_SHVIEWFIRST, FCIDM_SHVIEWLAST, 0);
+	  ShellView_CheckBackgroundMenu(This, hMenu);
 
 	  uCommand = TrackPopupMenu( hMenu, TPM_LEFTALIGN | TPM_RETURNCMD,x,y,0,This->hWnd,NULL);
 	  DestroyMenu(hMenu);
 
 	  TRACE("-- (%p)->(uCommand=0x%08x )\n",This, uCommand);
 
-	  ZeroMemory(&cmi, sizeof(cmi));
-	  cmi.cbSize = sizeof(cmi);
-          cmi.lpVerb = MAKEINTRESOURCEA(uCommand);
-	  cmi.hwnd = This->hWndParent;
-	  IContextMenu2_InvokeCommand(pCM, &cmi);
+	  if (uCommand > 0)
+	  {
+	    ZeroMemory(&cmi, sizeof(cmi));
+	    cmi.cbSize = sizeof(cmi);
+	    cmi.lpVerb = MAKEINTRESOURCEA(uCommand);
+	    cmi.hwnd = This->hWndParent;
+	    IContextMenu2_InvokeCommand(pCM, &cmi);
+	  }
 
 	  IContextMenu2_Release(pCM);
 	}
@@ -1279,15 +1202,29 @@ static LRESULT ShellView_OnCommand(IShellViewImpl * This,DWORD dwCmdID, DWORD dw
 	    CheckToolbar(This);
 	    break;
 
-	  /* the menu IDs for sorting are 0x30... see shell32.rc */
-	  case 0x30:
-	  case 0x31:
-	  case 0x32:
-	  case 0x33:
-            This->ListViewSortInfo.nHeaderID = dwCmdID - 0x30;
-	    This->ListViewSortInfo.bIsAscending = TRUE;
-	    This->ListViewSortInfo.nLastHeaderID = This->ListViewSortInfo.nHeaderID;
-	    SendMessageW(This->hWndList, LVM_SORTITEMS, (WPARAM) &This->ListViewSortInfo, (LPARAM)ShellView_ListViewCompareItems);
+	  /* the menu IDs for sorting are IDM_SHVIEW_SORT_NAME + column, see shell32.rc */
+	  case IDM_SHVIEW_SORT_NAME:
+	  case IDM_SHVIEW_SORT_SIZE:
+	  case IDM_SHVIEW_SORT_TYPE:
+	  case IDM_SHVIEW_SORT_DATE:
+	    shlview_sort_select_column(This->sort, dwCmdID - IDM_SHVIEW_SORT_NAME, FALSE);
+	    break;
+
+	  case IDM_SHVIEW_SORT_ASCENDING:
+	  case IDM_SHVIEW_SORT_DESCENDING:
+	    shlview_sort_set_ascending(This->sort, dwCmdID == IDM_SHVIEW_SORT_ASCENDING);
+	    break;
+
+	  case FCIDM_SHVIEW_AUTOARRANGE:
+	  {
+	    DWORD enable = (GetWindowLongW(This->hWndList, GWL_STYLE) & LVS_AUTOARRANGE) ? 0 : LVS_AUTOARRANGE;
+	    SetStyle(This, enable, LVS_AUTOARRANGE);
+	    if (enable) SendMessageW(This->hWndList, LVM_ARRANGE, LVA_DEFAULT, 0);
+	    break;
+	  }
+
+	  case FCIDM_SHVIEW_SNAPTOGRID:
+	    SendMessageW(This->hWndList, LVM_ARRANGE, LVA_SNAPTOGRID, 0);
 	    break;
 
 	  default:
@@ -1372,18 +1309,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	    break;
 
 	  case LVN_COLUMNCLICK:
-	    This->ListViewSortInfo.nHeaderID = lpnmlv->iSubItem;
-	    if(This->ListViewSortInfo.nLastHeaderID == This->ListViewSortInfo.nHeaderID)
-	    {
-	      This->ListViewSortInfo.bIsAscending = !This->ListViewSortInfo.bIsAscending;
-	    }
-	    else
-	    {
-	      This->ListViewSortInfo.bIsAscending = TRUE;
-	    }
-	    This->ListViewSortInfo.nLastHeaderID = This->ListViewSortInfo.nHeaderID;
-
-	    SendMessageW(lpnmlv->hdr.hwndFrom, LVM_SORTITEMS, (WPARAM) &This->ListViewSortInfo, (LPARAM)ShellView_ListViewCompareItems);
+	    shlview_sort_select_column(This->sort, lpnmlv->iSubItem, TRUE);
 	    break;
 
 	  case LVN_GETDISPINFOA:
@@ -1636,6 +1562,7 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
         case SHCNE_CREATE:
             pidl = ILClone(ILFindLastID(pidls[0]));
             shellview_add_item(This, pidl);
+            shlview_sort_apply(This->sort);
             break;
         case SHCNE_RMDIR:
         case SHCNE_DELETE:
@@ -1646,7 +1573,8 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
         }
         case SHCNE_RENAMEFOLDER:
         case SHCNE_RENAMEITEM:
-            LV_RenameItem(This, pidls[0], pidls[1]);
+            if (LV_RenameItem(This, pidls[0], pidls[1]))
+                shlview_sort_apply(This->sort);
             break;
         case SHCNE_UPDATEITEM:
 	    break;
@@ -1695,10 +1623,16 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
           case WM_SETFONT:      return SendMessageW(pThis->hWndList, WM_SETFONT, wParam, lParam);
           case WM_GETFONT:      return SendMessageW(pThis->hWndList, WM_GETFONT, wParam, lParam);
 
-	  case WM_DESTROY:	
+	  case WM_DESTROY:
+			{
+				struct shlview_sort *sort = pThis->sort;
+
 				SHChangeNotifyDeregister(pThis->hNotify);
 				RevokeDragDrop(pThis->hWnd);
-	                        break;
+				pThis->sort = NULL;
+				shlview_sort_destroy(sort);
+				break;
+			}
 
 	  case WM_ERASEBKGND:
 	    if ((pThis->FolderSettings.fFlags & FWF_DESKTOP) ||
@@ -1794,7 +1728,12 @@ static ULONG WINAPI IShellView_fnRelease(IShellView3 *iface)
 
 	if (!refCount)
 	{
+	  struct shlview_sort *sort = This->sort;
+
 	  TRACE(" destroying IShellView(%p)\n",This);
+
+	  This->sort = NULL;
+	  shlview_sort_destroy(sort);
 
 	  DestroyWindow(This->hWndList);
 

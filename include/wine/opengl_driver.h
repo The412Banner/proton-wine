@@ -242,6 +242,12 @@ struct opengl_drawable_funcs
 #define GL_FLUSH_UPDATED       0x04
 #define GL_FLUSH_PRESENT       0x08
 #define GL_FLUSH_FORCE_SWAP    0x10
+#define GL_FLUSH_FRONT_PENDING 0x20 /* present a front buffer swap skipped earlier */
+
+/* returned by the swap of drivers emulating front buffer drawing with swaps, and by
+ * p_wgl_context_flush, when the front buffer swap was held back: the drawing is still
+ * in the back buffer, which must not be overwritten with the front buffer */
+#define GL_SWAP_HELD 2
 
 /* a driver opengl drawable, either a client surface of a pbuffer */
 struct opengl_drawable

@@ -120,6 +120,11 @@ struct wayland_gl_drawable
     BOOL present_opaque;
     BOOL swap_interval_initialized;
     BOOL manual_frame_throttle;
+    BOOL front_swap;          /* the next swap presents front buffer drawing */
+    BOOL front_skipped;       /* a front buffer swap was skipped */
+    DWORD front_swap_time;    /* tick count of the last front buffer swap */
+    BOOL raw;                 /* has the size of the window on screen (fullscreen hack) */
+    BOOL overlay_surface;     /* the Steam overlay bridge was told its surface */
 };
 
 static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawable *base)
@@ -127,9 +132,46 @@ static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawa
     return CONTAINING_RECORD(base, struct wayland_gl_drawable, base);
 }
 
+/* Where Steam draws its overlay into the frames of OpenGL applications, win32u
+ * loads the Steam overlay bridge and calls it before a frame is swapped (see
+ * steam_overlay_opengl_dispatch() there). The bridge also shows the pointer
+ * cursor of the open overlay, as a child surface. The only surface it knows,
+ * from its pointer events, is the toplevel one: that is below the client
+ * surface which shows the frames, and it isn't committed with every frame,
+ * which adding a child surface needs. Tell the bridge the surface that a frame
+ * goes to, and take it back before the drawable, which keeps the surface
+ * alive, is gone. */
+typedef void (*steam_overlay_surface_func)(struct wl_surface *wl_surface);
+static steam_overlay_surface_func steam_overlay_surface_shown;
+static steam_overlay_surface_func steam_overlay_surface_destroyed;
+static pthread_once_t steam_overlay_surface_once = PTHREAD_ONCE_INIT;
+
+static void steam_overlay_surface_init(void)
+{
+    steam_overlay_surface_func shown, destroyed;
+    void *handle;
+
+    /* only where win32u has loaded it */
+    if (!(handle = dlopen("liblsteamclient_overlay_bridge.so.1", RTLD_NOW | RTLD_NOLOAD))) return;
+
+    shown = (steam_overlay_surface_func)dlsym(handle, "ge_overlay_external_wayland_opengl_surface");
+    destroyed = (steam_overlay_surface_func)dlsym(handle, "ge_overlay_external_wayland_opengl_surface_destroyed");
+    if (!shown || !destroyed)
+    {
+        dlclose(handle);
+        return;
+    }
+    steam_overlay_surface_destroyed = destroyed;
+    steam_overlay_surface_shown = shown;
+}
+
 static void wayland_drawable_destroy(struct opengl_drawable *base)
 {
     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
+    struct wayland_client_surface *surface = impl_from_client_surface(base->client);
+
+    if (gl->overlay_surface && surface->wl_surface)
+        steam_overlay_surface_destroyed(surface->wl_surface);
     if (gl->wl_egl_window) wl_egl_window_destroy(gl->wl_egl_window);
 }
 
@@ -138,12 +180,22 @@ static EGLConfig egl_config_for_format(int format)
     return egl->configs[(format - 1) % egl->config_count];
 }
 
+/* With the fullscreen hack win32u scales what the application draws into the
+ * drawable, which has the size that the window has on screen then. */
+static UINT wayland_gl_drawable_dpi(HWND hwnd, BOOL raw)
+{
+    UINT dpi = raw ? NtUserGetWinMonitorDpi(hwnd, MDT_WINE_RAW_DPI) : 0;
+
+    return dpi ? dpi : NtUserGetDpiForWindow(hwnd);
+}
+
 static void wayland_gl_drawable_sync_size(struct wayland_gl_drawable *gl)
 {
     int client_width, client_height;
     RECT client_rect = {0};
 
-    NtUserGetClientRect(gl->base.client->hwnd, &client_rect, NtUserGetDpiForWindow(gl->base.client->hwnd));
+    NtUserGetClientRect(gl->base.client->hwnd, &client_rect,
+                        wayland_gl_drawable_dpi(gl->base.client->hwnd, gl->raw));
     client_width = client_rect.right - client_rect.left;
     client_height = client_rect.bottom - client_rect.top;
     if (client_width == 0 || client_height == 0) client_width = client_height = 1;
@@ -221,6 +273,17 @@ static BOOL wayland_gl_drawable_recreate_egl_surface(struct wayland_gl_drawable 
     return TRUE;
 }
 
+/* The driver throttles to frame callbacks itself: an EGL surface starts with a
+ * swap interval of one, with which the swap would wait for them. */
+static void wayland_gl_drawable_init_swap_interval(struct wayland_gl_drawable *gl)
+{
+    gl->manual_frame_throttle = funcs->p_eglSwapInterval(egl->display, 0);
+    gl->swap_interval_initialized = TRUE;
+    if (!gl->manual_frame_throttle)
+        WARN("Failed to disable the EGL swap interval; retaining native throttling (error %#x).\n",
+             funcs->p_eglGetError());
+}
+
 static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable)
 {
     EGLConfig config = egl_config_for_format(format);
@@ -229,11 +292,11 @@ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struc
     struct wayland_gl_drawable *gl;
     RECT rect;
 
-    TRACE("hwnd=%p format=%d\n", hwnd, format);
+    TRACE("hwnd=%p raw=%d format=%d\n", hwnd, raw, format);
 
     if ((previous = *drawable) && previous->format == format) return TRUE;
 
-    NtUserGetClientRect(hwnd, &rect, NtUserGetDpiForWindow(hwnd));
+    NtUserGetClientRect(hwnd, &rect, wayland_gl_drawable_dpi(hwnd, raw));
     if (rect.right == rect.left) rect.right = rect.left + 1;
     if (rect.bottom == rect.top) rect.bottom = rect.top + 1;
 
@@ -249,6 +312,7 @@ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struc
     gl->base.buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
     gl->base.buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
     gl->config = config;
+    gl->raw = raw;
     gl->present_opaque = egl->has_EGL_EXT_present_opaque;
     gl->attachment_generation = ReadAcquire(&client->attachment_generation);
 
@@ -277,6 +341,9 @@ static void wayland_init_egl_platform(struct egl_platform *platform)
     egl = platform;
 }
 
+static BOOL wayland_drawable_swap(struct opengl_drawable *base);
+static const struct wl_callback_listener gl_throttle_listener;
+
 static void wayland_drawable_flush(struct opengl_drawable *base, UINT flags)
 {
     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
@@ -286,6 +353,57 @@ static void wayland_drawable_flush(struct opengl_drawable *base, UINT flags)
     /* Since context_flush is called from operations that may latch the native size,
      * perform any pending resizes before calling them. */
     if (flags & GL_FLUSH_UPDATED) wayland_gl_drawable_sync_size(gl);
+
+    /* Front buffer drawing is emulated with a swap per flush (we have no front
+     * buffer), see wayland_drawable_swap(). */
+    if (flags & GL_FLUSH_FORCE_SWAP) gl->front_swap = TRUE;
+    if ((flags & GL_FLUSH_FRONT_PENDING) && gl->front_skipped)
+    {
+        TRACE("presenting a skipped front buffer swap\n");
+        gl->front_swap = FALSE;
+        gl->front_skipped = FALSE;
+        wayland_drawable_swap(base);
+    }
+}
+
+/* Applications drawing to the front buffer (ddraw games blitting to the
+ * primary) may flush it thousands of times per second, and every swap waits for
+ * the compositor to release a buffer, limiting them to the refresh rate. Skip
+ * front buffer swaps until the compositor shows the previous one, the drawing
+ * stays in the back buffer for the next swap, and wined3d presents a skipped
+ * one when the application stops drawing (Lords of Magic). */
+static BOOL wayland_drawable_skip_front_swap(struct wayland_gl_drawable *gl,
+                                             struct wayland_client_surface *surface)
+{
+    static int enabled = -1;
+    DWORD now = NtGetTickCount();
+
+    if (enabled == -1)
+    {
+        const char *env = getenv("WINE_WAYLAND_FRONT_SWAP_THROTTLE");
+        enabled = !env || atoi(env);
+    }
+    if (!enabled) return FALSE;
+
+    if (ReadPointerAcquire((void * const volatile *)&surface->wl_callback) &&
+        now - gl->front_swap_time < 100)
+    {
+        gl->front_skipped = TRUE;
+        return TRUE;
+    }
+
+    if (!ReadPointerAcquire((void * const volatile *)&surface->wl_callback))
+    {
+        struct wl_callback *callback;
+
+        if (surface->throttle) NtResetEvent(surface->throttle, NULL);
+        callback = wl_surface_frame(surface->wl_surface);
+        wl_callback_add_listener(callback, &gl_throttle_listener, gl->base.client);
+        InterlockedExchangePointer((void **)&surface->wl_callback, callback);
+    }
+    gl->front_swap_time = now;
+    gl->front_skipped = FALSE;
+    return FALSE;
 }
 
 static void wayland_gl_frame_done(void *data, struct wl_callback *wl_callback, uint32_t callback_data)
@@ -315,19 +433,33 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
     struct wayland_client_surface *surface = impl_from_client_surface(base->client);
     struct wl_callback *callback;
     LONG attachment_generation;
-    BOOL fallback_bound = FALSE;
+    BOOL fallback_bound = FALSE, stale;
     EGLint error;
+
+    if (gl->front_swap)
+    {
+        gl->front_swap = FALSE;
+        if (surface->toplevel && surface->wl_surface && wayland_drawable_skip_front_swap(gl, surface))
+            return GL_SWAP_HELD;
+    }
+
+    /* The drawable presents through host WSI like a swapchain: it takes the
+     * window by presenting, and the frame is dropped where the surface has to
+     * stay hidden, see wayland_client_surface_prepare_present(). */
+    if (!client_surface_prepare_present(base->client, FALSE, TRUE)) return TRUE;
 
     client_surface_present(base->client);
     if (!surface->toplevel && !surface->hwnd_dmabuf_producer)
         return TRUE;
 
+    /* The client surface got a new role since the EGL surface was made. Some
+     * EGL implementations invalidate the EGL surface then, so it is made anew,
+     * but the frame that the application has just drawn is in the old one:
+     * present that first, and renew the surface for the next frame. Where the
+     * old one is invalid, binding or swapping it fails, and the surface is
+     * renewed below without the frame. */
     attachment_generation = ReadAcquire(&surface->attachment_generation);
-    if (gl->attachment_generation != attachment_generation)
-    {
-        if (!wayland_gl_drawable_recreate_egl_surface(gl)) return TRUE;
-        gl->attachment_generation = attachment_generation;
-    }
+    stale = gl->attachment_generation != attachment_generation;
 
     if (!funcs->p_eglGetCurrentContext())
     {
@@ -343,24 +475,25 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
             }
         }
 
-        if (!funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
-                                     gl->base.surface, egl_fallback_context))
+        fallback_bound = funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
+                                                 gl->base.surface, egl_fallback_context);
+        /* An invalid surface cannot be bound either. */
+        if (!fallback_bound && stale && wayland_gl_drawable_recreate_egl_surface(gl))
+        {
+            gl->attachment_generation = attachment_generation;
+            stale = FALSE;
+            fallback_bound = funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
+                                                     gl->base.surface, egl_fallback_context);
+        }
+        if (!fallback_bound)
         {
             ERR("Failed to bind fallback EGL context with error %#x.\n",
                 funcs->p_eglGetError());
             return TRUE;
         }
-        fallback_bound = TRUE;
     }
 
-    if (!gl->swap_interval_initialized)
-    {
-        gl->manual_frame_throttle = funcs->p_eglSwapInterval(egl->display, 0);
-        gl->swap_interval_initialized = TRUE;
-        if (!gl->manual_frame_throttle)
-            WARN("Failed to disable the EGL swap interval; retaining native throttling (error %#x).\n",
-                 funcs->p_eglGetError());
-    }
+    if (!gl->swap_interval_initialized) wayland_gl_drawable_init_swap_interval(gl);
 
     if (gl->manual_frame_throttle && abs(base->interval))
     {
@@ -382,17 +515,31 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
             InterlockedExchangePointer((void **)&surface->wl_callback, callback);
         }
     }
+    if (surface->toplevel && surface->wl_surface && !surface->hwnd_dmabuf_producer)
+    {
+        pthread_once(&steam_overlay_surface_once, steam_overlay_surface_init);
+        if (steam_overlay_surface_shown)
+        {
+            gl->overlay_surface = TRUE;
+            steam_overlay_surface_shown(surface->wl_surface);
+        }
+    }
+
     if (!funcs->p_eglSwapBuffers(egl->display, gl->base.surface))
     {
         error = funcs->p_eglGetError();
-        if (error == EGL_BAD_SURFACE && wayland_gl_drawable_recreate_egl_surface(gl))
+        if ((stale || error == EGL_BAD_SURFACE) && wayland_gl_drawable_recreate_egl_surface(gl))
         {
             gl->attachment_generation = ReadAcquire(&surface->attachment_generation);
+            /* The new surface is swapped right away: set its interval first. */
+            wayland_gl_drawable_init_swap_interval(gl);
             if (funcs->p_eglSwapBuffers(egl->display, gl->base.surface)) goto done;
             error = funcs->p_eglGetError();
         }
         ERR("eglSwapBuffers failed with error %#x.\n", error);
     }
+    else if (stale && wayland_gl_drawable_recreate_egl_surface(gl))
+        gl->attachment_generation = attachment_generation;
 
 done:
     if (fallback_bound &&

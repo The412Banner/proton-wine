@@ -24,6 +24,10 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -37,6 +41,100 @@
 #include "wine/unixlib.h"
 
 #include "unix_private.h"
+
+/* whether the first application collection of a HID report descriptor is a keyboard */
+static BOOL is_keyboard_report_descriptor(const unsigned char *desc, unsigned int len)
+{
+    unsigned int i, j, size, value, usage = 0, usage_page = 0;
+    BOOL has_usage = FALSE, long_usage = FALSE;
+
+    for (i = 0; i < len; i += 1 + size)
+    {
+        if (desc[i] == 0xfe) /* long item */
+        {
+            if (i + 1 >= len) break;
+            size = 2 + desc[i + 1];
+            continue;
+        }
+
+        if ((size = desc[i] & 3) == 3) size = 4;
+        if (i + 1 + size > len) break;
+        for (value = 0, j = 0; j < size; j++) value |= desc[i + 1 + j] << (8 * j);
+
+        switch (desc[i] & 0xfc)
+        {
+        case 0x04: /* usage page */
+            usage_page = value;
+            break;
+        case 0x08: /* usage, the first one names the collection */
+            if (has_usage) break;
+            has_usage = TRUE;
+            long_usage = size == 4;
+            usage = value;
+            break;
+        case 0xa0: /* collection */
+            if (value != 1 /* application */ || !has_usage) return FALSE;
+            if (!long_usage) usage |= usage_page << 16;
+            return usage == 0x00010006; /* generic desktop, keyboard */
+        default:
+            if (!(desc[i] & 0x0c)) has_usage = FALSE; /* other main items */
+            break;
+        }
+    }
+
+    return FALSE;
+}
+
+/* Keyboards with analog keys can report a joystick on their keyboard
+ * interface. As a game controller it takes the slot of a real one, and games
+ * switch to it when the real controller is unplugged.
+ *
+ * Tell whether the joystick at devnode belongs to a keyboard: on USB, when its
+ * HID interface is a boot keyboard, and for a device without USB interface,
+ * such as a Bluetooth one, when its report descriptor starts with a keyboard.
+ * PROTON_ENABLE_KEYBOARD_GAMEPADS=1 keeps such joysticks. */
+BOOL is_keyboard_joystick(const char *devnode)
+{
+    static const char * const attrs[] = {"bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"};
+    static const int boot_keyboard[] = {3 /* HID */, 1 /* boot */, 1 /* keyboard */};
+    const char *env = getenv("PROTON_ENABLE_KEYBOARD_GAMEPADS"), *name;
+    unsigned char desc[4096];
+    char path[128], buffer[8];
+    int fd, len, size;
+    unsigned int i;
+
+    if (env && env[0] == '1' && !env[1]) return FALSE;
+    if (!devnode || !(name = strrchr(devnode, '/')) || strlen(++name) > 32) return FALSE;
+
+    if (!strncmp(name, "event", 5) || !strncmp(name, "js", 2))
+        len = snprintf(path, sizeof(path), "/sys/class/input/%s/device/device", name);
+    else if (!strncmp(name, "hidraw", 6))
+        len = snprintf(path, sizeof(path), "/sys/class/hidraw/%s/device", name);
+    else return FALSE;
+
+    /* only a HID device has a report descriptor */
+    snprintf(path + len, sizeof(path) - len, "/report_descriptor");
+    if ((fd = open(path, O_RDONLY)) < 0) return FALSE;
+    size = read(fd, desc, sizeof(desc));
+    close(fd);
+
+    /* on USB, the parent of the HID device is its interface */
+    snprintf(path + len, sizeof(path) - len, "/../%s", attrs[0]);
+    if (access(path, F_OK)) return size > 0 && is_keyboard_report_descriptor(desc, size);
+
+    for (i = 0; i < ARRAY_SIZE(attrs); i++)
+    {
+        snprintf(path + len, sizeof(path) - len, "/../%s", attrs[i]);
+        if ((fd = open(path, O_RDONLY)) < 0) return FALSE;
+        size = read(fd, buffer, sizeof(buffer) - 1);
+        close(fd);
+        if (size <= 0) return FALSE;
+        buffer[size] = 0;
+        if (strtol(buffer, NULL, 16) != boot_keyboard[i]) return FALSE;
+    }
+
+    return TRUE;
+}
 
 struct mouse_device
 {

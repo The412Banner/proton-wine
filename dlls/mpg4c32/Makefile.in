@@ -1,0 +1,7 @@
+MODULE       = mpg4c32.dll
+IMPORTS      = uuid user32 mfplat mfuuid
+DELAYIMPORTS = winedmo
+
+SOURCES = \
+	mpg4c32.c \
+	mpg4c32.rc

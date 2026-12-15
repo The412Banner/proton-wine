@@ -1593,6 +1593,7 @@ struct x11drv_window_surface
     int                   y_offset;
     RECT                 *clip_rects;
     unsigned int          clip_rect_count;
+    BOOL                  clip_by_children;
 };
 
 static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
@@ -1809,8 +1810,18 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     const unsigned char *src = color_bits;
     unsigned char *dst = (unsigned char *)ximage->data;
     RECT rect = *surface_rect;
+    BOOL clip_by_children;
 
     OffsetRect( &rect, surface->x_offset, surface->y_offset );
+
+    /* The GL drawable of an exclusive fullscreen window has holes over the
+     * children drawn into the surface, don't draw over the rest of it. */
+    clip_by_children = present_window_has_visible_children( window_surface->hwnd );
+    if (clip_by_children != surface->clip_by_children)
+    {
+        XSetSubwindowMode( gdi_display, surface->gc, clip_by_children ? ClipByChildren : IncludeInferiors );
+        surface->clip_by_children = clip_by_children;
+    }
 
     if (alpha_bits == -1)
     {
@@ -1981,7 +1992,8 @@ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
 
         if (style & WS_VISIBLE && !(style & WS_MINIMIZE)) return FALSE;
     }
-    if (data->client_window) return TRUE; /* draw directly to the window */
+    /* an exclusive fullscreen GL window draws its children scaled into its surface */
+    if (data->client_window && !present_window_has_visible_children( data->hwnd )) return TRUE; /* draw directly to the window */
     if (!client_side_graphics) return TRUE; /* draw directly to the window */
     return FALSE;
 }
@@ -2034,8 +2046,16 @@ void set_surface_window_rects( struct window_surface *window_surface, const stru
         XRectangle *xrects;
 
         window_surface_lock( window_surface );
-        surface->x_offset = max( rects->window.left - rects->visible.left, 0 );
-        surface->y_offset = max( rects->window.top - rects->visible.top, 0 );
+        /* a surface with a border around scaled contents (win32u for scaled
+         * fullscreen windows) covers the visible rect rather than the window */
+        if (window_surface->rect.right - window_surface->rect.left >= rects->visible.right - rects->visible.left &&
+            window_surface->rect.bottom - window_surface->rect.top >= rects->visible.bottom - rects->visible.top)
+            surface->x_offset = surface->y_offset = 0;
+        else
+        {
+            surface->x_offset = max( rects->window.left - rects->visible.left, 0 );
+            surface->y_offset = max( rects->window.top - rects->visible.top, 0 );
+        }
         window_surface_unlock( window_surface );
 
         if (surface->clip_rects && (xrects = xrectangles_from_rects( surface->clip_rects, surface->clip_rect_count,

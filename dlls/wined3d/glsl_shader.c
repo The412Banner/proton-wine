@@ -12986,7 +12986,10 @@ static DWORD glsl_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_bli
     GL_EXTCALL(glUseProgram(0));
 
     if (dst_texture->swapchain && (dst_texture->swapchain->front_buffer == dst_texture))
+    {
         gl_info->gl_ops.gl.p_glFlush();
+        dst_texture->swapchain->front_flush_pending = true;
+    }
 
     if (staging_texture)
         wined3d_texture_decref(staging_texture);

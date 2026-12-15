@@ -811,6 +811,7 @@ static void process_destroy( struct object *obj )
     assert( !process->sigkill_timeout );  /* timeout should hold a reference to the process */
 
     close_process_handles( process );
+    release_kept_inproc_syncs( process );
     set_process_startup_state( process, STARTUP_ABORTED );
 
     if (process->job)
@@ -1016,6 +1017,7 @@ static void process_killed( struct process *process )
     process->desktop = 0;
     cancel_terminating_process_asyncs( process );
     close_process_handles( process );
+    release_kept_inproc_syncs( process );
     if (process->idle_event) release_object( process->idle_event );
     process->idle_event = NULL;
     assert( !process->console );
@@ -1880,8 +1882,11 @@ DECL_HANDLER(grant_process_admin_token)
     if (!(process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
         return;
 
+    /* Keep the process in its session. The desktop process of a service is in
+     * session 0: with a token of the default session its children would be in
+     * another session than itself, and look for named objects there. */
     if ((token = token_create_admin( TRUE, SecurityIdentification,
-                                     TokenElevationTypeDefault, default_session_id )))
+                                     TokenElevationTypeDefault, process->session_id )))
     {
         release_object( process->token );
         process->token = token;

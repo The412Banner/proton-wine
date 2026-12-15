@@ -39,6 +39,17 @@ static HINSTANCE IR50_32_hModule;
 #define compare_fourcc(fcc1, fcc2) (((fcc1)^(fcc2))&~0x20202020)
 
 DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV50, MAKEFOURCC('I','V','5','0'));
+DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV31, MAKEFOURCC('I','V','3','1'));
+DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV32, MAKEFOURCC('I','V','3','2'));
+
+/* Indeo 3 (ir32_32 on Windows) decodes through the same winedmo decoder */
+static const GUID *get_input_subtype( DWORD compression )
+{
+    if (!compare_fourcc( compression, IV50_MAGIC )) return &MFVideoFormat_IV50;
+    if (!compare_fourcc( compression, mmioFOURCC('I','V','3','1') )) return &MFVideoFormat_IV31;
+    if (!compare_fourcc( compression, mmioFOURCC('I','V','3','2') )) return &MFVideoFormat_IV32;
+    return NULL;
+}
 
 static inline UINT64
 make_uint64( UINT32 high, UINT32 low )
@@ -57,7 +68,7 @@ IV50_Open( const ICINFO *icinfo )
     if ( icinfo && compare_fourcc( icinfo->fccType, ICTYPE_VIDEO ) )
         return 0;
 
-    if ( FAILED(winegstreamer_create_video_decoder( &decoder )) )
+    if ( FAILED(winedmo_create_video_decoder( &decoder )) )
         return 0;
 
     return (LRESULT)decoder;
@@ -74,7 +85,7 @@ static LRESULT decompress_query( ICDECOMPRESSEX *params )
     TRACE("in->compr   = %#lx\n", in->bmiHeader.biCompression);
     TRACE("in offset (%d,%d), size %dx%d\n", params->xSrc, params->ySrc, params->dxSrc, params->dySrc);
 
-    if (compare_fourcc(in->bmiHeader.biCompression, IV50_MAGIC))
+    if (!get_input_subtype( in->bmiHeader.biCompression ))
     {
         TRACE("can't do %#lx compression\n", in->bmiHeader.biCompression);
         return ICERR_BADFORMAT;
@@ -130,7 +141,7 @@ IV50_DecompressGetFormat( LPBITMAPINFO in, LPBITMAPINFO out )
 {
     TRACE("ICM_DECOMPRESS_GETFORMAT %p %p\n", in, out);
 
-    if (compare_fourcc(in->bmiHeader.biCompression, IV50_MAGIC))
+    if (!get_input_subtype( in->bmiHeader.biCompression ))
         return ICERR_BADFORMAT;
 
     if ( out )
@@ -187,7 +198,8 @@ static LRESULT decompress_begin( IMFTransform *decoder, ICDECOMPRESSEX *params )
     }
 
     if ( FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video )) ||
-         FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_SUBTYPE, &MFVideoFormat_IV50 )) )
+         !get_input_subtype( in->bmiHeader.biCompression ) ||
+         FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_SUBTYPE, get_input_subtype( in->bmiHeader.biCompression ) )) )
         goto done;
     if ( FAILED(IMFMediaType_SetUINT64(
                     input_type, &MF_MT_FRAME_SIZE,
@@ -224,13 +236,28 @@ static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
     BYTE *data;
     HRESULT hr;
     LRESULT r = ICERR_INTERNAL;
+    DWORD src_size = params->lpbiSrc->biSizeImage, dst_size = params->lpbiDst->biSizeImage, length;
+    MEMORY_BASIC_INFORMATION info;
 
-    TRACE( "decoder %p, params %p.\n", decoder, params );
+    /* Callers of ICDecompress may pass the stream format, whose image size is
+     * the uncompressed one (Age of Wonders' Indeo 3 intro): don't read past
+     * the memory holding the frame, the decoder finds its size in the frame. */
+    if (VirtualQuery( params->lpSrc, &info, sizeof(info) ) && info.State == MEM_COMMIT)
+    {
+        SIZE_T avail = (BYTE *)info.BaseAddress + info.RegionSize - (BYTE *)params->lpSrc;
+        if (avail < src_size) src_size = avail;
+    }
+
+    /* the size of uncompressed images may be left as 0 */
+    if (!dst_size)
+        dst_size = ((params->lpbiDst->biWidth * params->lpbiDst->biBitCount / 8 + 3) & ~3) * abs( params->lpbiDst->biHeight );
+
+    TRACE( "decoder %p, params %p, src size %lu, dst size %lu.\n", decoder, params, src_size, dst_size );
 
     if ( FAILED(MFCreateSample( &in_sample )) )
         return ICERR_INTERNAL;
 
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiSrc->biSizeImage, &in_buf )) )
+    if ( FAILED(MFCreateMemoryBuffer( src_size, &in_buf )) )
         goto done;
 
     if ( FAILED(IMFSample_AddBuffer( in_sample, in_buf )) )
@@ -239,7 +266,7 @@ static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
     if ( FAILED(MFCreateSample( &out_sample )) )
         goto done;
 
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiDst->biSizeImage, &out_buf )) )
+    if ( FAILED(MFCreateMemoryBuffer( dst_size, &out_buf )) )
         goto done;
 
     if ( FAILED(IMFSample_AddBuffer( out_sample, out_buf )) )
@@ -248,16 +275,19 @@ static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
     if ( FAILED(IMFMediaBuffer_Lock( in_buf, &data, NULL, NULL )))
         goto done;
 
-    memcpy( data, params->lpSrc, params->lpbiSrc->biSizeImage );
+    memcpy( data, params->lpSrc, src_size );
 
     if ( FAILED(IMFMediaBuffer_Unlock( in_buf )) )
         goto done;
 
-    if ( FAILED(IMFMediaBuffer_SetCurrentLength( in_buf, params->lpbiSrc->biSizeImage )) )
+    if ( FAILED(IMFMediaBuffer_SetCurrentLength( in_buf, src_size )) )
         goto done;
 
-    if ( FAILED(IMFTransform_ProcessInput( decoder, 0, in_sample, 0 )) )
+    if ( FAILED(hr = IMFTransform_ProcessInput( decoder, 0, in_sample, 0 )) )
+    {
+        WARN( "ProcessInput failed, hr %#lx.\n", hr );
         goto done;
+    }
 
     memset( &mft_buf, 0, sizeof(mft_buf) );
     mft_buf.pSample = out_sample;
@@ -273,8 +303,14 @@ static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
         LONG stride = (width + 3) & ~3;
         BYTE *output = params->lpDst;
 
-        if ( FAILED(IMFMediaBuffer_Lock( out_buf, &data, NULL, NULL )))
+        if ( FAILED(IMFMediaBuffer_Lock( out_buf, &data, NULL, &length )))
             goto done;
+        if (length < stride * params->dyDst)
+        {
+            WARN( "output buffer too small, %lu < %ld\n", length, stride * params->dyDst );
+            IMFMediaBuffer_Unlock( out_buf );
+            goto done;
+        }
 
         output += params->yDst * stride;
         output += params->xDst * depth;

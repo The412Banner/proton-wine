@@ -1,5 +1,5 @@
 MODULE    = plugplay.exe
-IMPORTS   = advapi32 rpcrt4 user32
+IMPORTS   = advapi32 rpcrt4 user32 win32u
 
 EXTRADLLFLAGS = -mconsole -municode
 

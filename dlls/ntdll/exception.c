@@ -191,6 +191,41 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 }
 
 
+/* MinGW's winpthreads registers a vectored handler that continues execution
+ * for the MSVC thread name exception, and every DLL statically linking it
+ * (DXVK before Proton 11's toolchain) did that for the whole process. Some
+ * applications came to rely on it: Skyrim Together raises the exception from
+ * code Wine can't unwind, so without it the process exits with 0x406d1388.
+ * Do the same for it, after the application's own vectored handlers, once the
+ * thread is named. WINE_CONTINUE_THREAD_NAME_EXCEPTION=1 or 0 forces it on or
+ * off for any process. */
+static BOOL continue_thread_name_exception( const EXCEPTION_RECORD *rec )
+{
+    static int enabled = -1;
+
+    if (rec->ExceptionCode != EXCEPTION_WINE_NAME_THREAD) return FALSE;
+    if (rec->NumberParameters < 1 || rec->ExceptionInformation[0] != 0x1000) return FALSE;
+
+    if (enabled == -1)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_CONTINUE_THREAD_NAME_EXCEPTION" );
+        WCHAR buffer[8];
+        UNICODE_STRING value = { 0, sizeof(buffer), buffer };
+
+        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length)
+            enabled = buffer[0] != '0';
+        else
+        {
+            const WCHAR *app = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *p;
+
+            if (app && (p = wcsrchr( app, '\\' ))) app = p + 1;
+            if (app && (p = wcsrchr( app, '/' ))) app = p + 1;
+            enabled = app && !wcsicmp( app, L"SkyrimTogether.exe" );
+        }
+    }
+    return enabled;
+}
+
 /*******************************************************************
  *		dispatch_exception
  */
@@ -267,6 +302,12 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
 
     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
         NtContinue( context, FALSE );
+
+    if (continue_thread_name_exception( rec ))
+    {
+        TRACE( "continuing after the thread name exception\n" );
+        NtContinue( context, FALSE );
+    }
 
     if ((status = call_seh_handlers( rec, context )) == STATUS_SUCCESS)
         NtContinue( context, FALSE );

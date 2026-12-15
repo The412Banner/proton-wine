@@ -1523,6 +1523,24 @@ static int server_connect(void)
 }
 
 
+/***********************************************************************
+ *           server_accepted_connection
+ *
+ * Wait for the first message on a new connection to the server socket.
+ * A server that is exiting closes its socket without accepting the
+ * connections that are still queued on it, and those are reset.
+ */
+static BOOL server_accepted_connection( int fd )
+{
+    char dummy;
+    ssize_t ret;
+
+    while ((ret = recv( fd, &dummy, 1, MSG_PEEK )) == -1 && errno == EINTR);
+    if (!ret) return FALSE;
+    return ret > 0 || errno != ECONNRESET;
+}
+
+
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_error.h>
@@ -1699,7 +1717,13 @@ size_t server_init_process(void)
         if (arch && strcmp( arch, "win32" ) && strcmp( arch, "win64" ) && strcmp( arch, "wow64" ))
             fatal_error( "WINEARCH set to invalid value '%s', it must be win32, win64, or wow64.\n", arch );
 
-        fd_socket = server_connect();
+        for (i = 0; ; i++)
+        {
+            fd_socket = server_connect();
+            /* the server exited without accepting us, the next connection starts a new one */
+            if (server_accepted_connection( fd_socket ) || i == 5) break;
+            close( fd_socket );
+        }
     }
 
     /* setup the signal mask */

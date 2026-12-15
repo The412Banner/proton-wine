@@ -171,13 +171,20 @@ typedef struct {
 /* Constructors */
 HRESULT FileOpenDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
 HRESULT FileSaveDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
+HRESULT COMDLG32_CreateOFNItemDialog(BOOL save, IFileDialog **dialog);
 
 /* Shared helper functions */
-void COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent, LPWSTR lpstrFile, LPWSTR lpstrPathAndFile);
+BOOL COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent, LPWSTR lpstrFile, LPWSTR lpstrPathAndFile);
 int FILEDLG95_ValidatePathAction(LPWSTR lpstrPathAndFile, IShellFolder **ppsf,
                                  HWND hwnd, DWORD flags, BOOL isSaveDlg, int defAction);
 int COMDLG32_SplitFileNames(LPWSTR lpstrEdit, UINT nStrLen, LPWSTR *lpstrFileList, UINT *sizeUsed);
 void FILEDLG95_OnOpenMessage(HWND hwnd, int idCaption, int idText);
+void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
+void FILEDLG95_MRU_save_filename(LPCWSTR filename);
+UINT COMDLG32_GetSavedViewMode(const WCHAR *value_name, UINT default_mode);
+void COMDLG32_SaveViewMode(const WCHAR *value_name, UINT mode, UINT initial_mode);
+void COMDLG32_FileNameAutoComplete(HWND control, PCIDLIST_ABSOLUTE folder, BOOL dirs_only);
+void COMDLG32_FileNameAutoCompleteFolder(HWND control, PCIDLIST_ABSOLUTE folder);
 
 extern BOOL GetFileName31A( OPENFILENAMEA *lpofn, UINT dlgType );
 extern BOOL GetFileName31W( OPENFILENAMEW *lpofn, UINT dlgType );

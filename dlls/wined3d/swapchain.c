@@ -953,9 +953,10 @@ static BOOL wined3d_gl_hwnd_dmabuf_ensure_channel(struct wined3d_swapchain_gl *s
         return FALSE;
     }
 
-    producer_id = InterlockedIncrement64(&wined3d_gl_hwnd_dmabuf_next_producer_id);
-    if (!producer_id)
-        producer_id = InterlockedIncrement64(&wined3d_gl_hwnd_dmabuf_next_producer_id);
+    /* Unique across processes: the consumer keeps a dead producer's slots
+     * cached under its id, and a replacement process must not reuse it. */
+    producer_id = ((UINT64)GetCurrentProcessId() << 32)
+            | (UINT32)InterlockedIncrement64(&wined3d_gl_hwnd_dmabuf_next_producer_id);
 
     ring->channel_fd = channel_fd;
     ring->channel_hwnd = hwnd;
@@ -1439,6 +1440,52 @@ static void swapchain_frontbuffer_updated(struct wined3d_swapchain *swapchain)
     wined3d_texture_load_location(front_buffer, 0, context, front_buffer->resource.draw_binding);
     context_release(context);
     SetRectEmpty(&swapchain->front_buffer_update);
+}
+
+static const struct wined3d_swapchain_ops swapchain_gl_ops;
+
+/* Present the front buffer again, so that overlays drawn by present hooks
+ * (e.g. the Steam overlay) keep updating while the application presents
+ * rarely. A flush with the front buffer bound presents it without a swap.
+ * Context activation is done here, called from the CS thread. */
+void wined3d_swapchain_refresh_front(struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_texture *front_buffer = swapchain->front_buffer;
+    struct wined3d_context_gl *context_gl;
+    struct wined3d_context *context;
+
+    if (!front_buffer || swapchain->swapchain_ops != &swapchain_gl_ops) return;
+
+    context = context_acquire(swapchain->device, front_buffer, 0);
+    context_gl = wined3d_context_gl(context);
+    if (context_gl->valid)
+    {
+        wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_DRAW_FRAMEBUFFER,
+                &front_buffer->resource, 0, NULL, 0, WINED3D_LOCATION_DRAWABLE);
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+        context_gl->gl_info->gl_ops.gl.p_glFlush();
+    }
+    context_release(context);
+}
+
+/* Ask the graphics driver to present front buffer drawing it held back, as
+ * winewayland does to avoid waiting for the compositor on every front buffer
+ * flush. Context activation is done here, called from the CS thread. */
+void wined3d_swapchain_flush_front(struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_texture *front_buffer = swapchain->front_buffer;
+    D3DKMT_ESCAPE escape = {0};
+    struct wined3d_context *context;
+
+    if (!front_buffer || swapchain->swapchain_ops != &swapchain_gl_ops) return;
+
+    context = context_acquire(swapchain->device, front_buffer, 0);
+    if (wined3d_context_gl(context)->valid)
+    {
+        escape.Type = D3DKMT_ESCAPE_FLUSH_FRONT_BUFFER_WINE;
+        D3DKMTEscape(&escape);
+    }
+    context_release(context);
 }
 
 static const struct wined3d_swapchain_ops swapchain_gl_ops =

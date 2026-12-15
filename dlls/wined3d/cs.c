@@ -3447,8 +3447,101 @@ static void poll_queries(struct wined3d_cs *cs)
     }
 }
 
+static void wined3d_cs_command_lock(const struct wined3d_cs *cs)
+{
+    if (cs->serialize_commands)
+        EnterCriticalSection(&wined3d_command_cs);
+}
+
+static void wined3d_cs_command_unlock(const struct wined3d_cs *cs)
+{
+    if (cs->serialize_commands)
+        LeaveCriticalSection(&wined3d_command_cs);
+}
+
+/* While the Steam overlay is open on X11, where Steam draws it in the present
+ * hooks, wake up regularly to present the front buffer again, see
+ * wined3d_swapchain_refresh_front(). winex11 sets the event. */
+static BOOL wined3d_cs_steam_overlay_open(void)
+{
+    static HANDLE event;
+    static int enabled = -1;
+    static ULONGLONG last_open_attempt;
+
+    if (enabled == -1)
+    {
+        const char *env = getenv("WINE_X11_STEAM_OVERLAY_REFRESH");
+        enabled = !env || atoi(env);
+    }
+    if (!enabled)
+        return FALSE;
+    if (!event)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (now - last_open_attempt < 1000)
+            return FALSE;
+        last_open_attempt = now;
+        if (!(event = OpenEventA(SYNCHRONIZE, FALSE, "__wine_x11_steam_overlay_present")))
+            return FALSE;
+    }
+    return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+}
+
+static void wined3d_cs_refresh_steam_overlay(struct wined3d_cs *cs)
+{
+    struct wined3d_device *device = cs->c.device;
+
+    if (!wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_DEFAULT])
+            || !wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_MAP]))
+        return;
+    if (!device->swapchain_count || !device->swapchains[0])
+        return;
+    wined3d_swapchain_refresh_front(device->swapchains[0]);
+}
+
+/* The graphics driver may hold front buffer drawing back to avoid waiting for
+ * the compositor (winewayland), have it presented once the application stops
+ * drawing to the front buffer, so its last contents get to the screen. */
+static struct wined3d_swapchain *wined3d_cs_front_flush_swapchain(struct wined3d_cs *cs)
+{
+    struct wined3d_device *device = cs->c.device;
+
+    if (!device->swapchain_count || !device->swapchains[0])
+        return NULL;
+    return device->swapchains[0]->front_flush_pending ? device->swapchains[0] : NULL;
+}
+
+static void wined3d_cs_flush_front(struct wined3d_cs *cs)
+{
+    static int enabled = -1;
+    struct wined3d_swapchain *swapchain;
+
+    if (enabled == -1)
+    {
+        const char *env = getenv("WINE_FRONT_BUFFER_FLUSH");
+        enabled = !env || atoi(env);
+    }
+    if (!enabled)
+        return;
+
+    if (!wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_DEFAULT])
+            || !wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_MAP]))
+        return;
+    if (!(swapchain = wined3d_cs_front_flush_swapchain(cs)))
+        return;
+    swapchain->front_flush_pending = false;
+    TRACE_(fps)("Flushing the front buffer of swapchain %p.\n", swapchain);
+    wined3d_swapchain_flush_front(swapchain);
+}
+
 static void wined3d_cs_wait_event(struct wined3d_cs *cs)
 {
+    static const LARGE_INTEGER overlay_timeout = {.QuadPart = 16 * -10000};
+    static const LARGE_INTEGER front_timeout = {.QuadPart = 10 * -10000};
+    BOOL overlay_open = wined3d_cs_steam_overlay_open();
+    BOOL front_pending = !!wined3d_cs_front_flush_swapchain(cs);
+    NTSTATUS status;
+
     static const LARGE_INTEGER query_timeout = {.QuadPart = WINED3D_CS_COMMAND_WAIT_WITH_QUERIES_TIMEOUT * -10};
     const LARGE_INTEGER *timeout = NULL;
 
@@ -3469,22 +3562,28 @@ static void wined3d_cs_wait_event(struct wined3d_cs *cs)
             && InterlockedCompareExchange(&cs->waiting_for_event, FALSE, TRUE))
         return;
 
+    if (overlay_open && (!timeout || timeout->QuadPart < overlay_timeout.QuadPart))
+        timeout = &overlay_timeout;
+    if (front_pending && (!timeout || timeout->QuadPart < front_timeout.QuadPart))
+        timeout = &front_timeout;
+
     if (pNtWaitForAlertByThreadId)
-        pNtWaitForAlertByThreadId(NULL, timeout);
+        status = pNtWaitForAlertByThreadId(NULL, timeout);
     else
-        NtWaitForSingleObject(cs->event, FALSE, timeout);
-}
+        status = NtWaitForSingleObject(cs->event, FALSE, timeout);
 
-static void wined3d_cs_command_lock(const struct wined3d_cs *cs)
-{
-    if (cs->serialize_commands)
-        EnterCriticalSection(&wined3d_command_cs);
-}
-
-static void wined3d_cs_command_unlock(const struct wined3d_cs *cs)
-{
-    if (cs->serialize_commands)
-        LeaveCriticalSection(&wined3d_command_cs);
+    if (overlay_open && status == STATUS_TIMEOUT)
+    {
+        wined3d_cs_command_lock(cs);
+        wined3d_cs_refresh_steam_overlay(cs);
+        wined3d_cs_command_unlock(cs);
+    }
+    else if (front_pending && status == STATUS_TIMEOUT)
+    {
+        wined3d_cs_command_lock(cs);
+        wined3d_cs_flush_front(cs);
+        wined3d_cs_command_unlock(cs);
+    }
 }
 
 static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d_cs_queue *queue)

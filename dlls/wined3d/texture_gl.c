@@ -308,7 +308,10 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
     checkGLcall("clear");
 
     if (flags & WINED3DCLEAR_TARGET && target->swapchain && target->swapchain->front_buffer == target)
+    {
         gl_info->gl_ops.gl.p_glFlush();
+        target->swapchain->front_flush_pending = true;
+    }
 
     context_release(context);
 }
@@ -885,7 +888,10 @@ static void texture2d_blt_fbo(struct wined3d_device *device, struct wined3d_cont
     checkGLcall("glBlitFramebuffer()");
 
     if (dst_location == WINED3D_LOCATION_DRAWABLE && dst_texture->swapchain->front_buffer == dst_texture)
+    {
         gl_info->gl_ops.gl.p_glFlush();
+        dst_texture->swapchain->front_flush_pending = true;
+    }
 
     if (dst_texture != dst_save_texture)
     {

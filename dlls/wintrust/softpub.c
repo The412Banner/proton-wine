@@ -829,6 +829,241 @@ static DWORD WINTRUST_VerifySigner(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
     return err;
 }
 
+static void *WINTRUST_GetMsgParam(CRYPT_PROVIDER_DATA *data, HCRYPTMSG msg,
+ DWORD type, DWORD index, DWORD *size)
+{
+    DWORD len;
+    void *buf;
+
+    if (!CryptMsgGetParam(msg, type, index, NULL, &len))
+        return NULL;
+    if (!(buf = data->psPfns->pfnAlloc(len)))
+        return NULL;
+    if (!CryptMsgGetParam(msg, type, index, buf, &len))
+    {
+        data->psPfns->pfnFree(buf);
+        return NULL;
+    }
+    if (size)
+        *size = len;
+    return buf;
+}
+
+/* Checks that hash is the hash of data with the algorithm hashOid. */
+static BOOL WINTRUST_HashMatches(LPCSTR hashOid, const BYTE *data, DWORD size,
+ const CRYPT_DATA_BLOB *hash)
+{
+    BYTE computed[64];
+    DWORD computedSize = sizeof(computed);
+    ALG_ID alg = CertOIDToAlgId(hashOid);
+
+    if (!alg || !CryptHashCertificate(0, alg, 0, data, size, computed,
+     &computedSize))
+        return FALSE;
+    return computedSize == hash->cbData &&
+     !memcmp(computed, hash->pbData, computedSize);
+}
+
+/* Checks the messageDigest attribute of a signer against the content. */
+static BOOL WINTRUST_CheckMessageDigest(const CMSG_SIGNER_INFO *signer,
+ const BYTE *content, DWORD size)
+{
+    DWORD i, len;
+
+    for (i = 0; i < signer->AuthAttrs.cAttr; i++)
+    {
+        const CRYPT_ATTRIBUTE *attr = &signer->AuthAttrs.rgAttr[i];
+        CRYPT_DATA_BLOB *digest;
+        BOOL ret;
+
+        if (strcmp(attr->pszObjId, szOID_RSA_messageDigest) ||
+         attr->cValue != 1)
+            continue;
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING,
+         attr->rgValue[0].pbData, attr->rgValue[0].cbData,
+         CRYPT_DECODE_ALLOC_FLAG, NULL, &digest, &len))
+            return FALSE;
+        ret = WINTRUST_HashMatches(signer->HashAlgorithm.pszObjId, content,
+         size, digest);
+        LocalFree(digest);
+        return ret;
+    }
+    return FALSE;
+}
+
+/* Decodes an RFC 3161 TSTInfo:
+ *  TSTInfo ::= SEQUENCE { version, policy, messageImprint, serialNumber,
+ *   genTime, ... }
+ *  messageImprint ::= SEQUENCE { hashAlgorithm, hashedMessage }
+ * Succeeds if the message imprint is the hash of signature, and returns
+ * genTime in time.
+ */
+static BOOL WINTRUST_DecodeTSTInfo(const BYTE *encoded, DWORD size,
+ const CRYPT_DATA_BLOB *signature, FILETIME *time)
+{
+    CRYPT_SEQUENCE_OF_ANY *tstInfo = NULL, *imprint = NULL, *alg = NULL;
+    CRYPT_DATA_BLOB *hash = NULL;
+    LPSTR *hashOid = NULL;
+    DWORD len;
+    BOOL ret = FALSE;
+
+    if (CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY, encoded,
+     size, CRYPT_DECODE_ALLOC_FLAG, NULL, &tstInfo, &len) &&
+     tstInfo->cValue >= 5 &&
+     CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY,
+     tstInfo->rgValue[2].pbData, tstInfo->rgValue[2].cbData,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &imprint, &len) &&
+     imprint->cValue == 2 &&
+     CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY,
+     imprint->rgValue[0].pbData, imprint->rgValue[0].cbData,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &alg, &len) &&
+     alg->cValue >= 1 &&
+     CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OBJECT_IDENTIFIER,
+     alg->rgValue[0].pbData, alg->rgValue[0].cbData,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &hashOid, &len) &&
+     CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING,
+     imprint->rgValue[1].pbData, imprint->rgValue[1].cbData,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &hash, &len))
+    {
+        if (!WINTRUST_HashMatches(*hashOid, signature->pbData,
+         signature->cbData, hash))
+            WARN("timestamp is for a different signature\n");
+        else
+        {
+            len = sizeof(*time);
+            ret = CryptDecodeObjectEx(X509_ASN_ENCODING, X509_CHOICE_OF_TIME,
+             tstInfo->rgValue[4].pbData, tstInfo->rgValue[4].cbData, 0,
+             NULL, time, &len);
+        }
+    }
+    LocalFree(hash);
+    LocalFree(hashOid);
+    LocalFree(alg);
+    LocalFree(imprint);
+    LocalFree(tstInfo);
+    return ret;
+}
+
+/* An RFC 3161 timestamp token is a signed message whose content, a TSTInfo,
+ * holds the hash of the signature it timestamps. As on Windows, its signer
+ * becomes a counter signer of signer signerIdx, and its time becomes the
+ * signer's verification time.
+ */
+static void WINTRUST_LoadRFC3161Timestamp(CRYPT_PROVIDER_DATA *data,
+ DWORD signerIdx, const CRYPT_ATTR_BLOB *token)
+{
+    CRYPT_PROVIDER_SGNR sgnr = { sizeof(sgnr), { 0 } };
+    CMSG_SIGNER_INFO *signerInfo = NULL;
+    CERT_INFO *certInfo = NULL;
+    PCCERT_CONTEXT cert = NULL;
+    HCERTSTORE store = NULL;
+    CRYPT_DATA_BLOB *tstInfo = NULL;
+    char *contentType = NULL;
+    BYTE *content = NULL;
+    const BYTE *encoded;
+    DWORD size, len;
+    HCRYPTMSG msg;
+
+    if (!(msg = CryptMsgOpenToDecode(data->dwEncoding, 0, 0, data->hProv,
+     NULL, NULL)))
+        return;
+    if (!CryptMsgUpdate(msg, token->pbData, token->cbData, TRUE) ||
+     !(contentType = WINTRUST_GetMsgParam(data, msg,
+     CMSG_INNER_CONTENT_TYPE_PARAM, 0, NULL)) ||
+     strcmp(contentType, szOID_TIMESTAMP_TOKEN) ||
+     !(signerInfo = WINTRUST_GetMsgParam(data, msg, CMSG_SIGNER_INFO_PARAM, 0,
+     NULL)) ||
+     !(certInfo = WINTRUST_GetMsgParam(data, msg, CMSG_SIGNER_CERT_INFO_PARAM,
+     0, NULL)) ||
+     !(content = WINTRUST_GetMsgParam(data, msg, CMSG_CONTENT_PARAM, 0,
+     &size)))
+    {
+        WARN("invalid timestamp token\n");
+        goto done;
+    }
+
+    store = CertOpenStore(CERT_STORE_PROV_MSG, data->dwEncoding, data->hProv,
+     CERT_STORE_NO_CRYPT_RELEASE_FLAG, msg);
+    if (store)
+        cert = CertGetSubjectCertificateFromStore(store, data->dwEncoding,
+         certInfo);
+    if (!cert)
+    {
+        WARN("timestamp signer certificate not found\n");
+        goto done;
+    }
+    else
+    {
+        CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA para = { sizeof(para), 0, 0,
+         CMSG_VERIFY_SIGNER_CERT, (void *)cert };
+
+        if (!CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &para))
+        {
+            WARN("invalid timestamp signature\n");
+            goto done;
+        }
+    }
+
+    /* CMS wraps the TSTInfo in an OCTET STRING. */
+    encoded = content;
+    len = size;
+    if (size && content[0] == 0x04)
+    {
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, content,
+         size, CRYPT_DECODE_ALLOC_FLAG, NULL, &tstInfo, &len))
+            goto done;
+        encoded = tstInfo->pbData;
+        len = tstInfo->cbData;
+    }
+    if (!WINTRUST_CheckMessageDigest(signerInfo, encoded, len))
+    {
+        WARN("timestamp content does not match its signature\n");
+        goto done;
+    }
+    if (!WINTRUST_DecodeTSTInfo(encoded, len,
+     &data->pasSigners[signerIdx].psSigner->EncryptedHash,
+     &sgnr.sftVerifyAsOf))
+        goto done;
+
+    sgnr.dwSignerType = SGNR_TYPE_TIMESTAMP;
+    sgnr.psSigner = signerInfo;
+    if (!data->psPfns->pfnAddSgnr2Chain(data, TRUE, signerIdx, &sgnr))
+        goto done;
+    signerInfo = NULL; /* owned by the counter signer now */
+    data->psPfns->pfnAddCert2Chain(data, signerIdx, TRUE,
+     data->pasSigners[signerIdx].csCounterSigners - 1, cert);
+    /* The token carries the certificates that chain its signer. */
+    data->psPfns->pfnAddStore2Chain(data, store);
+    data->pasSigners[signerIdx].sftVerifyAsOf = sgnr.sftVerifyAsOf;
+    TRACE("timestamp time %s\n", filetime_to_str(&sgnr.sftVerifyAsOf));
+
+done:
+    LocalFree(tstInfo);
+    data->psPfns->pfnFree(content);
+    data->psPfns->pfnFree(certInfo);
+    data->psPfns->pfnFree(signerInfo);
+    data->psPfns->pfnFree(contentType);
+    CertFreeCertificateContext(cert);
+    CertCloseStore(store, 0);
+    CryptMsgClose(msg);
+}
+
+static void WINTRUST_LoadTimestamps(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
+{
+    const CRYPT_ATTRIBUTES *attrs =
+     &data->pasSigners[signerIdx].psSigner->UnauthAttrs;
+    DWORD i, j;
+
+    for (i = 0; i < attrs->cAttr; i++)
+    {
+        if (strcmp(attrs->rgAttr[i].pszObjId, szOID_RFC3161_counterSign))
+            continue;
+        for (j = 0; j < attrs->rgAttr[i].cValue; j++)
+            WINTRUST_LoadRFC3161Timestamp(data, signerIdx,
+             &attrs->rgAttr[i].rgValue[j]);
+    }
+}
+
 static void load_secondary_signatures(CRYPT_PROVIDER_DATA *data, HCRYPTMSG msg)
 {
     CRYPT_PROVIDER_SIGSTATE *s = data->pSigState;
@@ -930,6 +1165,8 @@ HRESULT WINAPI SoftpubLoadSignature(CRYPT_PROVIDER_DATA *data)
             {
                 if (!(err = WINTRUST_SaveSigner(data, i)))
                     err = WINTRUST_VerifySigner(data, i);
+                if (!err)
+                    WINTRUST_LoadTimestamps(data, i);
             }
         }
         else
@@ -958,42 +1195,35 @@ static DWORD WINTRUST_TrustStatusToConfidence(DWORD errorStatus)
 BOOL WINAPI SoftpubCheckCert(CRYPT_PROVIDER_DATA *data, DWORD idxSigner,
  BOOL fCounterSignerChain, DWORD idxCounterSigner)
 {
-    BOOL ret;
+    CRYPT_PROVIDER_SGNR *sgnr;
+    PCERT_SIMPLE_CHAIN simpleChain;
+    DWORD i;
 
     TRACE("(%p, %ld, %d, %ld)\n", data, idxSigner, fCounterSignerChain,
      idxCounterSigner);
 
+    sgnr = &data->pasSigners[idxSigner];
     if (fCounterSignerChain)
+        sgnr = &sgnr->pasCounterSigners[idxCounterSigner];
+    simpleChain = sgnr->pChainContext->rgpChain[0];
+    for (i = 0; i < simpleChain->cElement; i++)
     {
-        FIXME("unimplemented for counter signers\n");
-        ret = FALSE;
+        /* Set confidence */
+        sgnr->pasCertChain[i].dwConfidence =
+         WINTRUST_TrustStatusToConfidence(
+         simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus);
+        /* Set additional flags */
+        if (!(simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus &
+         CERT_TRUST_IS_UNTRUSTED_ROOT))
+            sgnr->pasCertChain[i].fTrustedRoot = TRUE;
+        if (simpleChain->rgpElement[i]->TrustStatus.dwInfoStatus &
+         CERT_TRUST_IS_SELF_SIGNED)
+            sgnr->pasCertChain[i].fSelfSigned = TRUE;
+        if (simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus &
+         CERT_TRUST_IS_CYCLIC)
+            sgnr->pasCertChain[i].fIsCyclic = TRUE;
     }
-    else
-    {
-        PCERT_SIMPLE_CHAIN simpleChain =
-         data->pasSigners[idxSigner].pChainContext->rgpChain[0];
-        DWORD i;
-
-        ret = TRUE;
-        for (i = 0; i < simpleChain->cElement; i++)
-        {
-            /* Set confidence */
-            data->pasSigners[idxSigner].pasCertChain[i].dwConfidence =
-             WINTRUST_TrustStatusToConfidence(
-             simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus);
-            /* Set additional flags */
-            if (!(simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus &
-             CERT_TRUST_IS_UNTRUSTED_ROOT))
-                data->pasSigners[idxSigner].pasCertChain[i].fTrustedRoot = TRUE;
-            if (simpleChain->rgpElement[i]->TrustStatus.dwInfoStatus &
-             CERT_TRUST_IS_SELF_SIGNED)
-                data->pasSigners[idxSigner].pasCertChain[i].fSelfSigned = TRUE;
-            if (simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus &
-             CERT_TRUST_IS_CYCLIC)
-                data->pasSigners[idxSigner].pasCertChain[i].fIsCyclic = TRUE;
-        }
-    }
-    return ret;
+    return TRUE;
 }
 
 static DWORD WINTRUST_TrustStatusToError(DWORD errorStatus)
@@ -1041,34 +1271,42 @@ static DWORD WINTRUST_TrustStatusToError(DWORD errorStatus)
     return error;
 }
 
-static DWORD WINTRUST_CopyChain(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
+static CRYPT_PROVIDER_SGNR *WINTRUST_GetSgnr(CRYPT_PROVIDER_DATA *data,
+ DWORD signerIdx, BOOL fCounterSigner, DWORD idxCounterSigner)
 {
-    DWORD err, i;
-    PCERT_SIMPLE_CHAIN simpleChain =
-     data->pasSigners[signerIdx].pChainContext->rgpChain[0];
+    CRYPT_PROVIDER_SGNR *sgnr = &data->pasSigners[signerIdx];
 
-    data->pasSigners[signerIdx].pasCertChain[0].dwConfidence =
+    return fCounterSigner ? &sgnr->pasCounterSigners[idxCounterSigner] : sgnr;
+}
+
+static DWORD WINTRUST_CopyChain(CRYPT_PROVIDER_DATA *data, DWORD signerIdx,
+ BOOL fCounterSigner, DWORD idxCounterSigner)
+{
+    CRYPT_PROVIDER_SGNR *sgnr = WINTRUST_GetSgnr(data, signerIdx,
+     fCounterSigner, idxCounterSigner);
+    DWORD err, i;
+    PCERT_SIMPLE_CHAIN simpleChain = sgnr->pChainContext->rgpChain[0];
+
+    sgnr->pasCertChain[0].dwConfidence =
      WINTRUST_TrustStatusToConfidence(
      simpleChain->rgpElement[0]->TrustStatus.dwErrorStatus);
-    data->pasSigners[signerIdx].pasCertChain[0].pChainElement =
-     simpleChain->rgpElement[0];
+    sgnr->pasCertChain[0].pChainElement = simpleChain->rgpElement[0];
     err = ERROR_SUCCESS;
     for (i = 1; !err && i < simpleChain->cElement; i++)
     {
-        if (data->psPfns->pfnAddCert2Chain(data, signerIdx, FALSE, 0,
-         simpleChain->rgpElement[i]->pCertContext))
+        if (data->psPfns->pfnAddCert2Chain(data, signerIdx, fCounterSigner,
+         idxCounterSigner, simpleChain->rgpElement[i]->pCertContext))
         {
-            data->pasSigners[signerIdx].pasCertChain[i].pChainElement =
-             simpleChain->rgpElement[i];
-            data->pasSigners[signerIdx].pasCertChain[i].dwConfidence =
+            sgnr->pasCertChain[i].pChainElement = simpleChain->rgpElement[i];
+            sgnr->pasCertChain[i].dwConfidence =
              WINTRUST_TrustStatusToConfidence(
              simpleChain->rgpElement[i]->TrustStatus.dwErrorStatus);
         }
         else
             err = GetLastError();
     }
-    data->pasSigners[signerIdx].pasCertChain[simpleChain->cElement - 1].dwError
-     = WINTRUST_TrustStatusToError(
+    sgnr->pasCertChain[simpleChain->cElement - 1].dwError =
+     WINTRUST_TrustStatusToError(
      simpleChain->rgpElement[simpleChain->cElement - 1]->
      TrustStatus.dwErrorStatus);
     return err;
@@ -1100,6 +1338,86 @@ static void WINTRUST_CreateChainPolicyCreateInfo(
     info->pvReserved = NULL;
 }
 
+static DWORD WINTRUST_CreateChainForSgnr(CRYPT_PROVIDER_DATA *data,
+ DWORD signer, BOOL fCounterSigner, DWORD idxCounterSigner, HCERTSTORE store,
+ PWTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo, PCERT_CHAIN_PARA chainPara)
+{
+    CRYPT_PROVIDER_SGNR *sgnr = WINTRUST_GetSgnr(data, signer, fCounterSigner,
+     idxCounterSigner);
+    DWORD err = ERROR_SUCCESS;
+
+    /* Expect the end certificate for each signer to be the only cert in
+     * the chain:
+     */
+    if (sgnr->csCertChain)
+    {
+        BOOL ret;
+
+        /* Create a certificate chain for each signer */
+        ret = CertGetCertificateChain(createInfo->hChainEngine,
+         sgnr->pasCertChain[0].pCert, &sgnr->sftVerifyAsOf, store,
+         chainPara, createInfo->dwFlags, createInfo->pvReserved,
+         &sgnr->pChainContext);
+        if (ret)
+        {
+            if (sgnr->pChainContext->cChain != 1)
+            {
+                FIXME("unimplemented for more than 1 simple chain\n");
+                err = E_NOTIMPL;
+            }
+            else
+            {
+                if (!(err = WINTRUST_CopyChain(data, signer, fCounterSigner,
+                 idxCounterSigner)))
+                {
+                    if (data->psPfns->pfnCertCheckPolicy)
+                    {
+                        ret = data->psPfns->pfnCertCheckPolicy(data, signer,
+                         fCounterSigner, idxCounterSigner);
+                        if (!ret)
+                            err = GetLastError();
+                    }
+                    else
+                        TRACE("no cert check policy, skipping policy check\n");
+                }
+            }
+        }
+        else
+            err = GetLastError();
+    }
+    return err;
+}
+
+/* Chains the timestamp signers of a signer. A timestamp that does not chain is
+ * recorded in its counter signer's dwError, but does not fail the signer.
+ */
+static void WINTRUST_CreateChainsForCounterSigners(CRYPT_PROVIDER_DATA *data,
+ DWORD signer, HCERTSTORE store,
+ PWTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo)
+{
+    char timestampSigning[] = szOID_PKIX_KP_TIMESTAMP_SIGNING;
+    char *usage[] = { timestampSigning };
+    CERT_CHAIN_PARA chainPara = { sizeof(chainPara) };
+    DWORD i, err;
+
+    chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    chainPara.RequestedUsage.Usage.cUsageIdentifier = ARRAY_SIZE(usage);
+    chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = usage;
+    for (i = 0; i < data->pasSigners[signer].csCounterSigners; i++)
+    {
+        CRYPT_PROVIDER_SGNR *counterSigner =
+         &data->pasSigners[signer].pasCounterSigners[i];
+
+        if ((err = WINTRUST_CreateChainForSgnr(data, signer, TRUE, i, store,
+         createInfo, &chainPara)))
+            counterSigner->dwError = err;
+        else if (counterSigner->pChainContext)
+            counterSigner->dwError = WINTRUST_TrustStatusToError(
+             counterSigner->pChainContext->TrustStatus.dwErrorStatus);
+        TRACE("counter signer %ld: error %08lx\n", i, counterSigner->dwError);
+    }
+}
+
 static DWORD WINTRUST_CreateChainForSigner(CRYPT_PROVIDER_DATA *data,
  DWORD signer, PWTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo,
  PCERT_CHAIN_PARA chainPara)
@@ -1123,46 +1441,11 @@ static DWORD WINTRUST_CreateChainForSigner(CRYPT_PROVIDER_DATA *data,
     }
     if (!err)
     {
-        /* Expect the end certificate for each signer to be the only cert in
-         * the chain:
-         */
-        if (data->pasSigners[signer].csCertChain)
-        {
-            BOOL ret;
-
-            /* Create a certificate chain for each signer */
-            ret = CertGetCertificateChain(createInfo->hChainEngine,
-             data->pasSigners[signer].pasCertChain[0].pCert,
-             &data->pasSigners[signer].sftVerifyAsOf, store,
-             chainPara, createInfo->dwFlags, createInfo->pvReserved,
-             &data->pasSigners[signer].pChainContext);
-            if (ret)
-            {
-                if (data->pasSigners[signer].pChainContext->cChain != 1)
-                {
-                    FIXME("unimplemented for more than 1 simple chain\n");
-                    err = E_NOTIMPL;
-                }
-                else
-                {
-                    if (!(err = WINTRUST_CopyChain(data, signer)))
-                    {
-                        if (data->psPfns->pfnCertCheckPolicy)
-                        {
-                            ret = data->psPfns->pfnCertCheckPolicy(data, signer,
-                             FALSE, 0);
-                            if (!ret)
-                                err = GetLastError();
-                        }
-                        else
-                            TRACE(
-                             "no cert check policy, skipping policy check\n");
-                    }
-                }
-            }
-            else
-                err = GetLastError();
-        }
+        err = WINTRUST_CreateChainForSgnr(data, signer, FALSE, 0, store,
+         createInfo, chainPara);
+        if (!err)
+            WINTRUST_CreateChainsForCounterSigners(data, signer, store,
+             createInfo);
         CertCloseStore(store, 0);
     }
     return err;
@@ -1425,10 +1708,22 @@ HRESULT WINAPI GenericChainFinalProv(CRYPT_PROVIDER_DATA *data)
 
 HRESULT WINAPI SoftpubCleanup(CRYPT_PROVIDER_DATA *data)
 {
-    DWORD i, j;
+    DWORD i, j, k;
 
     for (i = 0; i < data->csSigners; i++)
     {
+        for (j = 0; j < data->pasSigners[i].csCounterSigners; j++)
+        {
+            CRYPT_PROVIDER_SGNR *counterSigner =
+             &data->pasSigners[i].pasCounterSigners[j];
+
+            for (k = 0; k < counterSigner->csCertChain; k++)
+                CertFreeCertificateContext(counterSigner->pasCertChain[k].pCert);
+            data->psPfns->pfnFree(counterSigner->pasCertChain);
+            data->psPfns->pfnFree(counterSigner->psSigner);
+            CertFreeCertificateChain(counterSigner->pChainContext);
+        }
+        data->psPfns->pfnFree(data->pasSigners[i].pasCounterSigners);
         for (j = 0; j < data->pasSigners[i].csCertChain; j++)
             CertFreeCertificateContext(data->pasSigners[i].pasCertChain[j].pCert);
         data->psPfns->pfnFree(data->pasSigners[i].pasCertChain);

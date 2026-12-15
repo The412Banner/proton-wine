@@ -242,5 +242,22 @@ struct hid_preparsed_data
 #define MAX_PID_AXES                               6
 
 #define IOCTL_HID_GET_WINE_RAWINPUT_HANDLE         HID_BUFFER_CTL_CODE(300)
+#define IOCTL_HID_WINE_REGISTER_XINPUT_FALLBACK    HID_BUFFER_CTL_CODE(301)
+#define IOCTL_HID_WINE_NATIVE_INPUT_ACTIVITY       HID_BUFFER_CTL_CODE(302)
+#define IOCTL_HID_WINE_MARK_DINPUT_READER          HID_BUFFER_CTL_CODE(303)
+/* internal: output report sent by the registered Sony XInput fallback */
+#define IOCTL_HID_WINE_SET_XINPUT_OUTPUT_REPORT    HID_IN_CTL_CODE(304)
+
+/* The caller creates the takeover event with a name made of its process id and
+ * an id of its choice, and the driver opens it by that name. The driver cannot
+ * be handed a handle: it runs in a service account, and a process may keep that
+ * account out of its DACL (FINAL FANTASY XIV does), so it cannot open the process
+ * to duplicate one. */
+#define HID_XINPUT_FALLBACK_EVENT_NAME L"\\BaseNamedObjects\\__wine_xinput_fallback_%08x_%08x%08x"
+
+struct hid_xinput_fallback_registration
+{
+    ULONGLONG takeover_event; /* the id in the event name */
+};
 
 #endif /* __WINE_PARSE_H */

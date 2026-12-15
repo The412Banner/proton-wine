@@ -1020,6 +1020,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
         should_post = surface->requested.serial == 0;
         should_expose = surface->current.serial == 0;
         surface->pending.serial = serial;
+        surface->last_configure_serial = serial;
         wayland_surface_config_inherit_caps_and_bounds(&surface->pending, surface);
         if (!surface->pending.decor && surface->current.decor)
             surface->pending.decor = surface->current.decor;
@@ -1242,6 +1243,33 @@ static void xdg_popup_handle_done(void *private, struct xdg_popup *xdg_popup)
     if (!(data = wayland_win_data_get(hwnd))) return;
     if ((surface = data->wayland_surface) && surface->xdg_popup == xdg_popup)
     {
+        struct wayland_win_data *owner_data = NULL;
+        DWORD now = NtGetTickCount();
+        RECT owner_rect = {0};
+
+        if (surface->owner_hwnd && (owner_data = wayland_win_data_get_nolock(surface->owner_hwnd)))
+            owner_rect = owner_data->rects.window;
+
+        /* Dismissed again at the same place right after being recreated there:
+         * it would only be dismissed again, in a loop that keeps the window
+         * thread busy. Keep it unmapped until it or its owner moves, or it's
+         * hidden. A dismissal long after the last one is retried as usual. */
+        if (data->popup_dismissed && now - data->popup_dismissed_time < 1000 &&
+            data->popup_dismissed_owner == surface->owner_hwnd &&
+            EqualRect(&data->popup_dismissed_rect, &data->rects.window) &&
+            EqualRect(&data->popup_dismissed_owner_rect, &owner_rect))
+        {
+            if (!data->popup_suppressed)
+                WARN("hwnd=%p dismissed again at %s, not recreating it there\n",
+                     hwnd, wine_dbgstr_rect(&data->rects.window));
+            wayland_win_data_set_popup_suppressed(data, TRUE);
+        }
+        data->popup_dismissed = TRUE;
+        data->popup_dismissed_time = now;
+        data->popup_dismissed_owner = surface->owner_hwnd;
+        data->popup_dismissed_rect = data->rects.window;
+        data->popup_dismissed_owner_rect = owner_rect;
+
         surface->xdg_popup = NULL;
         wayland_surface_clear_role(surface);
     }
@@ -1361,7 +1389,13 @@ static void zxdg_toplevel_decoration_v1_configure(void *user_data,
         if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
         {
             TRACE("hwnd=%p mode=%u\n", hwnd, mode);
-            surface->pending.decor = mode;
+            /* The configures of a window without a caption carry no mode,
+             * as when such a toplevel had no decoration object. The mode is
+             * kept for the time the window gains a caption: wlroots sends no
+             * mode when it is the one we acked last, so no answer to our
+             * request means that this one still holds. */
+            surface->decoration_mode = mode;
+            if (surface->server_decoration) surface->pending.decor = mode;
         }
         wayland_win_data_release(data);
     }
@@ -1477,14 +1511,12 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
         ERR("Failed to create wp_viewport Wayland surface\n");
         goto err;
     }
+    surface->alpha_multiplier = UINT32_MAX;
     if (process_wayland.wp_alpha_modifier_v1)
     {
         COLORREF key;
         DWORD flags;
         BYTE alpha;
-
-        surface->wp_alpha_modifier_surface_v1 =
-            wp_alpha_modifier_v1_get_surface(process_wayland.wp_alpha_modifier_v1, surface->wl_surface);
 
         if (!NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) flags = 0;
         wayland_surface_set_opacity(surface, alpha, flags);
@@ -1493,7 +1525,6 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
     surface->window.scale = 1.0;
     surface->comitted.scale = 0.0;
     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
-    surface->alpha_multiplier = UINT32_MAX;
 
     return surface;
 
@@ -1539,6 +1570,8 @@ void wayland_surface_destroy(struct wayland_surface *surface)
     {
         wl_surface_destroy(surface->wl_surface);
         surface->wl_surface = NULL;
+        /* windows attached to it are not shown any more */
+        wayland_win_data_update_subsurfaces(surface->hwnd);
     }
 
     if (surface->big_icon_buffer)
@@ -1586,7 +1619,48 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
         surface->hwnd);
 }
 
-static void wayland_surface_init_decoration(struct wayland_surface *surface)
+static void wayland_surface_set_decoration_mode(struct wayland_surface *surface, BOOL server_decor)
+{
+    if (!surface->zxdg_toplevel_decoration_v1) return;
+    if (surface->server_decoration == server_decor) return;
+
+    TRACE("hwnd=%p %s side decorations\n", surface->hwnd, server_decor ? "server" : "client");
+
+    surface->server_decoration = server_decor;
+    zxdg_toplevel_decoration_v1_set_mode(
+        surface->zxdg_toplevel_decoration_v1,
+        server_decor ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    if (!server_decor)
+    {
+        surface->pending.decor = surface->requested.decor = 0;
+        surface->processing.decor = surface->current.decor = 0;
+    }
+}
+
+/**********************************************************************
+ *          wayland_surface_resend_decoration_mode
+ *
+ * Asks for the decoration mode again, for a toplevel that leaves fullscreen.
+ * labwc drops a mode that is asked for while the toplevel is fullscreen, and
+ * a window gains or loses its caption before it leaves the state.
+ */
+void wayland_surface_resend_decoration_mode(struct wayland_surface *surface)
+{
+    if (!surface->zxdg_toplevel_decoration_v1) return;
+
+    zxdg_toplevel_decoration_v1_set_mode(
+        surface->zxdg_toplevel_decoration_v1,
+        surface->server_decoration ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+                                   : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+}
+
+/* Every toplevel gets its decoration object here, before its first buffer:
+ * one can't be created for a toplevel that has a buffer attached or
+ * committed, the compositor raises unconfigured_buffer and drops our
+ * connection. A window can gain a caption at any time, e.g. when it leaves
+ * fullscreen, and then only the mode has to change. */
+static void wayland_surface_init_decoration(struct wayland_surface *surface, BOOL server_decor)
 {
     if (!process_wayland.zxdg_decoration_manager_v1) return;
 
@@ -1604,9 +1678,12 @@ static void wayland_surface_init_decoration(struct wayland_surface *surface)
         return;
     }
 
+    surface->server_decoration = server_decor;
+    surface->decoration_mode = 0;
     zxdg_toplevel_decoration_v1_set_mode(
         surface->zxdg_toplevel_decoration_v1,
-        ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        server_decor ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     zxdg_toplevel_decoration_v1_add_listener(
         surface->zxdg_toplevel_decoration_v1,
         &zxdg_toplevel_decoration_listener,
@@ -1641,6 +1718,28 @@ void wayland_surface_sync_alpha(struct wayland_surface *surface)
 }
 
 /**********************************************************************
+ *          toplevel_initial_scale
+ *
+ * Returns the scale of the output the window is on, for a toplevel that has
+ * not received a preferred scale from the compositor yet.
+ */
+static double toplevel_initial_scale(const RECT *rect)
+{
+    struct wayland_output *output;
+    double scale = 1.0;
+
+    if (!process_wayland.wp_fractional_scale_manager_v1) return scale;
+    if (!(output = wayland_output_for_rect(rect))) return scale;
+
+    if (output->current.current_mode && output->current.logical_w > 0)
+        scale = round(120.0 * output->current.current_mode->width /
+                      output->current.logical_w) / 120.0;
+    wayland_output_release(output);
+
+    return scale;
+}
+
+/**********************************************************************
  *          wayland_surface_make_toplevel
  *
  * Gives the toplevel role to a plain wayland surface.
@@ -1658,18 +1757,14 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
     {
         if (!process_wayland.zxdg_decoration_manager_v1) return;
 
-        if (!server_decor && surface->zxdg_toplevel_decoration_v1)
-        {
-            zxdg_toplevel_decoration_v1_destroy(surface->zxdg_toplevel_decoration_v1);
-            surface->zxdg_toplevel_decoration_v1 = NULL;
-            surface->pending.decor = surface->current.decor = 0;
-        }
-        else if (server_decor && !surface->zxdg_toplevel_decoration_v1)
-            wayland_surface_init_decoration(surface);
-
+        /* The toplevel keeps its role, and its decoration object changes
+         * its mode. A new toplevel loses the keyboard focus: the application
+         * is told that it was deactivated, and a fullscreen game minimizes
+         * itself for that. Minimized before its first configure, the new
+         * toplevel never got a buffer, and the window was gone. */
+        wayland_surface_set_decoration_mode(surface, server_decor);
         wl_surface_commit(surface->wl_surface);
         wl_display_flush(process_wayland.wl_display);
-
         return;
     }
 
@@ -1685,8 +1780,8 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
     if (!surface->xdg_toplevel) goto err;
     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
 
-    if (process_name)
-        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
+    if (process_app_id)
+        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_app_id);
 
     if (process_wayland.xdg_toplevel_tag_manager_v1)
     {
@@ -1706,11 +1801,17 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
 
     wayland_surface_assign_icon(surface);
 
-    wayland_surface_init_fractional_scale(surface, 1.0);
+    /* The compositor is not required to send its preferred scale again for
+     * a toplevel recreated on the same output: mutter did not when a game
+     * switched from fullscreen to borderless. At scale 1.0 on a fractionally
+     * scaled output, the logical configure size becomes the window size and
+     * only the top-left part of the window is shown. Start at the output's
+     * scale; the compositor's preferred scale still replaces it. */
+    wayland_surface_init_fractional_scale(surface, toplevel_initial_scale(&surface->window.rect));
 
     wayland_surface_sync_alpha(surface);
 
-    if (server_decor) wayland_surface_init_decoration(surface);
+    wayland_surface_init_decoration(surface, server_decor);
 
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
@@ -2183,6 +2284,12 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
         }
 
         surface->requested_output = NULL;
+        surface->fullscreen_requested = FALSE;
+        /* a WM_WAYLAND_MINIMIZE on its way finds no toplevel */
+        surface->minimize_posted = FALSE;
+        wayland_surface_end_leaving_fullscreen(surface);
+        surface->server_decoration = FALSE;
+        surface->decoration_mode = 0;
         break;
 
     case WAYLAND_SURFACE_ROLE_LAYER:
@@ -2224,6 +2331,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
 
     surface->content_width = 0;
     surface->content_height = 0;
+    surface->mapped_minimized = FALSE;
     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
     SetRect(&surface->geometry, 0, 0, 0, 0);
 
@@ -2299,6 +2407,148 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
 }
 
 /**********************************************************************
+ *          wayland_surface_config_is_stale_fullscreen
+ *
+ * Whether a configure still has the fullscreen state that we have asked the
+ * compositor to leave, for a window that is not fullscreen any more, and was
+ * sent before our request got there, in answer to an earlier one: a window
+ * that takes a caption when it leaves fullscreen asks for another decoration
+ * mode first, and KWin and wlroots answer that with a configure that has the
+ * state the toplevel is in at that time, and the size of the output. The
+ * window has the size the application gave it, and the configure that
+ * answers our request follows.
+ *
+ * Which configures were sent before our request got there is told by a
+ * wl_display.sync sent after it: the compositor answers that once it has
+ * handled our request, and the configures received before its answer were
+ * sent before that. A compositor that keeps the state, such as KWin with a
+ * window rule that forces fullscreen, says so in a configure after that.
+ */
+BOOL wayland_surface_config_is_stale_fullscreen(struct wayland_surface *surface,
+                                                const struct wayland_surface_config *conf)
+{
+    if (surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL) return FALSE;
+    if (!(conf->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) return FALSE;
+    if (!surface->leaving_fullscreen) return FALSE;
+    if (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) return FALSE;
+    /* the compositor has not answered the first sync yet */
+    if (surface->leaving_fullscreen_round < 2) return TRUE;
+    return (int32_t)(conf->serial - surface->leaving_fullscreen_stale_serial) <= 0;
+}
+
+static const struct wl_callback_listener leaving_fullscreen_sync_listener;
+
+static void wayland_surface_send_leaving_fullscreen_sync(struct wayland_surface *surface)
+{
+    struct wl_display *wl_display_wrapper;
+    struct wl_callback *callback = NULL;
+
+    if ((wl_display_wrapper = wl_proxy_create_wrapper(process_wayland.wl_display)))
+    {
+        /* the queue of the configures, so that the answer comes in order with them */
+        wl_proxy_set_queue((struct wl_proxy *)wl_display_wrapper, process_wayland.wl_event_queue);
+        callback = wl_display_sync(wl_display_wrapper);
+        wl_proxy_wrapper_destroy(wl_display_wrapper);
+    }
+    if (callback)
+        wl_callback_add_listener(callback, &leaving_fullscreen_sync_listener, surface->hwnd);
+    surface->leaving_fullscreen_sync = callback;
+}
+
+/**********************************************************************
+ *          wayland_surface_leave_fullscreen
+ *
+ * Start taking configures with the fullscreen state for older ones, after we
+ * asked the compositor to leave the state.
+ */
+void wayland_surface_leave_fullscreen(struct wayland_surface *surface)
+{
+    if (surface->leaving_fullscreen) return;
+    wayland_surface_end_leaving_fullscreen(surface);
+    wayland_surface_send_leaving_fullscreen_sync(surface);
+    if (!surface->leaving_fullscreen_sync) return;
+    surface->leaving_fullscreen = TRUE;
+    surface->leaving_fullscreen_round = 1;
+}
+
+/**********************************************************************
+ *          wayland_surface_end_leaving_fullscreen
+ */
+void wayland_surface_end_leaving_fullscreen(struct wayland_surface *surface)
+{
+    if (surface->leaving_fullscreen_sync)
+    {
+        wl_callback_destroy(surface->leaving_fullscreen_sync);
+        surface->leaving_fullscreen_sync = NULL;
+    }
+    surface->leaving_fullscreen = FALSE;
+    surface->leaving_fullscreen_round = 0;
+    memset(&surface->leaving_fullscreen_dropped, 0, sizeof(surface->leaving_fullscreen_dropped));
+}
+
+static void leaving_fullscreen_sync_done(void *private, struct wl_callback *callback,
+                                         uint32_t callback_data)
+{
+    struct wayland_surface *surface;
+    struct wayland_win_data *data;
+    HWND hwnd = private;
+    BOOL should_post = FALSE;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+
+    /* else it was destroyed when the window stopped leaving fullscreen */
+    if (!(surface = data->wayland_surface) || surface->leaving_fullscreen_sync != callback)
+    {
+        wayland_win_data_release(data);
+        return;
+    }
+    wl_callback_destroy(callback);
+    surface->leaving_fullscreen_sync = NULL;
+
+    if (surface->leaving_fullscreen_round == 1)
+    {
+        /* The compositor has handled our request, and the configures received
+         * so far were sent before. Its answer may still come: KWin sends its
+         * configures from a timer and wlroots from an idle callback, after the
+         * answer to a sync that came with the request. Wait for a second sync,
+         * which the compositor gets after that. */
+        TRACE("hwnd=%p the compositor has our request to leave fullscreen, configures up to %u are older\n",
+              hwnd, surface->last_configure_serial);
+        surface->leaving_fullscreen_stale_serial = surface->last_configure_serial;
+        wayland_surface_send_leaving_fullscreen_sync(surface);
+        if (surface->leaving_fullscreen_sync)
+        {
+            surface->leaving_fullscreen_round = 2;
+            wayland_win_data_release(data);
+            return;
+        }
+    }
+
+    /* If the newest configure is one we did not apply, the compositor has had
+     * nothing to say since: it answered our request with the fullscreen state
+     * before the first sync, and keeps the window fullscreen. Apply it. */
+    if (surface->leaving_fullscreen_dropped.serial &&
+        surface->leaving_fullscreen_dropped.serial == surface->last_configure_serial &&
+        !surface->requested.serial)
+    {
+        TRACE("hwnd=%p the compositor keeps the fullscreen state, applying configure %u\n",
+              hwnd, surface->leaving_fullscreen_dropped.serial);
+        surface->requested = surface->leaving_fullscreen_dropped;
+        should_post = TRUE;
+    }
+    wayland_surface_end_leaving_fullscreen(surface);
+
+    wayland_win_data_release(data);
+
+    if (should_post) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
+}
+
+static const struct wl_callback_listener leaving_fullscreen_sync_listener =
+{
+    leaving_fullscreen_sync_done
+};
+
+/**********************************************************************
  *          wayland_surface_config_is_compatible
  *
  * Checks whether a wayland_surface_config object is compatible with the
@@ -2363,7 +2613,13 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
     if (surface->stack_below_parent)
         wl_subsurface_place_below(surface->wl_subsurface,
                                   toplevel_surface->wl_surface);
-    else if (toplevel_data->client_surface && toplevel_data->client_surface->wl_subsurface)
+    /* The client surface may be stacked below the parent, under its window
+     * surface: stay above the parent then, or the window is hidden behind
+     * its owner (the Vermintide 2 launcher's Play button over its WPF
+     * rendering and WebView2). */
+    else if (toplevel_data->client_surface && toplevel_data->client_surface->wl_subsurface &&
+             toplevel_data->client_surface->stack_above_parent &&
+             !wayland_surface_repaint_suspended(toplevel_surface))
         wl_subsurface_place_above(surface->wl_subsurface,
                                   toplevel_data->client_surface->wl_surface);
     else
@@ -2438,8 +2694,11 @@ BOOL wayland_surface_get_max_track_size(struct wayland_surface *surface, SIZE *s
      * Do not constrain it with the previous floating window's bounds. */
     if (surface->processing.serial) config = &surface->processing;
     else if (surface->requested.serial) config = &surface->requested;
-    if (config->state & (WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN |
-                         WAYLAND_SURFACE_CONFIG_STATE_TILED))
+    /* A maximized window has the size of its configure, also where the
+     * compositor reports it as tiled on every side as well, like Mutter. */
+    if ((config->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+        ((config->state & WAYLAND_SURFACE_CONFIG_STATE_TILED) &&
+         !(config->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED)))
         return FALSE;
     if (config->serial && (config->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
     {
@@ -2627,11 +2886,139 @@ static BOOL wayland_client_surface_should_stack_above_parent(
     if (surface->window.exstyle & WS_EX_LAYERED) return FALSE;
     if (!wayland_surface_is_toplevel(surface) || surface->window.minimized) return FALSE;
     /* The outer Win32 rect may retain stale frame extents across a fullscreen
-     * transition; classify coverage against the Wayland presentation rect. */
-    if (!EqualRect(&surface->window.rect, &surface->window.client_rect)) return FALSE;
+     * transition; classify coverage against the Wayland presentation rect.
+     * A frameless fullscreen window in an emulated display mode keeps the
+     * aspect ratio of the mode: its client area is its window rect, inside
+     * the presentation rect (see wayland_win_data_get_config). It still is
+     * the only content of the toplevel. Below the parent it would depend on
+     * the window surface being transparent over it, which it is not when a
+     * child covers the window (Return to Krondor: black title screen and
+     * main menu). */
+    if (!EqualRect(&surface->window.rect, &surface->window.client_rect) &&
+        !((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+          EqualRect(&surface->window.window_rect, &surface->window.client_rect)))
+        return FALSE;
     if (surface->shaped) return FALSE;
     if (wayland_surface_dmabuf_stack_bottom(surface)) return FALSE;
     return TRUE;
+}
+
+/* Orders the client surfaces placed below their parent: the one placed last
+ * is on top of the others. */
+static LONG client_below_stamp;
+
+static BOOL wayland_surface_has_live_role(struct wayland_surface *surface);
+
+/***********************************************************************
+ *          wayland_surface_can_restack_clients
+ *
+ * Whether the client surfaces below a surface can be restacked now. Like
+ * attaching, leave the stacking of a minimized toplevel as it is.
+ */
+BOOL wayland_surface_can_restack_clients(struct wayland_surface *surface)
+{
+    if (!surface->wl_surface || !wayland_surface_has_live_role(surface)) return FALSE;
+    return !(surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->window.minimized);
+}
+
+/* Have the toplevel's window thread restack the client surfaces of its
+ * windows in the Win32 Z order soon. Must be called with win_data_mutex held. */
+static void wayland_surface_request_client_restack(struct wayland_win_data *toplevel_data)
+{
+    if (toplevel_data->client_stack_dirty) return;
+    toplevel_data->client_stack_dirty = TRUE;
+    NtUserPostMessage(toplevel_data->hwnd, WM_WAYLAND_RESTACK_CLIENTS, 0, 0);
+}
+
+/***********************************************************************
+ *          wayland_surface_restack_client
+ *
+ * Place a client surface that is stacked below the surface on top of the
+ * others below it. Called for one window after the other, bottom to top in
+ * the Win32 Z order, so they end up in it. Must be called with win_data_mutex
+ * held. Returns whether it was placed; the caller commits the surface.
+ */
+BOOL wayland_surface_restack_client(struct wayland_surface *surface, struct wayland_client_surface *client)
+{
+    if (!wayland_surface_can_restack_clients(surface)) return FALSE;
+    if (!client->wl_subsurface || client->toplevel_wl_surface != surface->wl_surface ||
+        client->toplevel_serial != surface->serial)
+        return FALSE;
+    /* Those above the surface stay where they are. */
+    if (client->stack_above_parent && !wayland_surface_repaint_suspended(surface)) return FALSE;
+
+    wl_subsurface_place_below(client->wl_subsurface, wayland_surface_client_stack_anchor(surface));
+    client->below_stamp = InterlockedIncrement(&client_below_stamp);
+    return TRUE;
+}
+
+struct client_stack_above_entry
+{
+    UINT pos;
+    struct wayland_client_surface *client;
+};
+
+struct client_stack_above
+{
+    struct wayland_surface *surface;
+    UINT pos;
+    struct client_stack_above_entry *entries;
+    UINT count;
+    UINT size;
+    BOOL failed;
+};
+
+/* The owners of the windows above a position in the recorded Z order, bottom to top. */
+static void client_stack_above_collect(struct wayland_win_data *data, void *context)
+{
+    struct client_stack_above *above = context;
+    UINT i;
+
+    if (data->client_stack_toplevel != above->surface->hwnd || data->client_stack_pos <= above->pos) return;
+    if (!data->client_surface) return;
+    if (above->count == above->size)
+    {
+        UINT size = above->size ? above->size * 2 : 8;
+        struct client_stack_above_entry *entries;
+
+        if (!(entries = realloc(above->entries, size * sizeof(*entries))))
+        {
+            above->failed = TRUE;
+            return;
+        }
+        above->entries = entries;
+        above->size = size;
+    }
+    for (i = above->count; i > 0 && above->entries[i - 1].pos > data->client_stack_pos; i--)
+        above->entries[i] = above->entries[i - 1];
+    above->entries[i].pos = data->client_stack_pos;
+    above->entries[i].client = data->client_surface;
+    above->count++;
+}
+
+/* A client surface was just placed on top of those below the surface: put
+ * back above it those of the windows above its own in the recorded Win32 Z
+ * order. If its window has no position, there is nothing to restack yet:
+ * attaching requested one. Must be called with win_data_mutex held; the
+ * caller commits. */
+static void wayland_surface_restack_clients_above(struct wayland_surface *surface,
+                                                  struct wayland_client_surface *client)
+{
+    struct client_stack_above above = { .surface = surface };
+    struct wayland_win_data *data = wayland_win_data_get_nolock(client->client.hwnd);
+    struct wayland_win_data *toplevel_data;
+    UINT i;
+
+    if (!data || data->client_stack_toplevel != surface->hwnd || !data->client_stack_pos) return;
+
+    above.pos = data->client_stack_pos;
+    wayland_win_data_for_each_nolock(client_stack_above_collect, &above);
+    for (i = 0; i < above.count; i++)
+        wayland_surface_restack_client(surface, above.entries[i].client);
+    free(above.entries);
+    /* Out of memory: some may be left below it, restack them all. */
+    if (above.failed && (toplevel_data = wayland_win_data_get_nolock(surface->hwnd)))
+        wayland_surface_request_client_restack(toplevel_data);
 }
 
 static void wayland_client_surface_stack(struct wayland_surface *surface,
@@ -2647,8 +3034,12 @@ static void wayland_client_surface_stack(struct wayland_surface *surface,
     if (effective_stack_above_parent)
         wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
     else
+    {
         wl_subsurface_place_below(client->wl_subsurface,
                                   wayland_surface_client_stack_anchor(surface));
+        client->below_stamp = InterlockedIncrement(&client_below_stamp);
+        wayland_surface_restack_clients_above(surface, client);
+    }
     client->stack_above_parent = stack_above_parent;
 }
 
@@ -4180,6 +4571,7 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
                (WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN |
                 WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))) &&
              surface->current.decor == surface->requested.decor &&
+             !wayland_surface_config_is_stale_fullscreen(surface, &surface->requested) &&
              wayland_surface_config_is_compatible(&surface->requested, rect,
                                                   window->state))
     {
@@ -4360,9 +4752,12 @@ struct wayland_shm_buffer *wayland_shm_buffer_create(int width, int height,
         goto err;
     }
 
+    /* top-down: SHM buffers of high resolution monitors take tens of MB
+     * each, keep them away from the addresses of old games, see
+     * NtGdiCreateDIBSection() in win32u */
     status = NtMapViewOfSection(handle, GetCurrentProcess(),
                                 (PVOID)&shm_buffer->map_data, 0, 0, NULL,
-                                &view_size, ViewUnmap, 0, PAGE_READWRITE);
+                                &view_size, ViewUnmap, MEM_TOP_DOWN, PAGE_READWRITE);
     if (status)
     {
         shm_buffer->map_data = NULL;
@@ -4667,6 +5062,34 @@ struct wayland_client_surface *impl_from_client_surface(struct client_surface *c
 
 static BOOL is_client_visible(HWND hwnd);
 
+/* Window state a client surface attach needs from win32u. Client surface
+ * callbacks run on render threads, which must not take the USER lock while
+ * holding win_data_mutex: a thread holding the USER lock can be waiting for
+ * win_data through a window surface flush. Gather it before locking. */
+struct client_attach_info
+{
+    HWND toplevel;
+    BOOL visible;
+    BOOL have_client_rect;
+    RECT client_rect;
+};
+
+static void get_client_attach_info(HWND hwnd, struct client_attach_info *info)
+{
+    info->toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+    info->visible = info->toplevel && is_client_visible(hwnd);
+    info->have_client_rect = info->toplevel && hwnd != info->toplevel;
+    if (info->have_client_rect)
+    {
+        NtUserGetClientRect(hwnd, &info->client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+        NtUserMapWindowPoints(hwnd, info->toplevel, (POINT *)&info->client_rect, 2,
+                              NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+    }
+}
+
+static void wayland_client_surface_attach_info(struct wayland_client_surface *client, HWND toplevel,
+                                               const struct client_attach_info *info);
+
 static void wayland_client_surface_register(struct wayland_win_data *data,
                                             struct wayland_client_surface *surface)
 {
@@ -4720,8 +5143,26 @@ static BOOL wayland_client_surface_is_presentation_candidate(
     return FALSE;
 }
 
+/* Whether an ownership change must invalidate the surface's swapchains, so that
+ * the application recreates them for the new state: a swapchain that was retired
+ * to local images always. Host WSI swapchains keep presenting to their surface,
+ * which only changes stacking, see wayland_client_surface_prepare_present(),
+ * provided that their frames can be discarded while the surface is hidden. If
+ * not, they are retired when they lose the window, as a present to a hidden
+ * surface may never return. */
+static BOOL wayland_client_surface_needs_recreation(struct wayland_client_surface *surface)
+{
+    LONG active = ReadAcquire(&surface->client.active_ref);
+
+    return active > ReadAcquire(&surface->client.native_ref) || (active && !surface->discardable);
+}
+
 /* Presentation ownership follows graphics-surface creation order. Replacement
- * flip-model presenters are newer than the legacy presenter they supersede. */
+ * flip-model presenters are newer than the legacy presenter they supersede.
+ * A locally retired presenter that keeps presenting after the owner stopped
+ * is moved to the newest position, see wayland_client_surface_present_retired(),
+ * and so is a host WSI presenter that presents, see
+ * wayland_client_surface_prepare_present(). */
 static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
                                              struct wayland_client_surface *surface)
 {
@@ -4733,14 +5174,16 @@ static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
     if (previous)
     {
         InterlockedExchange(&previous->client.presentation_owner, FALSE);
-        if (ReadAcquire(&previous->client.active_ref))
+        if (wayland_client_surface_needs_recreation(previous))
             client_surface_invalidate_presentation(&previous->client);
     }
     data->client_surface = surface;
     if (surface)
     {
         InterlockedExchange(&surface->client.presentation_owner, TRUE);
-        if (ReadAcquire(&surface->client.active_ref))
+        surface->retired = FALSE;
+        WriteRelease(&surface->last_present_time, NtGetTickCount());
+        if (wayland_client_surface_needs_recreation(surface))
             client_surface_invalidate_presentation(&surface->client);
     }
 
@@ -4748,7 +5191,7 @@ static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
                         struct wayland_client_surface, hwnd_entry)
     {
         if (client == previous || client == surface ||
-            !ReadAcquire(&client->client.active_ref))
+            !wayland_client_surface_needs_recreation(client))
             continue;
         client_surface_invalidate_presentation(&client->client);
     }
@@ -4770,11 +5213,116 @@ static void wayland_client_surface_restore_owner(
     wayland_client_surface_set_owner(data, replacement);
 }
 
-void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel)
+/* Below the parent, the client surface placed last is on top of the others.
+ * That has to be the owner's: its frames are the ones to show, and a surface
+ * that took the window from another one attached to it starts out under it. */
+static void wayland_client_surface_raise_owner(struct wayland_win_data *data,
+                                               struct wayland_client_surface *owner)
+{
+    struct wayland_client_surface *client;
+    struct wayland_win_data *toplevel_data;
+    struct wayland_surface *surface;
+    BOOL covered = FALSE;
+
+    if (!owner->wl_subsurface || owner->stack_above_parent) return;
+
+    LIST_FOR_EACH_ENTRY(client, &data->client_surfaces,
+                        struct wayland_client_surface, hwnd_entry)
+    {
+        if (client == owner || !client->wl_subsurface || client->stack_above_parent ||
+            client->toplevel_wl_surface != owner->toplevel_wl_surface)
+            continue;
+        if ((LONG)((ULONG)client->below_stamp - (ULONG)owner->below_stamp) > 0) covered = TRUE;
+    }
+    if (!covered || !(toplevel_data = wayland_win_data_get(owner->toplevel))) return;
+
+    if ((surface = toplevel_data->wayland_surface) &&
+        owner->toplevel_wl_surface == surface->wl_surface)
+    {
+        TRACE("hwnd=%p raising presentation owner %s\n", data->hwnd,
+              debugstr_client_surface(&owner->client));
+        wayland_client_surface_stack(surface, owner, FALSE);
+        wl_surface_commit(surface->wl_surface);
+    }
+    wayland_win_data_release(toplevel_data);
+}
+
+/* Orders the sub-surfaces of the client surfaces by age. */
+static LONG client_subsurface_stamp;
+
+/* KWin before 6.1 takes the sub-surface created last for the top one of a
+ * fullscreen window, whatever the stacking order, and KWin 5.27 then repaints
+ * the screen for that one only: an owner with an older sub-surface than another
+ * surface of its window would not be shown, and a FIFO present to it would wait
+ * for its frame callback forever. So far the owner was the newest surface or the
+ * only one attached. Give it a new sub-surface in that case, which, unlike
+ * detaching the surface, leaves its swapchains alone.
+ *
+ * Not where the compositor has wp_fifo_v1: that is newer than KWin 6.1, so no
+ * compositor that needs this has it. With FIFO presents through it, Mutter 51
+ * has the toplevel suspended about three seconds after a sub-surface of it was
+ * replaced, while the window is on screen, and what is stacked on a suspended
+ * toplevel goes below it. */
+static BOOL wayland_client_surface_has_newer_sibling(struct wayland_win_data *data,
+                                                     struct wayland_client_surface *owner)
+{
+    struct wayland_client_surface *client;
+
+    if (!owner->wl_subsurface || process_wayland.wp_fifo_manager_v1_id) return FALSE;
+
+    LIST_FOR_EACH_ENTRY(client, &data->client_surfaces,
+                        struct wayland_client_surface, hwnd_entry)
+    {
+        if (client == owner || !client->wl_subsurface ||
+            client->toplevel_wl_surface != owner->toplevel_wl_surface)
+            continue;
+        if ((LONG)((ULONG)client->subsurface_stamp - (ULONG)owner->subsurface_stamp) > 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void wayland_client_surface_attach_owner(struct wayland_win_data *data,
+                                                struct wayland_client_surface *owner,
+                                                HWND toplevel,
+                                                const struct client_attach_info *info)
+{
+    owner->renew_subsurface = wayland_client_surface_has_newer_sibling(data, owner);
+    wayland_client_surface_attach_info(owner, toplevel, info);
+    owner->renew_subsurface = FALSE;
+}
+
+static void client_surfaces_attach_info(struct wayland_win_data *data, HWND toplevel,
+                                        const struct client_attach_info *info)
 {
     struct wayland_client_surface *surface;
     struct wayland_client_surface *owner = data->client_surface;
-    BOOL visible = toplevel && is_client_visible(data->hwnd);
+    BOOL visible = toplevel && (info ? info->visible : is_client_visible(data->hwnd));
+    BOOL busy = FALSE;
+
+    /* A surface that lost the window while a frame is on its way to it through
+     * host WSI stays where it is, on top, until that present has returned, see
+     * wayland_client_surface_present(): the present may be waiting for the
+     * frame callback of the surface, which a hidden surface does not get. The
+     * new owner gets no new sub-surface until then, and is stacked under it
+     * where the two stack on the same side of the parent. */
+    if (visible)
+    {
+        LIST_FOR_EACH_ENTRY(surface, &data->client_surfaces,
+                            struct wayland_client_surface, hwnd_entry)
+            if (surface != owner && surface->host_present) busy = TRUE;
+    }
+
+    /* The owner first. Where a surface that takes the window over stacks above
+     * the parent, it does so under the previous owner, which keeps showing its
+     * last frame until it moves below: nothing else shows in between, and the
+     * carrier, which follows the owner, stays as it is. */
+    if (owner)
+    {
+        if (!visible) wayland_client_surface_attach(owner, NULL);
+        else if (busy) wayland_client_surface_attach_info(owner, toplevel, info);
+        else wayland_client_surface_attach_owner(data, owner, toplevel, info);
+    }
 
     /* Only native background presenters need compositor service. A pending
      * native presenter must also be attached so host WSI can finish creating
@@ -4783,49 +5331,93 @@ void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel
                         struct wayland_client_surface, hwnd_entry)
     {
         if (surface == owner) continue;
+        if (visible && surface->host_present) continue;
 
         if ((ReadAcquire(&surface->client.native_ref) ||
              ReadAcquire(&surface->client.native_pending_ref)) && visible)
-            wayland_client_surface_attach(surface, toplevel);
+            wayland_client_surface_attach_info(surface, toplevel, info);
         else
             wayland_client_surface_attach(surface, NULL);
     }
 
-    if (owner)
+    if (owner && visible && !busy)
     {
-        if (visible) wayland_client_surface_attach(owner, toplevel);
-        else wayland_client_surface_attach(owner, NULL);
+        /* A surface attached just now has a newer sub-surface than the owner. */
+        if (wayland_client_surface_has_newer_sibling(data, owner))
+            wayland_client_surface_attach_owner(data, owner, toplevel, info);
+        wayland_client_surface_raise_owner(data, owner);
     }
 }
 
-static void wayland_client_surface_update_owner(struct wayland_win_data *data)
+void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel)
+{
+    client_surfaces_attach_info(data, toplevel, NULL);
+}
+
+/* The newest active presenter owns the window. Between two swapchains of the
+ * owner, the window keeps showing the owner's last frame, as Windows shows the
+ * last frame presented to a window: a newer active presenter replaces the
+ * owner, but an older one only if its surface shows a newer frame than the
+ * owner's. Otherwise a presenter whose frames are discarded, or that went quiet
+ * long ago, like the swapchain a Unity game leaves behind when it returns to
+ * exclusive fullscreen, would put a stale frame back on screen whenever the
+ * owner recreates its swapchain. */
+static struct wayland_client_surface *wayland_client_surface_select_owner(
+        struct wayland_win_data *data)
+{
+    struct wayland_client_surface *surface, *skipped = NULL;
+    struct wayland_client_surface *owner = data->client_surface;
+    BOOL newer = TRUE;
+
+    if (!owner || list_empty(&owner->hwnd_entry) || ReadAcquire(&owner->client.active_ref))
+        return wayland_client_surface_find_owner(data, NULL, TRUE);
+
+    LIST_FOR_EACH_ENTRY_REV(surface, &data->client_surfaces,
+                            struct wayland_client_surface, hwnd_entry)
+    {
+        if (surface == owner) newer = FALSE;
+        else if (!ReadAcquire(&surface->client.active_ref)) continue;
+        else if (newer || (LONG)((ULONG)ReadAcquire(&owner->present_serial) -
+                                 (ULONG)ReadAcquire(&surface->present_serial)) <= 0)
+            return surface;
+        else if (!skipped) skipped = surface;
+    }
+
+    if (skipped)
+        TRACE("hwnd=%p keeping presentation owner %s between swapchains, %s shows an older frame\n",
+              data->hwnd, debugstr_client_surface(&owner->client),
+              debugstr_client_surface(&skipped->client));
+    return owner;
+}
+
+static void wayland_client_surface_update_owner(struct wayland_win_data *data,
+                                                const struct client_attach_info *info)
 {
     struct wayland_client_surface *owner;
 
-    owner = wayland_client_surface_find_owner(data, NULL, TRUE);
-    if (!owner && data->client_surface &&
-        !list_empty(&data->client_surface->hwnd_entry))
-        owner = data->client_surface;
-    if (!owner) owner = wayland_client_surface_find_owner(data, NULL, FALSE);
+    if (!(owner = wayland_client_surface_select_owner(data)))
+        owner = wayland_client_surface_find_owner(data, NULL, FALSE);
     wayland_client_surface_set_owner(data, owner);
-    wayland_client_surfaces_attach(data, NtUserGetAncestor(data->hwnd, GA_ROOT));
+    client_surfaces_attach_info(data, info->toplevel, info);
 }
 
 static void wayland_client_surface_destroy(struct client_surface *client)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct client_attach_info info;
     struct wayland_win_data *data;
     struct wl_callback *callback;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    get_client_attach_info(client->hwnd, &info);
     if ((data = wayland_win_data_get(client->hwnd)))
     {
         wayland_client_surface_attach(surface, NULL);
         if (data->client_surface == surface)
             wayland_client_surface_restore_owner(data, surface);
         wayland_client_surface_unregister(surface);
-        wayland_client_surface_update_owner(data);
+        wayland_client_surface_update_owner(data, &info);
         wayland_win_data_release(data);
     }
     else
@@ -4853,17 +5445,19 @@ static void wayland_client_surface_destroy(struct client_surface *client)
 static void wayland_client_surface_detach(struct client_surface *client)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct client_attach_info info;
     struct wayland_win_data *data;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    get_client_attach_info(client->hwnd, &info);
     if ((data = wayland_win_data_get(client->hwnd)))
     {
         wayland_client_surface_attach(surface, NULL);
         if (data->client_surface == surface)
             wayland_client_surface_restore_owner(data, surface);
         wayland_client_surface_unregister(surface);
-        wayland_client_surface_update_owner(data);
+        wayland_client_surface_update_owner(data, &info);
         wayland_win_data_release(data);
     }
     InterlockedExchange(&client->presentation_owner, FALSE);
@@ -4879,15 +5473,17 @@ static BOOL is_client_visible(HWND hwnd)
 static void wayland_client_surface_update(struct client_surface *client)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct client_attach_info info;
     struct wayland_win_data *data;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    get_client_attach_info(client->hwnd, &info);
     if (!(data = wayland_win_data_get(client->hwnd))) return;
 
     /* Preserve graphics-surface creation order while updating activity. */
     wayland_client_surface_register(data, surface);
-    wayland_client_surface_update_owner(data);
+    wayland_client_surface_update_owner(data, &info);
     wayland_win_data_release(data);
 }
 
@@ -4901,6 +5497,13 @@ static BOOL wayland_client_surface_update_visual_constraint(struct wayland_clien
     struct wayland_surface *surface;
     HWND hwnd = client->client.hwnd;
     RECT client_rect, dst;
+
+    /* Called from render threads: query win32u before taking win_data. */
+    if (hwnd != toplevel)
+    {
+        NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+        NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+    }
 
     if (!(toplevel_data = wayland_win_data_get(toplevel)) ||
         !(surface = toplevel_data->wayland_surface) ||
@@ -4916,11 +5519,6 @@ static BOOL wayland_client_surface_update_visual_constraint(struct wayland_clien
         SetRect(&client_rect, 0, 0,
                 surface->window.client_rect.right - surface->window.client_rect.left,
                 surface->window.client_rect.bottom - surface->window.client_rect.top);
-    }
-    else
-    {
-        NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
-        NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
     }
 
     dst = client_rect;
@@ -4959,10 +5557,216 @@ static BOOL wayland_client_surface_is_hwnd_dmabuf_producer(struct wayland_client
 
     NtClose(handle);
     surface->hwnd_dmabuf_producer = TRUE;
-    if (local_data) wayland_client_surface_attach(surface, NULL);
+    /* Detach under win_data_mutex: the client surfaces of a toplevel's windows
+     * are restacked from other threads. */
+    if (local_data && (data = wayland_win_data_get(hwnd)))
+    {
+        wayland_client_surface_attach(surface, NULL);
+        wayland_win_data_release(data);
+    }
     TRACE("hwnd=%p is an HWND dmabuf producer %s; skipping client surface presents\n",
           hwnd, local_data ? "for an unmaskable local client surface" : "without local wayland data");
     return TRUE;
+}
+
+/* How long the presentation owner must have stopped presenting before a
+ * locally retired presenter that still presents takes the window over. */
+#define RETIRED_PRESENTER_PROMOTE_MS 500
+/* How many frames the retired presenter must have presented since the owner's
+ * last frame. */
+#define RETIRED_PRESENTER_PROMOTE_FRAMES 3
+
+/* Counts the frames presented to client surfaces, see present_serial. */
+static LONG client_present_serial;
+
+/* Windows shows whatever was presented last to a window. Creation order keeps
+ * two presenters that both present from taking the window from each other, but
+ * once the owner stops presenting, a retired presenter that keeps presenting is
+ * the one the application uses now. Unity games coming back to exclusive
+ * fullscreen, for example, leave behind a newer swapchain that presented a
+ * single frame and keep rendering to a swapchain they recreated on the older
+ * surface, which was retired: the window would show that single frame forever.
+ * Moving the retired presenter to the newest position makes it the owner; the
+ * ownership change invalidates its swapchain, which the application then
+ * recreates on host WSI.
+ *
+ * Its discarded frames never reached its surface, which still shows whatever
+ * it presented on host WSI before, possibly long ago. A presenter that presents
+ * a frame and goes quiet again must not take the window over: the same games
+ * present a single frame to that newer, windowed swapchain every time they come
+ * back to exclusive fullscreen, after it was retired, and then return to the
+ * owner, so the window would show the stale frame until the owner was promoted
+ * back. A single frame does not tell that presenter from one that has become
+ * the one in use; a few frames with none of the owner's in between do, however
+ * far apart they are, so that one which renders once a second is promoted too.
+ * The games also keep presenting to that swapchain while minimized, when the
+ * owner is idle: frames presented to a minimized window are not shown and
+ * don't count. */
+static void wayland_client_surface_present_retired(struct wayland_client_surface *surface)
+{
+    struct wayland_client_surface *owner;
+    struct client_attach_info info;
+    struct wayland_win_data *data;
+    DWORD now, owner_time, idle;
+    BOOL minimized;
+
+    get_client_attach_info(surface->client.hwnd, &info);
+    if (!info.visible) return;
+    minimized = !!(NtUserGetWindowLongW(info.toplevel, GWL_STYLE) & WS_MINIMIZE);
+    if (!(data = wayland_win_data_get(surface->client.hwnd))) return;
+
+    if ((owner = data->client_surface) && owner != surface && !list_empty(&surface->hwnd_entry))
+    {
+        now = NtGetTickCount();
+        owner_time = ReadAcquire(&owner->last_present_time);
+        if (minimized || (LONG)(surface->retired_present_time - owner_time) < 0)
+            surface->retired_frames = 0;
+        if (!minimized) surface->retired_frames++;
+        surface->retired_present_time = now;
+
+        if ((idle = now - owner_time) >= RETIRED_PRESENTER_PROMOTE_MS &&
+            surface->retired_frames >= RETIRED_PRESENTER_PROMOTE_FRAMES)
+        {
+            TRACE("hwnd=%p promoting retired presenter %s after %u frames, owner %s idle for %u ms\n",
+                  data->hwnd, debugstr_client_surface(&surface->client), surface->retired_frames,
+                  debugstr_client_surface(&owner->client), (UINT)idle);
+            wayland_client_surface_register_latest(data, surface);
+            wayland_client_surface_update_owner(data, &info);
+        }
+    }
+    wayland_win_data_release(data);
+}
+
+/* How many times host WSI presenters may take the window from each other
+ * within PRESENTER_SWITCH_WINDOW_MS before they count as presenting at the same
+ * time. */
+#define PRESENTER_SWITCH_WINDOW_MS 1000
+#define PRESENTER_SWITCH_MAX 4
+
+/* Whether the client surfaces of a window keep their stacking because it is
+ * minimized, see wayland_client_surface_attach_info(). */
+static BOOL wayland_toplevel_is_minimized(HWND toplevel)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    BOOL ret = FALSE;
+
+    if (!(data = wayland_win_data_get(toplevel))) return FALSE;
+    if ((surface = data->wayland_surface))
+        ret = surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->window.minimized;
+    wayland_win_data_release(data);
+    return ret;
+}
+
+/* A host WSI swapchain or an OpenGL drawable is about to present to the
+ * surface. If the surface is not the presentation owner, it takes the window
+ * over: Windows shows the last frame presented to a window, and that only
+ * restacks the surfaces, neither swapchain is recreated and no frame is
+ * discarded. Games with an exclusive fullscreen swapchain and a windowed one,
+ * like Warhammer Survivors, switch between them on every Alt+Tab.
+ *
+ * It does so before the frame reaches the host. A compositor sends no frame
+ * callbacks to a surface hidden behind the owner's, and a host present that
+ * waits for one, as Mesa's does in FIFO mode without wp_fifo_v1, would never
+ * return to let the surface become visible.
+ *
+ * For the same reason the frame is discarded where the surface must stay
+ * hidden: while the window is minimized, when nothing is shown and the owner
+ * keeps the window for when it comes back; when a later swapchain of the same
+ * present targets the window as well, which is then the one to show; and when
+ * presenters keep taking the window from each other, which means that they
+ * present at the same time: this one is then retired, and the other one keeps
+ * the window until it goes quiet, see wayland_client_surface_present_retired().
+ * A swapchain is recreated on local images for that. An OpenGL drawable cannot
+ * be, its frames are dropped here.
+ *
+ * A frame of the previous owner may still be in the host at that time, in a
+ * present of another thread that waits for the frame callback of its surface.
+ * The surface is marked as having a frame in the host from here until the
+ * present is reported, and is left on top for that long, see
+ * client_surfaces_attach_info(): hidden, it would wait forever, and every
+ * other present behind it, as win32u lets one into the host at a time.
+ *
+ * All of this needs frames that can be discarded: the swapchain maintenance
+ * extension (KHR or EXT) on the device, or OpenGL, where a frame is discarded
+ * by not swapping. Without that the surface was invalidated when it lost the
+ * window, and its swapchain is recreated on local images, as before. So is,
+ * with or without it, a swapchain that is created while its surface is not the
+ * presentation candidate: wayland_client_surface_present_retired() and its
+ * rules apply to all of these. */
+static BOOL wayland_client_surface_prepare_present(struct client_surface *client, BOOL superseded,
+                                                   BOOL discardable)
+{
+    struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct wayland_client_surface *owner;
+    struct client_attach_info info;
+    struct wayland_win_data *data;
+    BOOL minimized, ret = TRUE;
+    DWORD now;
+
+    if (!ReadAcquire(&client->native_ref) || surface->hwnd_dmabuf_producer) return TRUE;
+    surface->discardable = discardable;
+    if (!discardable) return TRUE;
+    if (superseded)
+    {
+        TRACE("hwnd=%p discarding the frame of %s, a later swapchain presents to the window\n",
+              client->hwnd, debugstr_client_surface(client));
+        return FALSE;
+    }
+    if (ReadAcquire(&client->presentation_owner))
+    {
+        surface->host_present = TRUE;
+        return TRUE;
+    }
+    if (surface->retired)
+    {
+        wayland_client_surface_present_retired(surface);
+        return !!ReadAcquire(&client->presentation_owner);
+    }
+
+    get_client_attach_info(client->hwnd, &info);
+    if (!info.visible) return TRUE;
+    minimized = !!(NtUserGetWindowLongW(info.toplevel, GWL_STYLE) & WS_MINIMIZE);
+    if (!(data = wayland_win_data_get(client->hwnd))) return TRUE;
+
+    if ((owner = data->client_surface) && owner != surface && !list_empty(&surface->hwnd_entry))
+    {
+        if (minimized || wayland_toplevel_is_minimized(info.toplevel))
+        {
+            TRACE("hwnd=%p discarding the frame of host presenter %s, the window is minimized\n",
+                  data->hwnd, debugstr_client_surface(client));
+            ret = FALSE;
+        }
+        else
+        {
+            now = NtGetTickCount();
+            if (now - data->presenter_switch_time > PRESENTER_SWITCH_WINDOW_MS)
+            {
+                data->presenter_switch_time = now;
+                data->presenter_switches = 0;
+            }
+            if (++data->presenter_switches > PRESENTER_SWITCH_MAX)
+            {
+                TRACE("hwnd=%p presenters %s and %s present at the same time, retiring %s\n", data->hwnd,
+                      debugstr_client_surface(client), debugstr_client_surface(&owner->client),
+                      debugstr_client_surface(client));
+                client_surface_invalidate_presentation(client);
+                surface->retired = TRUE;
+                ret = FALSE;
+            }
+            else
+            {
+                TRACE("hwnd=%p host presenter %s presents, taking the window from %s%s\n", data->hwnd,
+                      debugstr_client_surface(client), debugstr_client_surface(&owner->client),
+                      owner->host_present ? ", which has a frame in the host" : "");
+                wayland_client_surface_register_latest(data, surface);
+                wayland_client_surface_update_owner(data, &info);
+                surface->host_present = TRUE;
+            }
+        }
+    }
+    wayland_win_data_release(data);
+    return ret;
 }
 
 static void wayland_client_surface_present(struct client_surface *client, HDC hdc)
@@ -4971,6 +5775,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
 
     TRACE("%s hdc=%p toplevel=%p\n", debugstr_client_surface(client), hdc, toplevel);
+    surface->host_present = FALSE;
     wayland_client_surface_update_visual_constraint(surface, toplevel);
 
     /* A dmabuf producer presents through the hwnd-dmabuf path, not this
@@ -4981,27 +5786,154 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
         return;
     }
 
+    if (ReadAcquire(&client->presentation_owner))
+        WriteRelease(&surface->last_present_time, NtGetTickCount());
+    else if (!ReadAcquire(&client->native_ref))
+    {
+        /* win32u also reports the frames that a locally retired presenter
+         * discarded: nothing to show for them. */
+        wayland_client_surface_present_retired(surface);
+        return;
+    }
+
+    /* This frame went to the surface through host WSI. */
+    WriteRelease(&surface->present_serial, InterlockedIncrement(&client_present_serial));
     surface->has_presented = TRUE;
     wayland_client_surface_update(client);
     ensure_window_surface_contents(toplevel);
 }
 
+/* The present that wayland_client_surface_prepare_present() was called for is
+ * over. A present that was reported has taken the mark away already, see
+ * wayland_client_surface_present(). One that failed in win32u, or whose surface
+ * was detached from its window in between, is not reported: without this the
+ * surface would keep its place on top for as long as it is not the owner. */
+static void wayland_client_surface_finish_present(struct client_surface *client)
+{
+    struct wayland_client_surface *surface = impl_from_client_surface(client);
+
+    surface->host_present = FALSE;
+}
+
+/* How long a frame may wait for the compositor to take the previous one before
+ * the surface counts as off screen, see wayland_client_surface_throttle_present(). */
+#define PRESENT_FRAME_TIMEOUT_MS 100
+
+/* Held while a frame callback is requested, until it is stored in the surface:
+ * its event must not find the surface without it. */
+static pthread_mutex_t present_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void present_frame_done(void *data, struct wl_callback *wl_callback, uint32_t time)
+{
+    struct wayland_client_surface *surface = impl_from_client_surface(data);
+    void *current;
+
+    pthread_mutex_lock(&present_frame_mutex);
+    current = InterlockedCompareExchangePointer((void **)&surface->wl_callback, NULL, wl_callback);
+    pthread_mutex_unlock(&present_frame_mutex);
+
+    /* a callback that was cancelled is destroyed already */
+    if (current != wl_callback) return;
+    wl_callback_destroy(wl_callback);
+    if (surface->throttle) NtSetEvent(surface->throttle, NULL);
+}
+
+static const struct wl_callback_listener present_frame_listener =
+{
+    present_frame_done,
+};
+
+/* A FIFO present waits in host WSI until the compositor took the previous
+ * frame. A compositor without wp_fifo_v1 tells that with frame callbacks, and
+ * sends none for a surface that it does not show, such as one on another
+ * workspace. The present, the queue thread of the application and soon the
+ * application itself then wait for as long as the window stays there. A game
+ * that watches its threads takes that for a hang (The Finals crashes after a
+ * minute in the background).
+ *
+ * The host waits the same way with the first frame in another present mode
+ * that follows a FIFO frame.
+ *
+ * Wait for the previous frame here instead, with a frame callback of our own
+ * that the frame's commit in host WSI carries along. It arrives together with
+ * the one the host waits for, so nothing changes while the surface is shown.
+ * When it does not arrive in time the frame is discarded instead of queued,
+ * and so is every later one, each after the same wait, until the compositor
+ * shows the surface again and sends the callback of the last frame it got: the
+ * application keeps running, at a low rate, as it does behind an OpenGL
+ * drawable (see wayland_drawable_swap()).
+ *
+ * With wp_fifo_v1 the compositor keeps a hidden surface going itself. */
+static BOOL wayland_client_surface_throttle_present(struct client_surface *client, BOOL wait)
+{
+    static const LARGE_INTEGER timeout = {.QuadPart = PRESENT_FRAME_TIMEOUT_MS * -10000};
+    struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct wl_callback *callback;
+    HANDLE event;
+
+    if (process_wayland.wp_fifo_manager_v1_id) return TRUE;
+    if (!ReadAcquire(&client->native_ref) || surface->hwnd_dmabuf_producer) return TRUE;
+
+    if (ReadPointerAcquire((void **)&surface->wl_callback))
+    {
+        if (surface->throttle) NtWaitForSingleObject(surface->throttle, FALSE, &timeout);
+        if (ReadPointerAcquire((void **)&surface->wl_callback))
+        {
+            TRACE("hwnd=%p the compositor does not show %s, discarding the frame\n",
+                  client->hwnd, debugstr_client_surface(client));
+            return FALSE;
+        }
+    }
+
+    /* the host does not wait for a frame in another mode */
+    if (!wait) return TRUE;
+
+    if (!surface->throttle)
+    {
+        if (NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, TRUE)) return TRUE;
+        if (InterlockedCompareExchangePointer(&surface->throttle, event, NULL)) NtClose(event);
+    }
+    NtResetEvent(surface->throttle, NULL);
+    pthread_mutex_lock(&present_frame_mutex);
+    callback = wl_surface_frame(surface->wl_surface);
+    wl_callback_add_listener(callback, &present_frame_listener, client);
+    if ((callback = InterlockedExchangePointer((void **)&surface->wl_callback, callback)))
+        wl_callback_destroy(callback); /* of a present on another thread */
+    pthread_mutex_unlock(&present_frame_mutex);
+    return TRUE;
+}
+
+/* A frame that the host did not take was not committed either: its callback
+ * would stay outstanding, and hide every later frame. */
+static void wayland_client_surface_throttle_present_done(struct client_surface *client, BOOL queued)
+{
+    struct wayland_client_surface *surface = impl_from_client_surface(client);
+    struct wl_callback *callback;
+
+    if (queued) return;
+    if ((callback = InterlockedExchangePointer((void **)&surface->wl_callback, NULL)))
+        wl_callback_destroy(callback);
+    if (surface->throttle) NtSetEvent(surface->throttle, NULL);
+}
+
 void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
 {
     struct wayland_client_surface *owner;
+    struct client_attach_info info;
     struct wayland_win_data *data;
 
     /* ownership is shared with the callers, the last caller to release
      * its reference will also destroy it and clear our pointer. */
 
+    get_client_attach_info(hwnd, &info);
     if (!(data = wayland_win_data_get(hwnd))) return;
 
     if (new_client)
         wayland_client_surface_register_latest(data, new_client);
-    owner = wayland_client_surface_find_owner(data, NULL, TRUE);
-    if (!owner) owner = data->client_surface ? data->client_surface : new_client;
+    if (!(owner = wayland_client_surface_select_owner(data)))
+        owner = data->client_surface ? data->client_surface : new_client;
     wayland_client_surface_set_owner(data, owner);
-    wayland_client_surfaces_attach(data, NtUserGetAncestor(hwnd, GA_ROOT));
+    client_surfaces_attach_info(data, info.toplevel, &info);
     wayland_win_data_release(data);
 }
 
@@ -5009,14 +5941,17 @@ static struct client_surface *wayland_client_surface_activate(struct client_surf
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
     struct wayland_client_surface *owner;
+    struct client_attach_info info;
     struct wayland_win_data *data;
 
+    get_client_attach_info(client->hwnd, &info);
     if (!(data = wayland_win_data_get(client->hwnd))) return client;
 
     wayland_client_surface_register(data, surface);
+    surface->retired = FALSE;
     owner = wayland_client_surface_find_owner(data, NULL, TRUE);
     wayland_client_surface_set_owner(data, owner);
-    wayland_client_surfaces_attach(data, NtUserGetAncestor(client->hwnd, GA_ROOT));
+    client_surfaces_attach_info(data, info.toplevel, &info);
     TRACE("activated %s as %s\n", debugstr_client_surface(client),
           owner == surface ? "presentation owner" : "background presenter");
     wayland_win_data_release(data);
@@ -5040,13 +5975,15 @@ static BOOL wayland_client_surface_is_candidate(struct client_surface *client)
 
 static void wayland_client_surface_deactivate(struct client_surface *client)
 {
+    struct client_attach_info info;
     struct wayland_win_data *data;
 
+    get_client_attach_info(client->hwnd, &info);
     if (!(data = wayland_win_data_get(client->hwnd))) return;
 
     /* Keep the last frame attached across swapchain recreation. Only another
      * active presenter, or actual surface detachment/destruction, replaces it. */
-    wayland_client_surface_update_owner(data);
+    wayland_client_surface_update_owner(data, &info);
     TRACE("deactivated %s\n", debugstr_client_surface(client));
     wayland_win_data_release(data);
 }
@@ -5060,6 +5997,10 @@ static const struct client_surface_funcs wayland_client_surface_funcs =
     .activate = wayland_client_surface_activate,
     .deactivate = wayland_client_surface_deactivate,
     .present = wayland_client_surface_present,
+    .prepare_present = wayland_client_surface_prepare_present,
+    .finish_present = wayland_client_surface_finish_present,
+    .throttle_present = wayland_client_surface_throttle_present,
+    .throttle_present_done = wayland_client_surface_throttle_present_done,
 };
 
 static void client_dmabuf_feedback_handle_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
@@ -5225,6 +6166,12 @@ static BOOL wayland_client_surface_carrier_opaque(struct wayland_win_data *tople
 
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel)
 {
+    wayland_client_surface_attach_info(client, toplevel, NULL);
+}
+
+static void wayland_client_surface_attach_info(struct wayland_client_surface *client, HWND toplevel,
+                                               const struct client_attach_info *info)
+{
     struct wayland_win_data *toplevel_data;
     struct wayland_surface *surface = NULL;
     HWND hwnd = client->client.hwnd;
@@ -5244,6 +6191,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
             wl_subsurface_destroy(client->wl_subsurface);
             client->wl_subsurface = NULL;
             client->toplevel_wl_surface = NULL;
+            client->toplevel_serial = 0;
             InterlockedIncrement(&client->attachment_generation);
         }
 
@@ -5299,6 +6247,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         if (!client->wl_subsurface) goto done;
 
         InterlockedIncrement(&client->attachment_generation);
+        client->subsurface_stamp = InterlockedIncrement(&client_subsurface_stamp);
 
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);
@@ -5306,9 +6255,42 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
 
         client->toplevel = toplevel;
         client->toplevel_wl_surface = surface->wl_surface;
+        client->toplevel_serial = surface->serial;
         SetRect(&client->rect, 0, 0, -1, -1);
 
+        /* Have the window thread restack it in the Win32 Z order, rather
+         * than querying it on a render thread. */
+        wayland_surface_request_client_restack(toplevel_data);
+
         TRACE("Created subsurface for toplevel=%p\n", toplevel);
+    }
+    else if (client->renew_subsurface && client->wl_subsurface)
+    {
+        /* see wayland_client_surface_has_newer_sibling() */
+        TRACE("hwnd=%p new sub-surface for presentation owner %s\n", hwnd,
+              debugstr_client_surface(&client->client));
+        wayland_client_surface_cancel_frame_callback(client);
+        wl_subsurface_destroy(client->wl_subsurface);
+        client->wl_subsurface =
+            wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
+                                            client->wl_surface,
+                                            surface->wl_surface);
+        if (!client->wl_subsurface)
+        {
+            InterlockedIncrement(&client->attachment_generation);
+            client->toplevel = 0;
+            client->toplevel_wl_surface = NULL;
+            client->toplevel_serial = 0;
+            goto done;
+        }
+        /* The surface is the same one and has its role back at once: an
+         * OpenGL drawable keeps its EGL surface, and with it the frame it is
+         * about to present. */
+        client->subsurface_stamp = InterlockedIncrement(&client_subsurface_stamp);
+
+        wl_subsurface_set_desync(client->wl_subsurface);
+        wayland_client_surface_stack(surface, client, stack_above_parent);
+        SetRect(&client->rect, 0, 0, -1, -1);
     }
 
     if (hwnd == toplevel)
@@ -5318,6 +6300,10 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         SetRect(&client_rect, 0, 0,
                 surface->window.client_rect.right - surface->window.client_rect.left,
                 surface->window.client_rect.bottom - surface->window.client_rect.top);
+    }
+    else if (info && info->have_client_rect && info->toplevel == toplevel)
+    {
+        client_rect = info->client_rect;
     }
     else
     {
@@ -5556,14 +6542,23 @@ void wayland_surface_assign_icon(struct wayland_surface *surface)
     }
 }
 
+UINT32 wayland_alpha_multiplier(BYTE alpha, UINT flags)
+{
+    return (flags & LWA_ALPHA) ? (UINT32_MAX / 0xff) * alpha : UINT32_MAX;
+}
+
 void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags)
 {
-    uint32_t opacity;
+    UINT32 multiplier = wayland_alpha_multiplier(alpha, flags);
 
-    if (!surface->wp_alpha_modifier_surface_v1) return;
+    if (multiplier == surface->alpha_multiplier) return;
 
-    opacity = (flags & LWA_ALPHA) ? (UINT32_MAX / 0xff) * alpha : UINT32_MAX;
-    wp_alpha_modifier_surface_v1_set_multiplier(surface->wp_alpha_modifier_surface_v1, opacity);
+    /* Kept in the surface: wayland_surface_sync_alpha() applies it again
+     * when the surface gets its role. */
+    surface->alpha_multiplier = multiplier;
+    if (!process_wayland.wp_alpha_modifier_v1) return;
+
+    wayland_surface_sync_alpha(surface);
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
 }
@@ -5622,7 +6617,7 @@ static struct xdg_activation_token_v1 *wayland_surface_create_token(
     }
 
     xdg_activation_token_v1_set_surface(token, surface->wl_surface);
-    if (process_name && activate) xdg_activation_token_v1_set_app_id(token, process_name);
+    if (process_app_id && activate) xdg_activation_token_v1_set_app_id(token, process_app_id);
 
     pthread_mutex_lock(&seat->mutex);
     if (activate && seat->wl_seat) xdg_activation_token_v1_set_serial(token, serial, seat->wl_seat);

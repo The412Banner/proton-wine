@@ -403,6 +403,7 @@ struct x11drv_client_surface
     Window window;
     RECT rect;
     BOOL raw;
+    BOOL opengl;
 
     HDC hdc_src;
     HDC hdc_dst;
@@ -424,6 +425,10 @@ struct x11drv_client_surface
     BOOL shm_broken;  /* the fast read failed; use XGetImage until resized */
 #endif
     DWORD shape_last_sample;
+
+    /* holes cut for the children of an exclusive fullscreen window */
+    XRectangle child_holes[16];
+    unsigned int child_hole_count;
 };
 
 static struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client )
@@ -476,10 +481,12 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
     HWND origin = hwnd, toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
     XWindowChanges changes = surface->changes;
     struct x11drv_win_data *data;
+    RECT rect, content = {0};
+    SIZE size = {0};
+    BOOL present;
     int mask = 0;
-    RECT rect;
 
-    if (NtUserGetPresentRect( hwnd, &rect, dpi )) OffsetRect( &rect, -rect.left, -rect.top );
+    if ((present = NtUserGetPresentRect( hwnd, &rect, dpi ))) OffsetRect( &rect, -rect.left, -rect.top );
     else if (!NtUserGetClientRect( hwnd, &rect, dpi )) return;
     else NtUserMapWindowPoints( origin, toplevel, (POINT *)&rect, 2, dpi );
 
@@ -487,8 +494,27 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
     {
         OffsetRect( &rect, data->rects.client.left - data->rects.visible.left,
                     data->rects.client.top - data->rects.visible.top );
+
+        /* An exclusive fullscreen GL window scaled with its aspect ratio kept
+         * leaves a pillarbox or letterbox: cover the whole window and let win32u
+         * draw the scaled contents inside, so that overlays drawn on the GL
+         * drawable (e.g. Steam) cover the whole screen, as with other games. */
+        if (present && surface->opengl && hwnd == toplevel && surface->raw &&
+            (rect.left > 0 || rect.top > 0))
+        {
+            content = rect;
+            size.cx = data->rects.visible.right - data->rects.visible.left;
+            size.cy = data->rects.visible.bottom - data->rects.visible.top;
+            if (size.cx >= content.right && size.cy >= content.bottom) SetRect( &rect, 0, 0, size.cx, size.cy );
+            else SetRectEmpty( &content );
+        }
         release_win_data( data );
     }
+    if (!EqualRect( &content, &surface->client.content_rect ))
+        TRACE( "client window %p/%lx, contents %s in %dx%d\n", hwnd, surface->window,
+               wine_dbgstr_rect( &content ), (int)size.cx, (int)size.cy );
+    surface->client.drawable_size = size;
+    surface->client.content_rect = content;
 
     changes.x = rect.left;
     changes.y = rect.top;
@@ -504,15 +530,25 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
     if (!mask) return;
 
     surface->changes = changes;
+    if (!surface->window) return; /* computing the geometry to create the window with */
     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
     XConfigureWindow( gdi_display, surface->window, mask, &changes );
     XFlush( gdi_display );
 }
 
-static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
+/* attach_client_window reparents the client window at the client area offset,
+ * restore the position computed by client_surface_update_geometry when it
+ * covers the whole window instead */
+static void client_surface_restore_position( struct x11drv_client_surface *surface )
 {
-    BOOL offscreen = needs_offscreen_rendering( hwnd );
+    if (IsRectEmpty( &surface->client.content_rect )) return;
+    XMoveWindow( gdi_display, surface->window, surface->changes.x, surface->changes.y );
+}
+
+static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface, BOOL present )
+{
+    BOOL offscreen = needs_offscreen_rendering( hwnd ), attach;
     struct x11drv_win_data *data;
 
     if (surface->other_process) offscreen = TRUE;
@@ -521,8 +557,15 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
     {
         if (!offscreen && (data = get_win_data( hwnd )))
         {
-            attach_client_window( data, surface->window );
+            /* A window shows one client window at a time. Presenting takes it,
+             * but an update, e.g. after the window moved, doesn't take it from
+             * another surface: every surface of the window gets one, and each
+             * reattachment reparents the window that is shown, which then
+             * stays black until its next present. */
+            attach = present || !data->client_window || data->client_window == surface->window;
+            if (attach) attach_client_window( data, surface->window );
             release_win_data( data );
+            if (attach) client_surface_restore_position( surface );
         }
         return;
     }
@@ -564,6 +607,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
         if (offscreen) detach_client_window( data, surface->window );
         else attach_client_window( data, surface->window );
         release_win_data( data );
+        if (!offscreen) client_surface_restore_position( surface );
     }
 
     XFlush( gdi_display );
@@ -575,7 +619,7 @@ static void x11drv_client_surface_update( struct client_surface *client )
     HWND hwnd = client->hwnd;
 
     client_surface_update_geometry( hwnd, surface );
-    client_surface_update_offscreen( hwnd, surface );
+    client_surface_update_offscreen( hwnd, surface, FALSE );
 }
 
 #ifdef HAVE_LIBXXSHM
@@ -674,10 +718,13 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
 {
 #ifdef HAVE_LIBXSHAPE
     unsigned int width, height, cols, rows, x, y, count = 0, capacity;
+    unsigned int read_width, read_height;
     BOOL actually_visible = FALSE, borrowed = FALSE, direct;
     XRectangle *rects;
     XImage *image = NULL;
     Window window;
+    Pixmap direct_pixmap = 0;
+    int direct_x = 0, direct_y = 0;
     /* SHAPE mode clips the bounding region (visual); ALPHA mode sets the INPUT region
        (mouse click-through on transparent areas) while the ARGB visual handles the
        transparency. Input-shape changes don't repaint, so this adds click-through
@@ -721,9 +768,49 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
     }
     if (!surface->shape_age) return TRUE;
 
+    read_width = width;
+    read_height = height;
+#ifdef SONAME_LIBXCOMPOSITE
+    /* Presenting directly: read the toplevel's pixmap (Xwayland redirects toplevels) instead
+       of the on-screen window, which X refuses to read once it reaches past the screen, as a
+       borderless window at (-4,-4) does. The window manager may also give the X window
+       another size than the Win32 rect, so clamp the read to the pixmap: reading past its
+       edge fails with BadMatch, and nothing outside it is shown anyway. */
+    if (usexcomposite && alpha_mode && layered_overlay_direct_enabled() && !surface->client.offscreen)
+    {
+        unsigned int pixmap_width = 0, pixmap_height = 0, border, depth;
+        Window root;
+        int px, py;
+        BOOL failed;
+
+        /* XGetGeometry waits for its reply, so an error from naming the pixmap has been
+           delivered by the time it returns; no separate XSync is needed. */
+        X11DRV_expect_error( gdi_display, overlay_getimage_error, NULL );
+        direct_pixmap = pXCompositeNameWindowPixmap( gdi_display, window );
+        if (direct_pixmap && !XGetGeometry( gdi_display, direct_pixmap, &root, &px, &py,
+                                            &pixmap_width, &pixmap_height, &border, &depth ))
+            pixmap_width = pixmap_height = 0;
+        failed = X11DRV_check_error();
+
+        direct_x = surface->changes.x;
+        direct_y = surface->changes.y;
+        if (failed || direct_x < 0 || direct_y < 0 ||
+            (unsigned int)direct_x >= pixmap_width || (unsigned int)direct_y >= pixmap_height)
+        {
+            if (direct_pixmap) XFreePixmap( gdi_display, direct_pixmap );
+            return TRUE;  /* skip this sample */
+        }
+        read_width = min( width, pixmap_width - direct_x );
+        read_height = min( height, pixmap_height - direct_y );
+    }
+#endif
+
     /* MIT-SHM avoids copying the whole image over the X socket */
 #ifdef HAVE_LIBXXSHM
-    if (!surface->shm_broken && ensure_shm_image( surface, width, height ))
+    /* XShmGetImage reads as much as the image holds, so size it to the part that can be
+       read. Falling back to XGetImage here copies the whole window over the X socket on
+       the present path, which made frame times spike. */
+    if (!surface->shm_broken && ensure_shm_image( surface, read_width, read_height ))
     {
         Drawable drawable = surface->window;
         Pixmap pixmap = 0;
@@ -737,12 +824,12 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
            redirected pixmap holds the same pixels and has no on-screen check, so read that. */
         if (usexcomposite && surface->client.offscreen)
             drawable = pixmap = pXCompositeNameWindowPixmap( gdi_display, surface->window );
-        /* presenting directly: read the toplevel's pixmap (Xwayland redirects toplevels) */
-        else if (usexcomposite && alpha_mode && layered_overlay_direct_enabled())
+        /* presenting directly: the toplevel's pixmap, named above */
+        else if (direct_pixmap)
         {
-            drawable = pixmap = pXCompositeNameWindowPixmap( gdi_display, window );
-            src_x = surface->changes.x;
-            src_y = surface->changes.y;
+            drawable = direct_pixmap;
+            src_x = direct_x;
+            src_y = direct_y;
         }
 #endif
         got = XShmGetImage( gdi_display, drawable, surface->shm_image, src_x, src_y, AllPlanes );
@@ -765,14 +852,19 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
         /* The window can't always be read (not viewable, or reaching past the screen), and an
            unhandled BadMatch here would kill the process. Skip this sample instead. */
         X11DRV_expect_error( gdi_display, overlay_getimage_error, NULL );
-        image = XGetImage( gdi_display, surface->window, 0, 0, width, height, AllPlanes, ZPixmap );
+        if (direct_pixmap)
+            image = XGetImage( gdi_display, direct_pixmap, direct_x, direct_y, read_width, read_height,
+                               AllPlanes, ZPixmap );
+        else
+            image = XGetImage( gdi_display, surface->window, 0, 0, width, height, AllPlanes, ZPixmap );
         if (X11DRV_check_error() && image)
         {
             XDestroyImage( image );
             image = NULL;
         }
-        if (!image) return TRUE;
     }
+    if (direct_pixmap) XFreePixmap( gdi_display, direct_pixmap );
+    if (!image) return TRUE;
 
     direct = image_is_native_32bpp( image );
 
@@ -793,21 +885,22 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
             unsigned int xx, yy;
             BOOL visible = FALSE;
 
-            for (yy = y; yy < min( y + 4, height ) && !visible; yy++)
+            /* blocks past the part that could be read count as transparent */
+            for (yy = y; yy < min( y + 4, read_height ) && !visible; yy++)
             {
                 if (direct)
                 {
                     const unsigned int *row = (const unsigned int *)(image->data +
                                                                      (size_t)yy * image->bytes_per_line);
 
-                    for (xx = x; xx < min( x + 4, width ); xx++)
+                    for (xx = x; xx < min( x + 4, read_width ); xx++)
                         if (row[xx] & visible_mask)
                         {
                             visible = TRUE;
                             break;
                         }
                 }
-                else for (xx = x; xx < min( x + 4, width ); xx++)
+                else for (xx = x; xx < min( x + 4, read_width ); xx++)
                     if (XGetPixel( image, xx, yy ) & visible_mask)
                     {
                         visible = TRUE;
@@ -877,6 +970,79 @@ static BOOL update_layered_overlay_shape( struct x11drv_client_surface *surface,
 #endif
 }
 
+/* whether an exclusive fullscreen window shows child windows over its
+ * client surface, win32u then draws them scaled into its window surface */
+BOOL present_window_has_visible_children( HWND hwnd )
+{
+    /* ask win32u, which doesn't keep the surface while a child has client surfaces of its own */
+    return NtUserKeepsSurfaceForChildren( hwnd );
+}
+
+/* The GL drawable of an exclusive fullscreen window covers the child windows
+ * drawn into its window surface: cut holes in the client window over them,
+ * except while the Steam overlay is open, which covers them. */
+static void update_client_window_child_holes( HWND hwnd, struct x11drv_client_surface *surface )
+{
+#ifdef HAVE_LIBXSHAPE
+    XRectangle holes[ARRAY_SIZE(surface->child_holes)];
+    unsigned int count = 0;
+    RECT client, src, child_rect;
+    float scale_x, scale_y;
+    HWND child;
+    UINT dpi;
+
+    if (!surface->window || !surface->opengl) return;
+    dpi = NtUserGetDpiForWindow( hwnd );
+    if (NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow() &&
+        NtUserKeepsSurfaceForChildren( hwnd ) && !steam_overlay_is_open() &&
+        NtUserGetClientRect( hwnd, &client, dpi ) && !IsRectEmpty( &client ))
+    {
+        src = IsRectEmpty( &surface->client.content_rect ) ? surface->rect : surface->client.content_rect;
+        scale_x = (float)(src.right - src.left) / client.right;
+        scale_y = (float)(src.bottom - src.top) / client.bottom;
+        for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child && count < ARRAY_SIZE(holes);
+             child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+        {
+            int left, top, right, bottom;
+
+            if (!(NtUserGetWindowLongW( child, GWL_STYLE ) & WS_VISIBLE)) continue;
+            if (!NtUserGetWindowRect( child, &child_rect, dpi )) continue;
+            NtUserMapWindowPoints( 0, hwnd, (POINT *)&child_rect, 2, dpi );
+            if (!intersect_rect( &child_rect, &child_rect, &client )) continue;
+            /* win32u scales the surface with HALFTONE, which blends the last
+             * pixels of the child with the surface contents right and below
+             * it, keep those out of the hole */
+            left = src.left + (int)(child_rect.left * scale_x);
+            top = src.top + (int)(child_rect.top * scale_y);
+            right = src.left + (int)((child_rect.right - 1) * scale_x);
+            bottom = src.top + (int)((child_rect.bottom - 1) * scale_y);
+            if (right <= left || bottom <= top) continue;
+            holes[count].x = left;
+            holes[count].y = top;
+            holes[count].width = right - left;
+            holes[count].height = bottom - top;
+            count++;
+        }
+    }
+
+    if (count == surface->child_hole_count &&
+        !memcmp( holes, surface->child_holes, count * sizeof(*holes) )) return;
+
+    TRACE( "client window %p/%lx, %u holes\n", hwnd, surface->window, count );
+    if (!count) XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0, None, ShapeSet );
+    else
+    {
+        XRectangle all = {0, 0, surface->changes.width, surface->changes.height};
+
+        XShapeCombineRectangles( gdi_display, surface->window, ShapeBounding, 0, 0, &all, 1, ShapeSet, Unsorted );
+        XShapeCombineRectangles( gdi_display, surface->window, ShapeBounding, 0, 0, holes, count, ShapeSubtract, Unsorted );
+    }
+    memcpy( surface->child_holes, holes, count * sizeof(*holes) );
+    surface->child_hole_count = count;
+    XFlush( gdi_display );
+#endif
+}
+
 static void X11DRV_client_surface_present( struct client_surface *client, HDC hdc )
 {
     struct x11drv_client_surface *surface = impl_from_client_surface( client );
@@ -888,10 +1054,11 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
     HRGN region;
 
     client_surface_update_geometry( hwnd, surface );
-    client_surface_update_offscreen( hwnd, surface );
+    client_surface_update_offscreen( hwnd, surface, TRUE );
 
     if (!hdc)
     {
+        update_client_window_child_holes( hwnd, surface );
         /* direct present: nothing to copy, but the input shape still follows the pixels */
         if (layered_overlay_alpha_enabled() && layered_overlay_direct_enabled() &&
             (NtUserGetWindowLongW( toplevel, GWL_EXSTYLE ) & WS_EX_LAYERED))
@@ -944,6 +1111,8 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
                     data->rects.client.top - data->rects.visible.top );
         release_win_data( data );
     }
+    /* the client window covers the whole window, around its scaled contents */
+    if (!IsRectEmpty( &surface->client.content_rect )) rect_dst = surface->rect;
 
     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
         set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
@@ -1016,6 +1185,7 @@ Window x11drv_client_surface_create( HWND hwnd, BOOL raw, int format, struct cli
     if (!(surface = client_surface_create( sizeof(*surface), &x11drv_client_surface_funcs, hwnd ))) goto failed;
     surface->colormap = colormap;
     surface->raw = raw;
+    surface->opengl = !!format;
 
     if (!get_surface_rect( hwnd, &surface->rect, dpi )) goto failed;
     hwnd_thread_id = NtUserGetWindowThread(hwnd, &hwnd_pid);
@@ -1049,7 +1219,20 @@ Window x11drv_client_surface_create( HWND hwnd, BOOL raw, int format, struct cli
         WARN( "Other process window %p / %#lx.\n", hwnd, surface->window );
     }
 
-    if (!surface->window && !(surface->window = create_client_window( hwnd, surface->rect, &visual, colormap ))) goto failed;
+    if (!surface->window)
+    {
+        POINT pos;
+
+        /* create a window covering a pillarboxed fullscreen window directly at
+         * its final geometry, the Steam overlay keeps the one it was created with */
+        surface->opengl = !!format;
+        client_surface_update_geometry( hwnd, surface );
+        pos.x = surface->changes.x;
+        pos.y = surface->changes.y;
+        if (!(surface->window = create_client_window( hwnd, surface->rect, &visual, colormap,
+                                                      IsRectEmpty( &surface->client.content_rect ) ? NULL : &pos )))
+            goto failed;
+    }
 
     TRACE( "Created %s for client window %lx\n", debugstr_client_surface( &surface->client ), surface->window );
     *client = &surface->client;

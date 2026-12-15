@@ -39,6 +39,13 @@
 #define IDC_NAVBACK          201
 #define IDC_NAVFORWARD       202
 #define IDC_NAVUP            203
+#define IDC_NAVADDRESS       204
+#define IDC_CMD_TOOLBAR      205
+#define IDC_NEWFOLDER        206
+#define IDC_VIEWMENU         207
+
+#define MAX_SAVED_DIALOG_DIM 16384u
+static const WCHAR filedlg_settings_key[] = L"Software\\Wine\\FileDialog";
 
 #include <initguid.h>
 /* This seems to be another version of IID_IFileDialogCustomize. If
@@ -145,6 +152,10 @@ typedef struct FileDialogImpl {
     DWORD opendropdown_selection;
 
     GUID client_guid;
+
+    BOOL ole_initialized;
+    BOOL ofn_mode;
+    UINT initial_view_mode;
 
     HANDLE user_actctx;
 } FileDialogImpl;
@@ -577,6 +588,33 @@ static LPWSTR get_first_ext_from_spec(LPWSTR buf, LPCWSTR spec)
     return ext;
 }
 
+/* OFN filter extension parser matching filedlg.c / tests/filedlg.c:
+ * uses the first dot in the first pattern, rejects wildcards after it,
+ * and sets *suppress_defext for "*." so lpstrDefExt is not substituted. */
+static LPWSTR ofn_get_first_ext_from_spec(LPWSTR buf, size_t buf_len, LPCWSTR spec, BOOL *suppress_defext)
+{
+    const WCHAR *semi, *dot;
+    size_t len;
+
+    *suppress_defext = FALSE;
+    if (!spec || !*spec) return NULL;
+    semi = wcschr(spec, ';');
+    len = semi ? (size_t)(semi - spec) : (size_t)lstrlenW(spec);
+    if (len >= buf_len) return NULL;
+    memcpy(buf, spec, len * sizeof(WCHAR));
+    buf[len] = 0;
+
+    dot = wcschr(buf, '.');
+    if (!dot) return NULL;
+    if (!dot[1])
+    {
+        *suppress_defext = TRUE;
+        return NULL;
+    }
+    if (wcspbrk(dot + 1, L"*?")) return NULL;
+    return (LPWSTR)dot;
+}
+
 static BOOL shell_item_exists(IShellItem* shellitem)
 {
     LPWSTR filename;
@@ -599,12 +637,29 @@ static BOOL shell_item_exists(IShellItem* shellitem)
     return result;
 }
 
+static BOOL is_existing_file(const WCHAR *path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static size_t ofn_parent_dir_len(const WCHAR *path)
+{
+    const WCHAR *slash = wcsrchr(path, '\\');
+
+    if (!slash) return 0;
+    if (slash == path + 2 && path[1] == ':') return 3;
+    return (size_t)(slash - path);
+}
+
 static HRESULT on_default_action(FileDialogImpl *This)
 {
-    IShellFolder *psf_parent, *psf_desktop;
+    IShellFolder *psf_parent = NULL, *psf_desktop;
     LPITEMIDLIST *pidla;
     LPITEMIDLIST current_folder;
     LPWSTR fn_iter, files = NULL, tmp_files, filter = NULL;
+    WCHAR first_parent[MAX_PATH] = {0};
+    size_t first_parent_len = 0;
     UINT file_count = 0, len, i;
     int open_action;
     HRESULT hr, ret = E_FAIL;
@@ -616,7 +671,17 @@ static HRESULT on_default_action(FileDialogImpl *This)
         file_count = COMDLG32_SplitFileNames(tmp_files, len, &files, &size_used);
         CoTaskMemFree(tmp_files);
     }
-    if(!file_count) return E_FAIL;
+    if(!file_count || !files)
+    {
+        free(files);
+        return E_FAIL;
+    }
+    if (This->ofn_mode && !(This->options & FOS_ALLOWMULTISELECT) && file_count > 1)
+    {
+        FILEDLG95_OnOpenMessage(This->dlg_hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
+        free(files);
+        return E_FAIL;
+    }
 
     hr = SHGetIDListFromObject((IUnknown*)This->psi_folder, &current_folder);
     if(FAILED(hr))
@@ -628,7 +693,12 @@ static HRESULT on_default_action(FileDialogImpl *This)
 
     TRACE("Acting on %d file(s).\n", file_count);
 
-    pidla = malloc(sizeof(LPITEMIDLIST) * file_count);
+    if(!(pidla = calloc(file_count, sizeof(LPITEMIDLIST))))
+    {
+        ILFree(current_folder);
+        free(files);
+        return E_OUTOFMEMORY;
+    }
     open_action = ONOPEN_OPEN;
     fn_iter = files;
 
@@ -637,7 +707,12 @@ static HRESULT on_default_action(FileDialogImpl *This)
         WCHAR canon_filename[MAX_PATH];
         psf_parent = NULL;
 
-        COMDLG32_GetCanonicalPath(current_folder, fn_iter, canon_filename);
+        if (!COMDLG32_GetCanonicalPath(current_folder, fn_iter, canon_filename))
+        {
+            FILEDLG95_OnOpenMessage(This->dlg_hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
+            open_action = 0;
+            break;
+        }
 
         if( (This->options & FOS_NOVALIDATE) &&
             !(This->options & FOS_FILEMUSTEXIST) )
@@ -655,46 +730,105 @@ static HRESULT on_default_action(FileDialogImpl *This)
         {
             WCHAR extbuf[MAX_PATH], *newext = NULL;
 
-            if(This->current_filter)
+            if(This->ofn_mode)
             {
-                newext = get_first_ext_from_spec(extbuf, This->current_filter);
-            }
-
-            if(!newext && This->default_ext)
-            {
-                lstrcpyW(extbuf, L".");
-                lstrcatW(extbuf, This->default_ext);
-                newext = extbuf;
-            }
-
-            if(This->dlg_type == ITEMDLG_TYPE_SAVE)
-            {
-                if(newext)
+                if(This->default_ext)
                 {
-                    WCHAR *ext = PathFindExtensionW(canon_filename);
-                    if(lstrcmpiW(ext, newext))
+                    BOOL suppress_defext = FALSE;
+
+                    if(This->current_filter)
+                        newext = ofn_get_first_ext_from_spec(extbuf, ARRAY_SIZE(extbuf),
+                                This->current_filter, &suppress_defext);
+                    if(!newext && !suppress_defext && This->default_ext[0])
+                    {
+                        extbuf[0] = '.';
+                        lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
+                        newext = extbuf;
+                    }
+                }
+
+                if(This->dlg_type == ITEMDLG_TYPE_SAVE)
+                {
+                    if(newext && !*PathFindExtensionW(canon_filename)
+                            && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
                         lstrcatW(canon_filename, newext);
+                }
+                else
+                {
+                    if(newext && !*PathFindExtensionW(canon_filename)
+                            && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
+                    {
+                        int orig_len = lstrlenW(canon_filename);
+
+                        lstrcatW(canon_filename, newext);
+                        if(!is_existing_file(canon_filename))
+                            canon_filename[orig_len] = 0;
+                    }
+                    if((This->options & FOS_FILEMUSTEXIST) && !is_existing_file(canon_filename))
+                    {
+                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
+                        open_action = 0;
+                    }
+                }
+
+                if (open_action == ONOPEN_OPEN && file_count > 1)
+                {
+                    size_t parent_len = ofn_parent_dir_len(canon_filename);
+
+                    if (i == 0)
+                    {
+                        first_parent_len = parent_len;
+                        memcpy(first_parent, canon_filename, parent_len * sizeof(WCHAR));
+                        first_parent[parent_len] = 0;
+                    }
+                    else if (parent_len != first_parent_len || wcsncmp(canon_filename, first_parent, parent_len))
+                    {
+                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
+                        open_action = 0;
+                    }
                 }
             }
             else
             {
-                if( !(This->options & FOS_NOVALIDATE) && (This->options & FOS_FILEMUSTEXIST) &&
-                    !PathFileExistsW(canon_filename))
-                {
-                    if(newext)
-                    {
-                        lstrcatW(canon_filename, newext);
+                if(This->current_filter)
+                    newext = get_first_ext_from_spec(extbuf, This->current_filter);
 
-                        if(!PathFileExistsW(canon_filename))
+                if(!newext && This->default_ext)
+                {
+                    extbuf[0] = '.';
+                    lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
+                    newext = extbuf;
+                }
+
+                if(This->dlg_type == ITEMDLG_TYPE_SAVE)
+                {
+                    if(newext && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
+                    {
+                        WCHAR *ext = PathFindExtensionW(canon_filename);
+                        if(lstrcmpiW(ext, newext))
+                            lstrcatW(canon_filename, newext);
+                    }
+                }
+                else
+                {
+                    if( !(This->options & FOS_NOVALIDATE) && (This->options & FOS_FILEMUSTEXIST) &&
+                        !PathFileExistsW(canon_filename))
+                    {
+                        if(newext && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
+                        {
+                            lstrcatW(canon_filename, newext);
+
+                            if(!PathFileExistsW(canon_filename))
+                            {
+                                FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
+                                open_action = ONOPEN_BROWSE;
+                            }
+                        }
+                        else
                         {
                             FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
                             open_action = ONOPEN_BROWSE;
                         }
-                    }
-                    else
-                    {
-                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
-                        open_action = ONOPEN_BROWSE;
                     }
                 }
             }
@@ -702,6 +836,8 @@ static HRESULT on_default_action(FileDialogImpl *This)
             filter = fn_iter;
         }
 
+        /* Not only for ONOPEN_OPEN: the folder chosen in a FOS_PICKFOLDERS dialog
+         * comes back as ONOPEN_BROWSE and is the result of the dialog. */
         pidla[i] = SHSimpleIDListFromPath(canon_filename);
 
         if(psf_parent && !(open_action == ONOPEN_BROWSE))
@@ -721,11 +857,14 @@ static HRESULT on_default_action(FileDialogImpl *This)
         break;
 
     case ONOPEN_BROWSE:
-        hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
-        if(FAILED(hr))
-            ERR("Failed to browse to directory: %08lx\n", hr);
+        if (psf_parent)
+        {
+            hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
+            if(FAILED(hr))
+                ERR("Failed to browse to directory: %08lx\n", hr);
 
-        IShellFolder_Release(psf_parent);
+            IShellFolder_Release(psf_parent);
+        }
         break;
 
     case ONOPEN_OPEN:
@@ -1741,7 +1880,7 @@ static void update_layout(FileDialogImpl *This)
     RECT dialog_rc;
     RECT cancel_rc, dropdown_rc, open_rc;
     RECT filetype_rc, filename_rc, filenamelabel_rc;
-    RECT toolbar_rc, ebrowser_rc, customctrls_rc;
+    RECT toolbar_rc, ebrowser_rc, customctrls_rc, commands_rc, address_rc;
     static const UINT vspacing = 4, hspacing = 4;
     static const UINT min_width = 320, min_height = 200;
     BOOL show_dropdown;
@@ -1868,11 +2007,32 @@ static void update_layout(FileDialogImpl *This)
         filename_rc.bottom = filename_rc.top + filename_height;
     }
 
-    hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR);
-    if(hwnd)
+    /* Top row: navigation buttons, address box, command buttons. */
+    SetRectEmpty(&toolbar_rc);
+    SetRectEmpty(&commands_rc);
+    SetRectEmpty(&address_rc);
+    if((hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR)))
     {
         GetWindowRect(hwnd, &toolbar_rc);
-        MapWindowPoints(NULL, This->dlg_hwnd, (POINT*)&toolbar_rc, 2);
+        OffsetRect(&toolbar_rc, dialog_rc.left + hspacing - toolbar_rc.left, dialog_rc.top + vspacing - toolbar_rc.top);
+    }
+    if((hwnd = GetDlgItem(This->dlg_hwnd, IDC_CMD_TOOLBAR)))
+    {
+        GetWindowRect(hwnd, &commands_rc);
+        OffsetRect(&commands_rc, dialog_rc.right - hspacing - commands_rc.right, dialog_rc.top + vspacing - commands_rc.top);
+    }
+    if((hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAVADDRESS)))
+    {
+        int address_height = filename_rc.bottom - filename_rc.top;
+        LONG top_row = toolbar_rc.bottom ? toolbar_rc.top : dialog_rc.top + (LONG)vspacing;
+        LONG top_row_h = toolbar_rc.bottom ? toolbar_rc.bottom - toolbar_rc.top : commands_rc.bottom - commands_rc.top;
+        LONG max_right = (commands_rc.right > commands_rc.left ? commands_rc.left : dialog_rc.right) - (LONG)hspacing;
+        LONG min_top = dialog_rc.top + (LONG)vspacing;
+
+        address_rc.left = (toolbar_rc.right > toolbar_rc.left ? toolbar_rc.right : dialog_rc.left) + (LONG)hspacing;
+        address_rc.right = max(address_rc.left, max_right);
+        address_rc.top = max(min_top, top_row + (top_row_h - address_height) / 2);
+        address_rc.bottom = address_rc.top + address_height;
     }
 
     /* The custom controls */
@@ -1884,7 +2044,7 @@ static void update_layout(FileDialogImpl *This)
 
     /* The ExplorerBrowser control. */
     ebrowser_rc.left = dialog_rc.left + hspacing;
-    ebrowser_rc.top = toolbar_rc.bottom + vspacing;
+    ebrowser_rc.top = max(toolbar_rc.bottom, max(commands_rc.bottom, address_rc.bottom)) + vspacing;
     ebrowser_rc.right = dialog_rc.right - hspacing;
     ebrowser_rc.bottom = customctrls_rc.top - vspacing;
 
@@ -1893,7 +2053,18 @@ static void update_layout(FileDialogImpl *This)
      */
 
     /* FIXME: The Save Dialog uses a slightly different layout. */
-    hdwp = BeginDeferWindowPos(7);
+    hdwp = BeginDeferWindowPos(11);
+
+    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR)))
+        hdwp = DeferWindowPos(hdwp, hwnd, NULL, toolbar_rc.left, toolbar_rc.top, 0, 0,
+                              SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_CMD_TOOLBAR)))
+        hdwp = DeferWindowPos(hdwp, hwnd, NULL, commands_rc.left, commands_rc.top, 0, 0,
+                              SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAVADDRESS)))
+        hdwp = DeferWindowPos(hdwp, hwnd, NULL, address_rc.left, address_rc.top,
+                              address_rc.right - address_rc.left, address_rc.bottom - address_rc.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE);
 
     if(hdwp && This->peb)
         IExplorerBrowser_SetRect(This->peb, &hdwp, ebrowser_rc);
@@ -1947,7 +2118,7 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
     HRESULT hr;
 
     /* Create ExplorerBrowser instance */
-    OleInitialize(NULL);
+    This->ole_initialized = SUCCEEDED(OleInitialize(NULL));
 
     hr = CoCreateInstance(&CLSID_ExplorerBrowser, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IExplorerBrowser, (void**)&This->peb);
@@ -1959,7 +2130,12 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
 
     IExplorerBrowser_SetOptions(This->peb, EBO_SHOWFRAMES | EBO_NOBORDER);
 
-    hr = IExplorerBrowser_Initialize(This->peb, This->dlg_hwnd, &rc, NULL);
+    fos.ViewMode = COMDLG32_GetSavedViewMode(L"ItemDialogViewMode", FVM_DETAILS);
+    fos.fFlags = 0;
+    if(!(This->options & FOS_ALLOWMULTISELECT))
+        fos.fFlags |= FWF_SINGLESEL;
+
+    hr = IExplorerBrowser_Initialize(This->peb, This->dlg_hwnd, &rc, &fos);
     if(FAILED(hr))
     {
         ERR("Failed to initialize the ExplorerBrowser control.\n");
@@ -1970,13 +2146,6 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
     hr = IExplorerBrowser_Advise(This->peb, &This->IExplorerBrowserEvents_iface, &This->ebevents_cookie);
     if(FAILED(hr))
         ERR("Advise (ExplorerBrowser) failed.\n");
-
-    /* Get previous options? */
-    fos.ViewMode = fos.fFlags = 0;
-    if(!(This->options & FOS_ALLOWMULTISELECT))
-        fos.fFlags |= FWF_SINGLESEL;
-
-    IExplorerBrowser_SetFolderSettings(This->peb, &fos);
 
     hr = IExplorerBrowser_QueryInterface(This->peb, &IID_IObjectWithSite, (void**)&client);
     if (hr == S_OK)
@@ -1994,6 +2163,462 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
     return S_OK;
 }
 
+/* suggest names from the current folder while the file name is typed */
+static void init_filename_autocomplete(FileDialogImpl *This)
+{
+    PIDLIST_ABSOLUTE pidl = NULL;
+
+    if (This->psi_folder)
+        SHGetIDListFromObject((IUnknown *)This->psi_folder, &pidl);
+    COMDLG32_FileNameAutoComplete(GetDlgItem(This->dlg_hwnd, IDC_FILENAME), pidl,
+            !!(This->options & FOS_PICKFOLDERS));
+    ILFree(pidl);
+}
+
+/* The size the user last gave the item dialog, kept in 96 DPI pixels; like
+ * Windows the dialog opens that big next time, centered where it was placed. */
+static void restore_dialog_size(HWND hwnd, UINT dpi_x, UINT dpi_y)
+{
+    MONITORINFO info = { sizeof(info) };
+    DWORD size[2], len = sizeof(size);
+    UINT win_dpi = GetDpiForWindow(hwnd);
+    int cx, cy, x, y;
+    RECT rc;
+
+    if (win_dpi) dpi_x = dpi_y = win_dpi;
+    if (!dpi_x) dpi_x = USER_DEFAULT_SCREEN_DPI;
+    if (!dpi_y) dpi_y = USER_DEFAULT_SCREEN_DPI;
+
+    if (RegGetValueW(HKEY_CURRENT_USER, filedlg_settings_key, L"ItemDialogSize", RRF_RT_REG_BINARY,
+            NULL, size, &len) || len != sizeof(size))
+        return;
+    if (!size[0] || !size[1] || size[0] > MAX_SAVED_DIALOG_DIM || size[1] > MAX_SAVED_DIALOG_DIM)
+        return;
+    if (!GetWindowRect(hwnd, &rc)
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info))
+        return;
+
+    cx = max(rc.right - rc.left, min(MulDiv((int)size[0], dpi_x, USER_DEFAULT_SCREEN_DPI),
+                                     info.rcWork.right - info.rcWork.left));
+    cy = max(rc.bottom - rc.top, min(MulDiv((int)size[1], dpi_y, USER_DEFAULT_SCREEN_DPI),
+                                     info.rcWork.bottom - info.rcWork.top));
+    x = max(info.rcWork.left, min((int)(rc.left + rc.right - cx) / 2, (int)info.rcWork.right - cx));
+    y = max(info.rcWork.top, min((int)(rc.top + rc.bottom - cy) / 2, (int)info.rcWork.bottom - cy));
+    SetWindowPos(hwnd, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void save_dialog_size(HWND hwnd, UINT dpi_x, UINT dpi_y)
+{
+    UINT win_dpi = GetDpiForWindow(hwnd);
+    DWORD size[2];
+    int cx, cy;
+    RECT rc;
+
+    if (win_dpi) dpi_x = dpi_y = win_dpi;
+    if (!dpi_x) dpi_x = USER_DEFAULT_SCREEN_DPI;
+    if (!dpi_y) dpi_y = USER_DEFAULT_SCREEN_DPI;
+    if (IsZoomed(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rc)) return;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+
+    cx = MulDiv(rc.right - rc.left, USER_DEFAULT_SCREEN_DPI, dpi_x);
+    cy = MulDiv(rc.bottom - rc.top, USER_DEFAULT_SCREEN_DPI, dpi_y);
+    if (cx <= 0 || cy <= 0 || (DWORD)cx > MAX_SAVED_DIALOG_DIM || (DWORD)cy > MAX_SAVED_DIALOG_DIM) return;
+
+    size[0] = (DWORD)cx;
+    size[1] = (DWORD)cy;
+    RegSetKeyValueW(HKEY_CURRENT_USER, filedlg_settings_key, L"ItemDialogSize", REG_BINARY, size, sizeof(size));
+}
+
+/* The folder view mode the user last picked, kept apart for the item dialog
+ * ("ItemDialogViewMode") and the Explorer-style dialog ("ClassicViewMode"). */
+static BOOL is_remembered_view_mode(DWORD mode)
+{
+    return mode == FVM_ICON || mode == FVM_SMALLICON || mode == FVM_LIST || mode == FVM_DETAILS;
+}
+
+UINT COMDLG32_GetSavedViewMode(const WCHAR *value_name, UINT default_mode)
+{
+    DWORD mode, size = sizeof(mode);
+    LSTATUS status;
+
+    status = RegGetValueW(HKEY_CURRENT_USER, filedlg_settings_key, value_name, RRF_RT_REG_DWORD,
+            NULL, &mode, &size);
+    if (!status && size == sizeof(mode) && is_remembered_view_mode(mode))
+        return mode;
+    return default_mode;
+}
+
+/* Only store a mode the user switched to while the dialog was open, so a
+ * dialog left alone never overwrites what another dialog saved meanwhile. */
+void COMDLG32_SaveViewMode(const WCHAR *value_name, UINT mode, UINT initial_mode)
+{
+    DWORD value = mode;
+
+    if (!is_remembered_view_mode(mode) || !initial_mode || mode == initial_mode)
+        return;
+    RegSetKeyValueW(HKEY_CURRENT_USER, filedlg_settings_key, value_name, REG_DWORD, &value, sizeof(value));
+}
+
+/* size a toolbar to its buttons */
+static void fit_toolbar(HWND toolbar)
+{
+    int count = SendMessageW(toolbar, TB_BUTTONCOUNT, 0, 0);
+    RECT rc;
+
+    if (count && SendMessageW(toolbar, TB_GETITEMRECT, count - 1, (LPARAM)&rc))
+        SetWindowPos(toolbar, NULL, 0, 0, rc.right, rc.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/*
+ * An address box showing the current folder, which also takes a path to
+ * go to, and a toolbar with New folder and a view menu, like the command
+ * bar of the Windows dialog.
+ */
+static void init_address_and_commands(HWND hwnd, int button_size)
+{
+    TBADDBITMAP tbab;
+    TBBUTTON button[2];
+    HWND toolbar, address;
+
+    address = CreateWindowExW(WS_EX_CLIENTEDGE, WC_EDITW, NULL, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                              0, 0, 0, 0, hwnd, (HMENU)IDC_NAVADDRESS, COMDLG32_hInstance, NULL);
+    if (address)
+    {
+        SendMessageW(address, WM_SETFONT, SendMessageW(hwnd, WM_GETFONT, 0, 0), FALSE);
+        SendMessageW(address, EM_LIMITTEXT, MAX_PATH + 32, 0);
+    }
+
+    toolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, TBSTYLE_FLAT | TBSTYLE_TOOLTIPS | WS_CHILD | WS_VISIBLE
+                              | CCS_NORESIZE | CCS_NOPARENTALIGN | CCS_NODIVIDER,
+                              0, 0, 0, 0, hwnd, (HMENU)IDC_CMD_TOOLBAR, NULL, NULL);
+    if (!toolbar) return;
+
+    SendMessageW(toolbar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    SendMessageW(toolbar, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS);
+
+    /* give the command toolbar its own image list so its lifetime is independent of IDC_NAV_TOOLBAR */
+    tbab.hInst = HINST_COMMCTRL;
+    tbab.nID = IDB_VIEW_LARGE_COLOR;
+    SendMessageW(toolbar, TB_ADDBITMAP, 0, (LPARAM)&tbab);
+
+    memset(button, 0, sizeof(button));
+    button[0].iBitmap = VIEW_NEWFOLDER;
+    button[0].idCommand = IDC_NEWFOLDER;
+    button[0].fsState = TBSTATE_ENABLED;
+    button[0].fsStyle = BTNS_BUTTON;
+    button[1].iBitmap = VIEW_LARGEICONS;
+    button[1].idCommand = IDC_VIEWMENU;
+    button[1].fsState = TBSTATE_ENABLED;
+    button[1].fsStyle = BTNS_WHOLEDROPDOWN;
+    SendMessageW(toolbar, TB_ADDBUTTONSW, ARRAY_SIZE(button), (LPARAM)button);
+    SendMessageW(toolbar, TB_SETBUTTONSIZE, 0, MAKELPARAM(button_size, button_size));
+    SendMessageW(toolbar, TB_AUTOSIZE, 0, 0);
+    fit_toolbar(toolbar);
+}
+
+static HRESULT get_folder_address_name(IShellItem *folder, WCHAR **name, BOOL *is_fs)
+{
+    /* Try SIGDN_FILESYSPATH first: Wine's Desktop folder only returns the full
+     * path when SHGDN_FORPARSING is requested without SHGDN_FORADDRESSBAR. */
+    if (SUCCEEDED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, name)))
+    {
+        if (is_fs) *is_fs = TRUE;
+        return S_OK;
+    }
+    if (is_fs) *is_fs = FALSE;
+    return IShellItem_GetDisplayName(folder, SIGDN_DESKTOPABSOLUTEEDITING, name);
+}
+
+static void focus_shell_view(FileDialogImpl *This)
+{
+    IShellView *view;
+
+    if (!This->peb) return;
+    if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&view)))
+    {
+        HWND view_hwnd;
+
+        if (SUCCEEDED(IShellView_GetWindow(view, &view_hwnd))) SetFocus(view_hwnd);
+        IShellView_Release(view);
+    }
+}
+
+static void update_address(FileDialogImpl *This)
+{
+    HWND cmd_toolbar;
+    WCHAR *name;
+    BOOL is_fs = FALSE;
+
+    if (!This->dlg_hwnd || !This->psi_folder) return;
+    if (SUCCEEDED(get_folder_address_name(This->psi_folder, &name, &is_fs)))
+    {
+        SetDlgItemTextW(This->dlg_hwnd, IDC_NAVADDRESS, name);
+        CoTaskMemFree(name);
+    }
+    if ((cmd_toolbar = GetDlgItem(This->dlg_hwnd, IDC_CMD_TOOLBAR)))
+        SendMessageW(cmd_toolbar, TB_ENABLEBUTTON, IDC_NEWFOLDER, MAKELONG(is_fs, 0));
+}
+
+/* collapse repeated interior backslashes while preserving a leading UNC "\\" */
+static void collapse_backslashes(WCHAR *s)
+{
+    WCHAR *src = s, *dst = s;
+
+    if (src[0] == '\\' && src[1] == '\\')
+    {
+        *dst++ = *src++;
+        *dst++ = *src++;
+        while (*src == '\\') src++;
+    }
+    while (*src)
+    {
+        *dst++ = *src;
+        if (*src == '\\')
+            while (src[1] == '\\') src++;
+        src++;
+    }
+    *dst = 0;
+}
+
+/* Enter in the address box: go to the folder typed there */
+static void on_address_enter(FileDialogImpl *This)
+{
+    HWND addr = GetDlgItem(This->dlg_hwnd, IDC_NAVADDRESS);
+    WCHAR *text, *current, path[MAX_PATH], *s, *end;
+    ITEMIDLIST *pidl = NULL;
+    SFGAOF attributes = SFGAO_FOLDER;
+    int text_len, len;
+    BOOL is_rel;
+
+    if (!addr || (text_len = GetWindowTextLengthW(addr)) <= 0)
+    {
+        update_address(This);
+        return;
+    }
+    if (!(text = malloc((text_len + 1) * sizeof(WCHAR)))) return;
+    GetWindowTextW(addr, text, text_len + 1);
+
+    /* trim whitespace and matching outer quotes (common when pasting paths) */
+    s = text;
+    while (*s == ' ' || *s == '\t') s++;
+    end = s + lstrlenW(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+    len = end - s;
+    if (len >= 2 && s[0] == '"' && s[len - 1] == '"')
+    {
+        s[len - 1] = 0;
+        s++;
+        while (*s == ' ' || *s == '\t') s++;
+        end = s + lstrlenW(s);
+        while (end > s && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        len = end - s;
+    }
+    if (!*s)
+    {
+        free(text);
+        update_address(This);
+        return;
+    }
+    if (len >= MAX_PATH)
+    {
+        free(text);
+        MessageBeep(MB_ICONWARNING);
+        update_address(This);
+        return;
+    }
+
+    /* unchanged display name (including virtual folders like My Computer): just focus the view */
+    if (This->psi_folder && SUCCEEDED(get_folder_address_name(This->psi_folder, &current, NULL)))
+    {
+        BOOL same = !lstrcmpiW(s, current);
+        CoTaskMemFree(current);
+        if (same)
+        {
+            free(text);
+            focus_shell_view(This);
+            return;
+        }
+    }
+
+    /* Unix paths (/...) map to DOS paths via wine_get_dos_file_name because
+     * ISF_Desktop_fnParseDisplayName returns a relative pidl from UnixFolder;
+     * //server/share is treated as a forward-slash UNC path below */
+    if (s[0] == '/' && s[1] != '/')
+    {
+        int unix_len = WideCharToMultiByte(CP_UNIXCP, 0, s, -1, NULL, 0, NULL, NULL);
+        char *unix_path = unix_len > 0 ? malloc(unix_len) : NULL;
+
+        if (unix_path)
+        {
+            WCHAR *dos_path;
+
+            if (WideCharToMultiByte(CP_UNIXCP, 0, s, -1, unix_path, unix_len, NULL, NULL)
+                    && (dos_path = wine_get_dos_file_name(unix_path)))
+            {
+                attributes = SFGAO_FOLDER;
+                if (FAILED(SHParseDisplayName(dos_path, NULL, &pidl, SFGAO_FOLDER, &attributes)))
+                {
+                    ILFree(pidl);
+                    pidl = NULL;
+                }
+                HeapFree(GetProcessHeap(), 0, dos_path);
+            }
+            free(unix_path);
+        }
+    }
+    else
+    {
+        if (wcsncmp(s, L"::", 2))
+        {
+            WCHAR *p;
+            for (p = s; *p; p++)
+                if (*p == '/') *p = '\\';
+            collapse_backslashes(s);
+        }
+
+        /* relative and drive-relative (\dir) paths resolve against the current
+         * folder when it is a filesystem folder (never falling back to Desktop);
+         * ::{GUID} and absolute paths go to SHParseDisplayName */
+        is_rel = wcsncmp(s, L"::", 2) && !wcschr(s, ':')
+                && (PathIsRelativeW(s) || (s[0] == '\\' && s[1] != '\\'));
+        if (is_rel && This->psi_folder
+                && SUCCEEDED(IShellItem_GetDisplayName(This->psi_folder, SIGDN_FILESYSPATH, &current)))
+        {
+            if (PathCombineW(path, current, s))
+            {
+                attributes = SFGAO_FOLDER;
+                if (FAILED(SHParseDisplayName(path, NULL, &pidl, SFGAO_FOLDER, &attributes))
+                        || !(attributes & SFGAO_FOLDER))
+                {
+                    ILFree(pidl);
+                    pidl = NULL;
+                }
+            }
+            CoTaskMemFree(current);
+        }
+        else
+        {
+            const WCHAR *target = s;
+
+            /* canonicalize absolute DOS paths so Wine's FS parser does not
+             * turn "." or ".." into literal PIDL segments */
+            if (wcsncmp(s, L"::", 2) && PathCanonicalizeW(path, s))
+                target = path;
+            attributes = SFGAO_FOLDER;
+            if (FAILED(SHParseDisplayName(target, NULL, &pidl, SFGAO_FOLDER, &attributes)))
+            {
+                ILFree(pidl);
+                pidl = NULL;
+            }
+        }
+    }
+
+    if (pidl && This->peb && (attributes & SFGAO_FOLDER)
+            && SUCCEEDED(IExplorerBrowser_BrowseToIDList(This->peb, pidl, SBSP_ABSOLUTE)))
+    {
+        /* like Explorer, continue in the file list */
+        focus_shell_view(This);
+    }
+    else
+    {
+        MessageBeep(MB_ICONWARNING);
+        update_address(This);
+    }
+    ILFree(pidl);
+    free(text);
+}
+
+static void on_new_folder(FileDialogImpl *This)
+{
+    CMINVOKECOMMANDINFO info;
+    IContextMenu *menu;
+    IShellView *view;
+    HWND view_hwnd;
+
+    if (!This->peb || FAILED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&view))) return;
+    if (SUCCEEDED(IShellView_GetItemObject(view, SVGIO_BACKGROUND, &IID_IContextMenu, (void **)&menu)))
+    {
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (SUCCEEDED(IShellView_GetWindow(view, &view_hwnd)))
+            info.hwnd = GetParent(view_hwnd);
+        info.lpVerb = CMDSTR_NEWFOLDERA;
+        IContextMenu_InvokeCommand(menu, &info);
+        IContextMenu_Release(menu);
+    }
+    IShellView_Release(view);
+}
+
+static void show_view_menu(FileDialogImpl *This, const NMTOOLBARW *nmtb)
+{
+    static const struct { UINT mode, string; } modes[] =
+    {
+        { FVM_ICON, IDS_LARGEICONS },
+        { FVM_SMALLICON, IDS_SMALLICONS },
+        { FVM_LIST, IDS_LISTVIEW },
+        { FVM_DETAILS, IDS_REPORTVIEW },
+    };
+    IFolderView *view;
+    UINT i, mode = 0, chosen;
+    WCHAR text[64];
+    HMENU menu;
+    POINT pt;
+
+    if (!This->peb || FAILED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view))) return;
+    IFolderView_GetCurrentViewMode(view, &mode);
+
+    if (!(menu = CreatePopupMenu()))
+    {
+        IFolderView_Release(view);
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(modes); i++)
+    {
+        LoadStringW(COMDLG32_hInstance, modes[i].string, text, ARRAY_SIZE(text));
+        AppendMenuW(menu, MF_STRING, modes[i].mode, text);
+    }
+    for (i = 0; i < ARRAY_SIZE(modes); i++)
+        if (modes[i].mode == mode) CheckMenuRadioItem(menu, 0, ARRAY_SIZE(modes) - 1, i, MF_BYPOSITION);
+
+    pt.x = nmtb->rcButton.left;
+    pt.y = nmtb->rcButton.bottom;
+    ClientToScreen(nmtb->hdr.hwndFrom, &pt);
+    chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, This->dlg_hwnd, NULL);
+    DestroyMenu(menu);
+
+    if (chosen && This->dlg_hwnd) IFolderView_SetCurrentViewMode(view, chosen);
+    IFolderView_Release(view);
+}
+
+static LRESULT on_wm_notify(FileDialogImpl *This, NMHDR *hdr)
+{
+    switch (hdr->code)
+    {
+    case TBN_DROPDOWN:
+        if (hdr->hwndFrom == GetDlgItem(This->dlg_hwnd, IDC_CMD_TOOLBAR)
+                && ((NMTOOLBARW *)hdr)->iItem == IDC_VIEWMENU)
+            show_view_menu(This, (NMTOOLBARW *)hdr);
+        break;
+    case TTN_GETDISPINFOW:
+    {
+        NMTTDISPINFOW *info = (NMTTDISPINFOW *)hdr;
+
+        if (hdr->idFrom == IDC_NEWFOLDER)
+        {
+            info->hinst = COMDLG32_hInstance;
+            info->lpszText = MAKEINTRESOURCEW(IDS_NEWFOLDER);
+        }
+        else if (hdr->idFrom == IDC_VIEWMENU)
+        {
+            info->hinst = COMDLG32_hInstance;
+            info->lpszText = MAKEINTRESOURCEW(IDS_VIEW_MENU);
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
 static void init_toolbar(FileDialogImpl *This, HWND hwnd)
 {
     HWND htoolbar;
@@ -2002,7 +2627,8 @@ static void init_toolbar(FileDialogImpl *This, HWND hwnd)
     int height;
     int navUpImgIndex;
 
-    htoolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, TBSTYLE_FLAT | WS_CHILD | WS_VISIBLE,
+    htoolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, TBSTYLE_FLAT | WS_CHILD | WS_VISIBLE
+                               | CCS_NORESIZE | CCS_NOPARENTALIGN | CCS_NODIVIDER,
                                0, 0, 0, 0,
                                hwnd, (HMENU)IDC_NAV_TOOLBAR, NULL, NULL);
 
@@ -2035,9 +2661,15 @@ static void init_toolbar(FileDialogImpl *This, HWND hwnd)
     button[2].iString = 0;
 
     SendMessageW(htoolbar, TB_ADDBUTTONSW, 3, (LPARAM)button);
-    height = MulDiv(24, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
+    {
+        UINT win_dpi = GetDpiForWindow(hwnd);
+        height = MulDiv(24, win_dpi ? win_dpi : This->dpi_y, USER_DEFAULT_SCREEN_DPI);
+    }
     SendMessageW(htoolbar, TB_SETBUTTONSIZE, 0, MAKELPARAM(height, height));
     SendMessageW(htoolbar, TB_AUTOSIZE, 0, 0);
+    fit_toolbar(htoolbar);
+
+    init_address_and_commands(hwnd, height);
 }
 
 static void update_control_text(FileDialogImpl *This)
@@ -2061,6 +2693,19 @@ static void update_control_text(FileDialogImpl *This)
     {
         SetWindowTextW(hitem, custom_okbutton);
         ctrl_resize(hitem, min_width, max_width, FALSE);
+        if (This->ofn_mode && This->hmenu_opendropdown)
+        {
+            HWND dropdown_hwnd = GetDlgItem(This->dlg_hwnd, psh1);
+            if (dropdown_hwnd && !(GetWindowLongPtrW(dropdown_hwnd, GWL_STYLE) & WS_VISIBLE))
+            {
+                RECT open_rc, dropdown_rc;
+                GetWindowRect(hitem, &open_rc);
+                GetWindowRect(dropdown_hwnd, &dropdown_rc);
+                SetWindowPos(hitem, NULL, 0, 0,
+                        (open_rc.right - open_rc.left) + (dropdown_rc.right - dropdown_rc.left),
+                        open_rc.bottom - open_rc.top, SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     if(This->custom_cancelbutton &&
@@ -2177,17 +2822,35 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
             (HANDLE)SetWindowLongPtrW(dropdown_hwnd, GWLP_WNDPROC, (LONG_PTR)dropdown_subclass_proc));
     }
 
+    This->initial_view_mode = 0;
     ctrl_container_reparent(This, This->dlg_hwnd);
     init_explorerbrowser(This);
+    init_filename_autocomplete(This);
     init_toolbar(This, hwnd);
+    update_address(This);
     update_control_text(This);
     update_layout(This);
+    restore_dialog_size(This->dlg_hwnd, This->dpi_x, This->dpi_y);
 
     if(This->filterspec_count)
         events_OnTypeChange(This);
 
     if ((hitem = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
         SetFocus(hitem);
+
+    /* Taken last, so a view mode set by the application while the dialog
+     * initializes counts as the initial one and is not remembered. */
+    if (This->peb)
+    {
+        IFolderView *view;
+
+        if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
+        {
+            if (FAILED(IFolderView_GetCurrentViewMode(view, &This->initial_view_mode)))
+                This->initial_view_mode = 0;
+            IFolderView_Release(view);
+        }
+    }
 
     return FALSE;
 }
@@ -2214,8 +2877,19 @@ static LRESULT on_wm_destroy(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
 
+    save_dialog_size(This->dlg_hwnd, This->dpi_x, This->dpi_y);
+
     if(This->peb)
     {
+        IFolderView *view;
+        UINT mode;
+
+        if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
+        {
+            if (SUCCEEDED(IFolderView_GetCurrentViewMode(view, &mode)))
+                COMDLG32_SaveViewMode(L"ItemDialogViewMode", mode, This->initial_view_mode);
+            IFolderView_Release(view);
+        }
         IExplorerBrowser_Destroy(This->peb);
         IExplorerBrowser_Release(This->peb);
         This->peb = NULL;
@@ -2227,12 +2901,24 @@ static LRESULT on_wm_destroy(FileDialogImpl *This)
     DeleteObject(This->hfont_opendropdown);
     This->hfont_opendropdown = NULL;
 
+    if (This->ofn_mode && This->ole_initialized)
+    {
+        OleUninitialize();
+        This->ole_initialized = FALSE;
+    }
+
     return TRUE;
 }
 
 static LRESULT on_idok(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+
+    if(GetFocus() == GetDlgItem(This->dlg_hwnd, IDC_NAVADDRESS))
+    {
+        on_address_enter(This);
+        return FALSE;
+    }
 
     if(SUCCEEDED(on_default_action(This)))
         EndDialog(This->dlg_hwnd, S_OK);
@@ -2243,6 +2929,13 @@ static LRESULT on_idok(FileDialogImpl *This)
 static LRESULT on_idcancel(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+
+    if (GetFocus() == GetDlgItem(This->dlg_hwnd, IDC_NAVADDRESS))
+    {
+        update_address(This);
+        focus_shell_view(This);
+        return FALSE;
+    }
 
     EndDialog(This->dlg_hwnd, HRESULT_FROM_WIN32(ERROR_CANCELLED));
 
@@ -2265,14 +2958,14 @@ static LRESULT on_command_opendropdown(FileDialogImpl *This, WPARAM wparam, LPAR
 static LRESULT on_browse_back(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
-    IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEBACK);
+    if (This->peb) IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEBACK);
     return FALSE;
 }
 
 static LRESULT on_browse_forward(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
-    IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEFORWARD);
+    if (This->peb) IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEFORWARD);
     return FALSE;
 }
 
@@ -2297,20 +2990,30 @@ static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM l
         {
             set_file_name(This, L"");
         }
-        else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE)
+        else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE
+                && (!This->ofn_mode || (*filename && This->default_ext)))
         {
             WCHAR buf[MAX_PATH], extbuf[MAX_PATH], *ext;
+            BOOL suppress_defext = FALSE;
 
-            ext = get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
-            if(ext)
+            ext = This->ofn_mode
+                    ? ofn_get_first_ext_from_spec(extbuf, ARRAY_SIZE(extbuf),
+                            This->filterspecs[This->filetypeindex].pszSpec, &suppress_defext)
+                    : get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
+            if(ext && lstrlenW(filename) < ARRAY_SIZE(buf))
             {
                 lstrcpyW(buf, filename);
 
                 if(PathMatchSpecW(buf, This->filterspecs[prev_index].pszSpec))
                     PathRemoveExtensionW(buf);
+                else if(This->ofn_mode && *PathFindExtensionW(buf))
+                    ext = NULL;
 
-                lstrcatW(buf, ext);
-                set_file_name(This, buf);
+                if(ext && lstrlenW(buf) + lstrlenW(ext) < ARRAY_SIZE(buf))
+                {
+                    lstrcatW(buf, ext);
+                    set_file_name(This, buf);
+                }
             }
         }
 
@@ -2328,7 +3031,7 @@ static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM l
 static LRESULT on_browse_up(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
-    IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_PARENT);
+    if (This->peb) IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_PARENT);
     return FALSE;
 }
 
@@ -2343,6 +3046,8 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
     case IDC_NAVFORWARD:      return on_browse_forward(This);
     case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
     case IDC_NAVUP:           return on_browse_up(This);
+    case IDC_NAVADDRESS:      return FALSE;
+    case IDC_NEWFOLDER:       on_new_folder(This); return FALSE;
     default:                  TRACE("Unknown command.\n");
     }
     return FALSE;
@@ -2356,6 +3061,7 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
     {
     case WM_INITDIALOG:       return on_wm_initdialog(hwnd, lparam);
     case WM_COMMAND:          return on_wm_command(This, wparam, lparam);
+    case WM_NOTIFY:           return on_wm_notify(This, (NMHDR *)lparam);
     case WM_SIZE:             return on_wm_size(This);
     case WM_GETMINMAXINFO:    return on_wm_getminmaxinfo(This, lparam);
     case WM_DESTROY:          return on_wm_destroy(This);
@@ -2510,7 +3216,17 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
         LocalFree(This->custom_filenamelabel);
         LocalFree(This->current_filter);
 
-        DestroyMenu(This->hmenu_opendropdown);
+        if(This->hmenu_opendropdown)
+        {
+            cctrl_item *item_cur1, *item_cur2;
+
+            LIST_FOR_EACH_ENTRY_SAFE(item_cur1, item_cur2, &This->cctrl_opendropdown.sub_items, cctrl_item, entry)
+            {
+                list_remove(&item_cur1->entry);
+                item_free(item_cur1);
+            }
+            DestroyMenu(This->hmenu_opendropdown);
+        }
         DeleteObject(This->hfont_opendropdown);
 
         free(This);
@@ -2545,7 +3261,8 @@ static HRESULT WINAPI IFileDialog2_fnSetFileTypes(IFileDialog2 *iface, UINT cFil
     if(!cFileTypes)
         return S_OK;
 
-    This->filterspecs = malloc(sizeof(COMDLG_FILTERSPEC)*cFileTypes);
+    if(!(This->filterspecs = malloc(sizeof(COMDLG_FILTERSPEC)*cFileTypes)))
+        return E_OUTOFMEMORY;
     for(i = 0; i < cFileTypes; i++)
     {
         This->filterspecs[i].pszName = StrDupW(rgFilterSpec[i].pszName);
@@ -3536,6 +4253,9 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
         This->psi_folder = NULL;
     }
 
+    update_address(This);
+    if (This->dlg_hwnd)
+        COMDLG32_FileNameAutoCompleteFolder(GetDlgItem(This->dlg_hwnd, IDC_FILENAME), pidlFolder);
     events_OnFolderChange(This);
 
     return S_OK;
@@ -4830,4 +5550,14 @@ HRESULT FileOpenDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv)
 HRESULT FileSaveDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv)
 {
     return FileDialog_constructor(pUnkOuter, riid, ppv, ITEMDLG_TYPE_SAVE);
+}
+
+HRESULT COMDLG32_CreateOFNItemDialog(BOOL save, IFileDialog **dialog)
+{
+    HRESULT hr = FileDialog_constructor(NULL, &IID_IFileDialog, (void **)dialog,
+            save ? ITEMDLG_TYPE_SAVE : ITEMDLG_TYPE_OPEN);
+
+    if (SUCCEEDED(hr))
+        impl_from_IFileDialog2((IFileDialog2 *)*dialog)->ofn_mode = TRUE;
+    return hr;
 }

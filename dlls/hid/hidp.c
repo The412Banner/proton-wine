@@ -707,8 +707,8 @@ static NTSTATUS get_button_caps( const struct hid_value_caps *caps, void *user )
     dst->IsRange = (caps->flags & HID_VALUE_CAPS_IS_RANGE) ? 1 : 0;
     if (!dst->IsRange)
     {
-        dst->NotRange.Usage = caps->usage_min;
-        dst->NotRange.DataIndex = caps->data_index_min;
+        dst->NotRange.Usage = dst->NotRange.Reserved1 = caps->usage_min;
+        dst->NotRange.DataIndex = dst->NotRange.Reserved4 = caps->data_index_min;
     }
     else
     {
@@ -719,7 +719,7 @@ static NTSTATUS get_button_caps( const struct hid_value_caps *caps, void *user )
     }
     dst->IsStringRange = (caps->flags & HID_VALUE_CAPS_IS_STRING_RANGE) ? 1 : 0;
     if (!dst->IsStringRange)
-        dst->NotRange.StringIndex = caps->string_min;
+        dst->NotRange.StringIndex = dst->NotRange.Reserved2 = caps->string_min;
     else
     {
         dst->Range.StringMin = caps->string_min;
@@ -727,7 +727,7 @@ static NTSTATUS get_button_caps( const struct hid_value_caps *caps, void *user )
     }
     dst->IsDesignatorRange = (caps->flags & HID_VALUE_CAPS_IS_DESIGNATOR_RANGE) ? 1 : 0;
     if (!dst->IsDesignatorRange)
-        dst->NotRange.DesignatorIndex = caps->designator_min;
+        dst->NotRange.DesignatorIndex = dst->NotRange.Reserved3 = caps->designator_min;
     else
     {
         dst->Range.DesignatorMin = caps->designator_min;
@@ -773,8 +773,8 @@ static NTSTATUS get_value_caps( const struct hid_value_caps *caps, void *user )
     if (!dst->IsRange)
     {
         dst->ReportCount = caps->report_count;
-        dst->NotRange.Usage = caps->usage_min;
-        dst->NotRange.DataIndex = caps->data_index_min;
+        dst->NotRange.Usage = dst->NotRange.Reserved1 = caps->usage_min;
+        dst->NotRange.DataIndex = dst->NotRange.Reserved4 = caps->data_index_min;
     }
     else
     {
@@ -786,7 +786,7 @@ static NTSTATUS get_value_caps( const struct hid_value_caps *caps, void *user )
     }
     dst->IsStringRange = (caps->flags & HID_VALUE_CAPS_IS_STRING_RANGE) ? 1 : 0;
     if (!dst->IsStringRange)
-        dst->NotRange.StringIndex = caps->string_min;
+        dst->NotRange.StringIndex = dst->NotRange.Reserved2 = caps->string_min;
     else
     {
         dst->Range.StringMin = caps->string_min;
@@ -794,7 +794,7 @@ static NTSTATUS get_value_caps( const struct hid_value_caps *caps, void *user )
     }
     dst->IsDesignatorRange = (caps->flags & HID_VALUE_CAPS_IS_DESIGNATOR_RANGE) ? 1 : 0;
     if (!dst->IsDesignatorRange)
-        dst->NotRange.DesignatorIndex = caps->designator_min;
+        dst->NotRange.DesignatorIndex = dst->NotRange.Reserved3 = caps->designator_min;
     else
     {
         dst->Range.DesignatorMin = caps->designator_min;

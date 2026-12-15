@@ -399,6 +399,7 @@ static HRESULT WINAPI IShellBrowserImpl_BrowseObject(IShellBrowser *iface,
     fodInfos->ShellInfos.pidlAbsCurrent = pidlTmp;
 
     COMDLG32_UpdateCurrentDir(fodInfos);
+    COMDLG32_FileNameAutoCompleteFolder(fodInfos->DlgInfos.hwndFileName, pidlTmp);
 
     GetWindowRect(GetDlgItem(This->hwndOwner, IDC_SHELLSTATIC), &rectView);
     MapWindowPoints(0, This->hwndOwner, (LPPOINT)&rectView, 2);
@@ -568,8 +569,13 @@ static HRESULT WINAPI IShellBrowserImpl_SendControlMsg(IShellBrowser *iface,
     switch (id)
     {
       case FCW_TOOLBAR:
-        lres = SendDlgItemMessageA( This->hwndOwner, IDC_TOOLBAR, uMsg, wParam, lParam);
+      {
+        FileOpenDlgInfos *info = get_filedlg_infoptr(This->hwndOwner);
+
+        /* not SendDlgItemMessage(): IDC_TOOLBAR has the same control id as IDOK */
+        lres = info ? SendMessageA(info->DlgInfos.hwndTB, uMsg, wParam, lParam) : 0;
 	break;
+      }
       default:
         FIXME("ctrl id: %x\n", id);
         return E_NOTIMPL;

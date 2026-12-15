@@ -2002,8 +2002,14 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
 #ifndef _WIN64
         cleanup_wow64_strings();
 #endif
-        /* fallthrough */
+        free( NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_FORMATS_PTR] );
+        return TRUE;
+
     case DLL_THREAD_DETACH:
+        /* Release a context the exiting thread left current, as Windows does;
+         * it would otherwise stay bound to the dead thread and could not be
+         * made current anywhere else. */
+        if (wglGetCurrentContext()) wglMakeCurrent( NULL, NULL );
         free( NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_FORMATS_PTR] );
         return TRUE;
     }

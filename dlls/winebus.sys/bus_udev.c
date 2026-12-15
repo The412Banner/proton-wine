@@ -34,6 +34,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <poll.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #ifdef HAVE_LIBUDEV_H
 # include <libudev.h>
@@ -115,7 +116,39 @@ static inline struct base_device *impl_from_unix_device(struct unix_device *ifac
 struct hidraw_device
 {
     struct base_device base;
+    /* Last controller state report, repeated while Bluetooth delivery stalls. */
+    BOOL steady_reports;
+    BYTE last_report[128];
+    int last_report_size;
+    UINT64 last_report_time;   /* last report, real or repeated */
+    UINT64 last_real_report_time;
 };
+
+/* A wired DualShock 4 reports every 4 ms. Over Bluetooth the reports arrive in
+ * bursts with gaps of 30-50 ms, and libScePad releases held buttons in such
+ * gaps (God of War, #1003). Repeat the last state once a report is this late. */
+#define STEADY_REPORT_INTERVAL_MS 6
+/* Stop repeating once the controller has been silent this long, so a held
+ * button is released if the link drops before the device is removed. The
+ * longest gap seen on a live Bluetooth controller was about 50 ms. */
+#define STEADY_REPORT_MAX_SILENCE_MS 200
+
+static UINT64 monotonic_time_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (UINT64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Enabled by default; PROTON_SONY_BT_STEADY_REPORTS=0 passes Bluetooth reports
+ * through only as they arrive. */
+static BOOL steady_bluetooth_sony_reports(void)
+{
+    const char *env = getenv("PROTON_SONY_BT_STEADY_REPORTS");
+
+    return !env || strcmp(env, "0");
+}
 
 static inline struct hidraw_device *hidraw_impl_from_unix_device(struct unix_device *iface)
 {
@@ -350,11 +383,62 @@ static void hidraw_device_read_report(struct unix_device *iface)
 
     int size = read(impl->base.device_fd, report_buffer, sizeof(report_buffer));
     if (size == -1)
-        TRACE("Read failed. Likely an unplugged device %d %s\n", errno, strerror(errno));
+    {
+        int err = errno;
+
+        TRACE("Read failed. Likely an unplugged device %d %s\n", err, strerror(err));
+        if (err == EIO || err == ENODEV || err == ENXIO || err == ESHUTDOWN)
+        {
+            stop_polling_device(iface);
+            bus_event_queue_device_removed(&event_queue, iface);
+        }
+    }
     else if (size == 0)
         TRACE("Failed to read report\n");
     else
+    {
+        /* Controller state is in the basic report 0x01, the extended
+         * DualShock 4 report 0x11 and the extended DualSense report 0x31.
+         * DualSense 0x31 payload type 2 and the other DualShock 4 report
+         * IDs carry audio. */
+        if (impl->steady_reports && size <= sizeof(impl->last_report) &&
+                (buff[0] == 0x01 || buff[0] == 0x11 ||
+                (buff[0] == 0x31 && size > 1 && (buff[1] & 0x0f) != 0x02)))
+        {
+            memcpy(impl->last_report, buff, size);
+            impl->last_report_size = size;
+            impl->last_report_time = impl->last_real_report_time = monotonic_time_ms();
+        }
         bus_event_queue_input_report(&event_queue, iface, buff, size);
+    }
+}
+
+/* Repeat the last state of Bluetooth controllers whose reports are late, and
+ * return the poll timeout until the next repeat is due (-1 for none). */
+static int hidraw_repeat_late_reports(void)
+{
+    UINT64 now = monotonic_time_ms(), due;
+    struct hidraw_device *impl;
+    int i, timeout = -1;
+
+    for (i = 2; i < poll_count; ++i)
+    {
+        if (poll_devs[i]->read_report != hidraw_device_read_report) continue;
+        impl = CONTAINING_RECORD(poll_devs[i], struct hidraw_device, base);
+        if (!impl->steady_reports || !impl->last_report_size) continue;
+        if (now - impl->last_real_report_time >= STEADY_REPORT_MAX_SILENCE_MS) continue;
+
+        if (now - impl->last_report_time >= STEADY_REPORT_INTERVAL_MS)
+        {
+            impl->last_report_time = now;
+            bus_event_queue_input_report(&event_queue, &impl->base.unix_device,
+                    impl->last_report, impl->last_report_size);
+        }
+        due = impl->last_report_time + STEADY_REPORT_INTERVAL_MS - now;
+        if (timeout < 0 || due < timeout) timeout = due;
+    }
+
+    return timeout;
 }
 #endif
 
@@ -1496,6 +1580,105 @@ static void get_device_subsystem_info(struct udev_device *dev, const char *subsy
     }
 }
 
+static BOOL enable_sony_hidraw_xinput(void)
+{
+    const char *env = getenv("PROTON_SONY_HIDRAW_XINPUT");
+
+    return env && env[0] == '1' && !env[1];
+}
+
+static BOOL spoof_dualsense_as_dualshock4(void)
+{
+    const char *env = getenv("PROTON_SONY_DUALSENSE_AS_DUALSHOCK4");
+
+    return env && env[0] == '1' && !env[1];
+}
+
+static BOOL spoof_dualshock4_v2_as_v1(void)
+{
+    const char *env = getenv("PROTON_SONY_DUALSHOCK4_V2_AS_V1");
+
+    return env && env[0] == '1' && !env[1];
+}
+
+static BOOL sony_steam_input_disabled(void)
+{
+    const char *env;
+    struct udev_enumerate *enumerate;
+    BOOL enabled = FALSE;
+
+    env = getenv("PROTON_EMULATE_STEAMINPUT");
+    if (env && atoi(env)) return FALSE;
+    env = getenv("PROTON_NO_STEAMINPUT");
+    if (env && !strcmp(env, "1")) return TRUE;
+
+    /* Steam can export its integration variables even with per-game input
+     * disabled. Check for an actual virtual controller, independent of the
+     * order in which udev reports physical and virtual devices. */
+    if (!(enumerate = udev_enumerate_new(udev_context))) return FALSE;
+    if (udev_enumerate_add_match_subsystem(enumerate, "input") >= 0 &&
+            udev_enumerate_add_match_sysattr(enumerate, "id/vendor", "28de") >= 0 &&
+            udev_enumerate_add_match_sysattr(enumerate, "id/product", "11ff") >= 0 &&
+            udev_enumerate_scan_devices(enumerate) >= 0)
+        enabled = !udev_enumerate_get_list_entry(enumerate);
+    udev_enumerate_unref(enumerate);
+    return enabled;
+}
+
+static BOOL spoof_dualsense_edge_as_dualsense(void)
+{
+    const char *env = getenv("PROTON_SONY_DUALSENSE_EDGE_AS_DUALSENSE");
+
+    if (!env || strcmp(env, "1")) return FALSE;
+    return sony_steam_input_disabled();
+}
+
+/* Enabled by default when Steam Input is disabled; PROTON_DUALSENSE_BT_AS_USB=0
+ * keeps the Bluetooth report layout. */
+static BOOL spoof_bluetooth_dualsense_as_usb(void)
+{
+    const char *env = getenv("PROTON_DUALSENSE_BT_AS_USB");
+
+    if (env && !strcmp(env, "0")) return FALSE;
+    return sony_steam_input_disabled();
+}
+
+/* Enabled by default when Steam Input is disabled; PROTON_DUALSHOCK4_BT_AS_USB=0
+ * keeps the Bluetooth report layout. */
+static BOOL spoof_bluetooth_dualshock4_as_usb(void)
+{
+    const char *env = getenv("PROTON_DUALSHOCK4_BT_AS_USB");
+
+    if (env && !strcmp(env, "0")) return FALSE;
+    return sony_steam_input_disabled();
+}
+
+/* Bluetooth controllers have no USB topology to derive a container ID from.
+ * Use one based on the controller address instead; winepulse computes the
+ * same value for the synthetic haptics endpoint of the controller. */
+static void set_bluetooth_dualsense_container_id(struct device_desc *desc)
+{
+    unsigned int mac[6];
+    char uniq[64];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(uniq) - 1 && desc->serialnumber[i]; ++i)
+        uniq[i] = desc->serialnumber[i] < 0x80 ? desc->serialnumber[i] : '?';
+    uniq[i] = 0;
+    if (sscanf(uniq, "%x:%x:%x:%x:%x:%x", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
+    {
+        WARN("could not parse Bluetooth DualSense address %s.\n", debugstr_a(uniq));
+        return;
+    }
+
+    desc->bus_container_id.Data1 = MAKELONG(desc->vid, desc->pid);
+    desc->bus_container_id.Data2 = 0x4254;
+    desc->bus_container_id.Data3 = (mac[0] << 8) | mac[1];
+    for (i = 0; i < 4; ++i) desc->bus_container_id.Data4[i] = mac[i + 2];
+    memset(desc->bus_container_id.Data4 + 4, 0, 4);
+    TRACE("Created Bluetooth DualSense container ID %s.\n", debugstr_guid(&desc->bus_container_id));
+}
+
 static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char *devnode, struct device_desc desc)
 {
 #ifdef HAVE_LINUX_HIDRAW_H
@@ -1505,6 +1688,72 @@ static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char
     char buffer[MAX_PATH];
 
     desc.is_hidraw = TRUE;
+    if (enable_sony_hidraw_xinput() &&
+            (is_dualshock4_gamepad(desc.vid, desc.pid) || is_dualsense_gamepad(desc.vid, desc.pid)))
+    {
+        desc.is_gamepad = TRUE;
+        TRACE("mapping Sony hidraw controller %04x:%04x to XInput.\n", desc.vid, desc.pid);
+    }
+    if (is_vitapad_gamepad(desc.vid, desc.pid))
+    {
+        desc.spoof_dualshock4 = TRUE;
+        desc.spoof_dualshock4_v1 = spoof_dualshock4_v2_as_v1();
+        TRACE("exposing VitaPad %04x:%04x as DualShock 4 %s.\n",
+                desc.vid, desc.pid, desc.spoof_dualshock4_v1 ? "v1" : "v2");
+    }
+    else if (!desc.is_gamepad && spoof_dualsense_as_dualshock4() && is_dualsense_gamepad(desc.vid, desc.pid))
+    {
+        desc.spoof_dualshock4 = TRUE;
+        desc.spoof_dualshock4_v1 = spoof_dualshock4_v2_as_v1();
+        TRACE("exposing DualSense hidraw controller %04x:%04x directly as DualShock 4 %s.\n",
+                desc.vid, desc.pid, desc.spoof_dualshock4_v1 ? "v1" : "v2");
+    }
+    else if (!desc.is_gamepad && spoof_dualshock4_v2_as_v1() &&
+            desc.vid == 0x054c && desc.pid == 0x09cc)
+    {
+        desc.spoof_dualshock4_v1 = TRUE;
+        TRACE("exposing DualShock 4 v2 hidraw controller %04x:%04x directly as DualShock 4 v1.\n",
+                desc.vid, desc.pid);
+    }
+    else if (!desc.is_gamepad && desc.vid == 0x054c && desc.pid == 0x0df2 &&
+            spoof_dualsense_edge_as_dualsense())
+    {
+        /* Keep the physical PID for hotplug identity, audio and haptics. The
+         * Edge uses the same standard input/output reports as DualSense. */
+        desc.spoof_dualsense = TRUE;
+        TRACE("exposing native DualSense Edge %04x:%04x as DualSense 054c:0ce6.\n",
+                desc.vid, desc.pid);
+    }
+
+    if (!desc.is_gamepad && !desc.spoof_dualshock4 && !desc.spoof_dualshock4_v1 &&
+            desc.bus_type == BUS_TYPE_BLUETOOTH && is_dualsense_gamepad(desc.vid, desc.pid) &&
+            spoof_bluetooth_dualsense_as_usb())
+    {
+        /* Present the Bluetooth controller with its USB report layout, the way
+         * games expect a wired DualSense. Interface 3 matches the USB HID
+         * interface in the instance path. */
+        desc.spoof_dualsense_usb = TRUE;
+        desc.input = 3;
+        set_bluetooth_dualsense_container_id(&desc);
+        TRACE("exposing Bluetooth DualSense%s %04x:%04x as a USB DualSense%s.\n",
+                desc.pid == 0x0df2 ? " Edge" : "", desc.vid, desc.pid,
+                desc.pid == 0x0df2 && !desc.spoof_dualsense ? " Edge" : "");
+    }
+
+    if (!desc.is_gamepad && !desc.spoof_dualshock4 && desc.bus_type == BUS_TYPE_BLUETOOTH &&
+            desc.vid == 0x054c && (desc.pid == 0x05c4 || desc.pid == 0x09cc) &&
+            spoof_bluetooth_dualshock4_as_usb())
+    {
+        /* Present the Bluetooth controller with its USB report layout, the way
+         * games expect a wired DualShock 4. Interface 3 matches the USB HID
+         * interface in the instance path. */
+        desc.spoof_dualshock4_usb = TRUE;
+        desc.input = 3;
+        set_bluetooth_dualsense_container_id(&desc);
+        TRACE("exposing Bluetooth DualShock 4 %04x:%04x as a USB DualShock 4%s.\n",
+                desc.vid, desc.pid, desc.spoof_dualshock4_v1 ? " v1" : "");
+    }
+
     if (!desc.product[0] && ioctl(fd, HIDIOCGRAWNAME(sizeof(buffer) - 1), buffer) >= 0)
         ntdll_umbstowcs(buffer, strlen(buffer) + 1, desc.product, ARRAY_SIZE(desc.product));
 
@@ -1515,6 +1764,13 @@ static NTSTATUS hidraw_device_create(struct udev_device *dev, int fd, const char
         return STATUS_NO_MEMORY;
     list_add_tail(&device_list, &impl->unix_device.entry);
     impl->read_report = hidraw_device_read_report;
+    /* Only for Bluetooth controllers presented as a wired DualShock 4. */
+    if (desc.bus_type == BUS_TYPE_BLUETOOTH && (desc.spoof_dualshock4 || desc.spoof_dualshock4_usb) &&
+            steady_bluetooth_sony_reports())
+    {
+        CONTAINING_RECORD(impl, struct hidraw_device, base)->steady_reports = TRUE;
+        TRACE("repeating late Bluetooth reports of %04x:%04x.\n", desc.vid, desc.pid);
+    }
     impl->udev_device = udev_device_ref(dev);
     strcpy(impl->devnode, devnode);
     impl->device_fd = fd;
@@ -1739,6 +1995,13 @@ static void udev_add_device(struct udev_device *dev, int fd)
         return;
     }
 
+    if (find_device_from_devnode(devnode))
+    {
+        TRACE("udev %s is already tracked, ignoring duplicate add/change event.\n", debugstr_a(devnode));
+        close(fd);
+        return;
+    }
+
     TRACE("udev %s syspath %s\n", debugstr_a(devnode), udev_device_get_syspath(dev));
 
     get_device_subsystem_info(dev, "hid", NULL, &desc, &bus);
@@ -1943,22 +2206,18 @@ static void maybe_remove_devnode(const char *base, const char *dir)
     else WARN("failed to find device for path %s\n", devnode);
 }
 
-static void process_attrib_change(const char *base, const char *dir, const char *subsystem)
+static void maybe_refresh_devnode(const char *base, const char *dir, const char *subsystem)
 {
     char devnode[MAX_PATH];
-    int fd;
 
     snprintf(devnode, sizeof(devnode), "%s/%s", dir, base);
-    if (!find_device_from_devnode(devnode))
+    if (find_device_from_devnode(devnode))
     {
-        maybe_add_devnode(base, dir, subsystem);
+        TRACE("Ignoring attribute change for existing device %s.\n", debugstr_a(devnode));
         return;
     }
 
-    if ((fd = open(devnode, O_RDWR)) < 0)
-        maybe_remove_devnode(base, dir);
-    else
-        close(fd);
+    maybe_add_devnode(base, dir, subsystem);
 }
 
 static void process_inotify_event(int fd)
@@ -1987,7 +2246,7 @@ static void process_inotify_event(int fd)
                 else if (buf.event.mask & (IN_CREATE | IN_MOVED_TO))
                     maybe_add_devnode(buf.event.name, "/dev", "hidraw");
                 else if (buf.event.mask & IN_ATTRIB)
-                    process_attrib_change(buf.event.name, "/dev", "hidraw");
+                    maybe_refresh_devnode(buf.event.name, "/dev", "hidraw");
             }
 #ifdef HAS_PROPER_INPUT_HEADER
             else if (buf.event.wd == devinput_watch)
@@ -1999,7 +2258,7 @@ static void process_inotify_event(int fd)
                 else if (buf.event.mask & (IN_CREATE | IN_MOVED_TO))
                     maybe_add_devnode(buf.event.name, "/dev/input", "input");
                 else if (buf.event.mask & IN_ATTRIB)
-                    process_attrib_change(buf.event.name, "/dev/input", "input");
+                    maybe_refresh_devnode(buf.event.name, "/dev/input", "input");
             }
 #endif
         }
@@ -2217,7 +2476,7 @@ NTSTATUS udev_bus_wait(void *args)
     struct pollfd pfd[MAX_DEVICES];
     struct base_device *impl;
     char ctrl = 0;
-    int i, count;
+    int i, count, timeout = -1;
 
     /* cleanup previously returned event */
     bus_event_cleanup(result);
@@ -2231,9 +2490,15 @@ NTSTATUS udev_bus_wait(void *args)
         memcpy(pfd, poll_fds, poll_count * sizeof(*pfd));
         count = poll_count;
         close_count = 0;
+#ifdef HAVE_LINUX_HIDRAW_H
+        timeout = hidraw_repeat_late_reports();
+#endif
         pthread_mutex_unlock(&udev_cs);
 
-        while (poll(pfd, count, -1) <= 0) {}
+        /* Return any report repeated above before waiting again. */
+        if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+
+        while (poll(pfd, count, timeout) < 0) {}
 
         pthread_mutex_lock(&udev_cs);
         if (pfd[0].revents)

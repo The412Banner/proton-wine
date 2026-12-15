@@ -187,9 +187,7 @@ static int     FILEDLG95_LOOKIN_RemoveMostExpandedItem(HWND hwnd);
 static void    FILEDLG95_LOOKIN_Clean(HWND hwnd);
 
 /* Functions for dealing with the most-recently-used registry keys */
-static void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
 static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHKEY hkey_ret);
-static void FILEDLG95_MRU_save_filename(LPCWSTR filename);
 
 /* Miscellaneous tool functions */
 static HRESULT GetName(LPSHELLFOLDER lpsf, LPITEMIDLIST pidl,DWORD dwFlags,LPWSTR lpstrFileName);
@@ -447,10 +445,11 @@ static void init_filedlg_infoW(OPENFILENAMEW *ofn, FileOpenDlgInfos *info)
     info->filter = ofn->lpstrFilter;
     info->customfilter = ofn->lpstrCustomFilter;
 
-    if (ofn->lpstrFile)
+    if (ofn->lpstrFile && ofn->nMaxFile)
     {
         info->filename = malloc(ofn->nMaxFile * sizeof(WCHAR));
-        lstrcpynW(info->filename, ofn->lpstrFile, ofn->nMaxFile);
+        if (info->filename)
+            lstrcpynW(info->filename, ofn->lpstrFile, ofn->nMaxFile);
     }
 
     if (ofn->lpstrInitialDir)
@@ -471,18 +470,23 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
     OPENFILENAMEW ofnW;
     int len;
 
-    ofnW = *(OPENFILENAMEW *)ofn;
+    memset(&ofnW, 0, sizeof(ofnW));
+    memcpy(&ofnW, ofn, min(ofn->lStructSize, sizeof(ofnW)));
 
     ofnW.lpstrInitialDir = heap_strdupAtoW(ofn->lpstrInitialDir);
     ofnW.lpstrDefExt = heap_strdupAtoW(ofn->lpstrDefExt);
     ofnW.lpstrTitle = heap_strdupAtoW(ofn->lpstrTitle);
 
-    if (ofn->lpstrFile)
+    ofnW.lpstrFile = NULL;
+    if (ofn->lpstrFile && ofn->nMaxFile)
     {
         len = MultiByteToWideChar(CP_ACP, 0, ofn->lpstrFile, ofn->nMaxFile, NULL, 0);
-        ofnW.lpstrFile = malloc(len * sizeof(WCHAR));
-        MultiByteToWideChar(CP_ACP, 0, ofn->lpstrFile, ofn->nMaxFile, ofnW.lpstrFile, len);
-        ofnW.nMaxFile = len;
+        if (len > 0 && (ofnW.lpstrFile = malloc(len * sizeof(WCHAR))))
+        {
+            MultiByteToWideChar(CP_ACP, 0, ofn->lpstrFile, ofn->nMaxFile, ofnW.lpstrFile, len);
+            ofnW.nMaxFile = len;
+        }
+        else ofnW.nMaxFile = 0;
     }
 
     if (ofn->lpstrFilter)
@@ -501,19 +505,35 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
     }
 
     /* convert lpstrCustomFilter */
-    if (ofn->lpstrCustomFilter)
+    ofnW.lpstrCustomFilter = NULL;
+    if (ofn->lpstrCustomFilter && *ofn->lpstrCustomFilter)
     {
-        int n, len;
-        LPCSTR s;
+        size_t max_chars = ofn->nMaxCustFilter;
+        size_t first_len = max_chars ? strnlen(ofn->lpstrCustomFilter, max_chars) : strlen(ofn->lpstrCustomFilter);
 
-        /* customfilter contains a pair of strings...  title\0ext\0 */
-        s = ofn->lpstrCustomFilter;
-        if (*s) s = s+strlen(s)+1;
-        if (*s) s = s+strlen(s)+1;
-        n = s - ofn->lpstrCustomFilter;
-        len = MultiByteToWideChar(CP_ACP, 0, ofn->lpstrCustomFilter, n, NULL, 0);
-        ofnW.lpstrCustomFilter = malloc(len * sizeof(WCHAR));
-        MultiByteToWideChar(CP_ACP, 0, ofn->lpstrCustomFilter, n, ofnW.lpstrCustomFilter, len);
+        if (!max_chars || first_len < max_chars)
+        {
+            size_t n = first_len + 1;
+            int len;
+
+            if (!max_chars)
+            {
+                if (ofn->lpstrCustomFilter[n])
+                    n += strlen(ofn->lpstrCustomFilter + n) + 1;
+            }
+            else if (n < max_chars)
+            {
+                size_t second_len = strnlen(ofn->lpstrCustomFilter + n, max_chars - n);
+                if (second_len < max_chars - n)
+                    n += second_len + 1;
+            }
+            len = MultiByteToWideChar(CP_ACP, 0, ofn->lpstrCustomFilter, n, NULL, 0);
+            if (len > 0 && (ofnW.lpstrCustomFilter = malloc((len + 1) * sizeof(WCHAR))))
+            {
+                MultiByteToWideChar(CP_ACP, 0, ofn->lpstrCustomFilter, n, ofnW.lpstrCustomFilter, len);
+                ofnW.lpstrCustomFilter[len] = 0;
+            }
+        }
     }
 
     init_filedlg_infoW(&ofnW, info);
@@ -527,6 +547,22 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
     free(ofnW.lpstrFile);
 }
 
+static WCHAR *save_current_dir(const FileOpenDlgInfos *info)
+{
+    WCHAR *current_dir;
+    DWORD len;
+
+    if (!(info->ofnInfos->Flags & OFN_NOCHANGEDIR)) return NULL;
+    if (!(current_dir = malloc(MAX_PATH * sizeof(WCHAR)))) return NULL;
+    len = GetCurrentDirectoryW(MAX_PATH, current_dir);
+    if (!len || len >= MAX_PATH)
+    {
+        free(current_dir);
+        return NULL;
+    }
+    return current_dir;
+}
+
 /***********************************************************************
  *      GetFileDialog95
  *
@@ -536,30 +572,35 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
 {
     WCHAR *current_dir = NULL;
     unsigned int i;
-    BOOL ret;
-
-    /* save current directory */
-    if (info->ofnInfos->Flags & OFN_NOCHANGEDIR)
-    {
-        current_dir = malloc(MAX_PATH * sizeof(WCHAR));
-        GetCurrentDirectoryW(MAX_PATH, current_dir);
-    }
+    BOOL ret, used_item_dialog = FALSE;
 
     switch (dlg_type)
     {
     case OPEN_DIALOG:
+        if (FILEDLG95_ShowItemDialog(info, FALSE, &ret))
+        {
+            used_item_dialog = TRUE;
+            break;
+        }
+        current_dir = save_current_dir(info);
         ret = GetFileName95(info);
         break;
     case SAVE_DIALOG:
         info->DlgInfos.dwDlgProp |= FODPROP_SAVEDLG;
+        if (FILEDLG95_ShowItemDialog(info, TRUE, &ret))
+        {
+            used_item_dialog = TRUE;
+            break;
+        }
+        current_dir = save_current_dir(info);
         ret = GetFileName95(info);
         break;
     default:
         ret = FALSE;
     }
 
-    /* set the lpstrFileTitle */
-    if (ret && info->ofnInfos->lpstrFile && info->ofnInfos->lpstrFileTitle)
+    /* set the lpstrFileTitle (item dialog path populates lpstrFileTitle directly) */
+    if (!used_item_dialog && ret && info->ofnInfos->lpstrFile && info->ofnInfos->lpstrFileTitle)
     {
         if (info->unicode)
         {
@@ -624,39 +665,89 @@ static BOOL COMDLG32_GetDisplayNameOf(LPCITEMIDLIST pidl, LPWSTR pwszPath) {
  *
  * Helper function to get the canonical path.
  */
-void COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent,
+BOOL COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent,
                                LPWSTR lpstrFile, LPWSTR lpstrPathAndFile)
 {
   WCHAR lpstrTemp[MAX_PATH];
+  size_t cur_len, file_len;
+
+  lpstrPathAndFile[0] = 0;
 
   /* Get the current directory name */
   if (!COMDLG32_GetDisplayNameOf(pidlAbsCurrent, lpstrPathAndFile))
   {
     /* last fallback */
-    GetCurrentDirectoryW(MAX_PATH, lpstrPathAndFile);
+    DWORD n = GetCurrentDirectoryW(MAX_PATH, lpstrPathAndFile);
+    if (!n || n >= MAX_PATH)
+      lpstrPathAndFile[0] = 0;
   }
-  PathAddBackslashW(lpstrPathAndFile);
+  cur_len = lstrlenW(lpstrPathAndFile);
 
   TRACE("current directory=%s, file=%s\n", debugstr_w(lpstrPathAndFile), debugstr_w(lpstrFile));
 
+  file_len = lstrlenW(lpstrFile);
+
   /* if the user specified a fully qualified path use it */
-  if(PathIsRelativeW(lpstrFile))
+  if (PathIsUNCW(lpstrFile))
   {
-    lstrcatW(lpstrPathAndFile, lpstrFile);
+    if (file_len >= MAX_PATH)
+    {
+      lpstrPathAndFile[0] = 0;
+      return FALSE;
+    }
+    memcpy(lpstrPathAndFile, lpstrFile, (file_len + 1) * sizeof(WCHAR));
+  }
+  else if (PathIsRelativeW(lpstrFile))
+  {
+    if (cur_len && lpstrPathAndFile[cur_len - 1] != '\\')
+    {
+      if (cur_len >= MAX_PATH - 1)
+      {
+        lpstrPathAndFile[0] = 0;
+        return FALSE;
+      }
+      lpstrPathAndFile[cur_len++] = '\\';
+      lpstrPathAndFile[cur_len] = 0;
+    }
+    if (cur_len + file_len >= MAX_PATH)
+    {
+      lpstrPathAndFile[0] = 0;
+      return FALSE;
+    }
+    memcpy(lpstrPathAndFile + cur_len, lpstrFile, (file_len + 1) * sizeof(WCHAR));
   }
   else
   {
     /* does the path have a drive letter? */
-    if (PathGetDriveNumberW(lpstrFile) == -1)
-      lstrcpyW(lpstrPathAndFile+2, lpstrFile);
+    if (PathGetDriveNumberW(lpstrFile) == -1 && lpstrPathAndFile[0] && lpstrPathAndFile[1] == ':')
+    {
+      if (2 + file_len >= MAX_PATH)
+      {
+        lpstrPathAndFile[0] = 0;
+        return FALSE;
+      }
+      memcpy(lpstrPathAndFile + 2, lpstrFile, (file_len + 1) * sizeof(WCHAR));
+    }
     else
-      lstrcpyW(lpstrPathAndFile, lpstrFile);
+    {
+      if (file_len >= MAX_PATH)
+      {
+        lpstrPathAndFile[0] = 0;
+        return FALSE;
+      }
+      memcpy(lpstrPathAndFile, lpstrFile, (file_len + 1) * sizeof(WCHAR));
+    }
   }
 
   /* resolve "." and ".." */
-  PathCanonicalizeW(lpstrTemp, lpstrPathAndFile );
-  lstrcpyW(lpstrPathAndFile, lpstrTemp);
+  if (!PathCanonicalizeW(lpstrTemp, lpstrPathAndFile))
+  {
+    lpstrPathAndFile[0] = 0;
+    return FALSE;
+  }
+  lstrcpynW(lpstrPathAndFile, lpstrTemp, MAX_PATH);
   TRACE("canon=%s\n", debugstr_w(lpstrPathAndFile));
+  return TRUE;
 }
 
 /***********************************************************************
@@ -1393,6 +1484,16 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
          if(fodInfos->ofnInfos->Flags & OFN_EXPLORER)
              SendCustomDlgNotificationMessage(hwnd,CDN_SELCHANGE);
 
+         /* taken at the end of WM_INITDIALOG after all hook notifications have
+          * run, so a view mode set by the hook is not saved as the user's choice */
+         if (fodInfos->Shell.FOIShellView)
+         {
+             FOLDERSETTINGS settings;
+
+             if (SUCCEEDED(IShellView_GetCurrentInfo(fodInfos->Shell.FOIShellView, &settings)))
+                 fodInfos->initial_view_mode = settings.ViewMode;
+         }
+
          return 0;
        }
     case WM_SIZE:
@@ -1549,6 +1650,7 @@ static LRESULT FILEDLG95_InitControls(HWND hwnd)
       DestroyWindow( GetDlgItem( hwnd, edt1 ) );
       fodInfos->DlgInfos.hwndFileName = GetDlgItem( hwnd, cmb13 );
   }
+  COMDLG32_FileNameAutoComplete( fodInfos->DlgInfos.hwndFileName, fodInfos->ShellInfos.pidlAbsCurrent, FALSE );
 
   /* Get the hwnd of the controls */
   fodInfos->DlgInfos.hwndFileTypeCB = GetDlgItem(hwnd,IDC_FILETYPE);
@@ -2274,8 +2376,11 @@ static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHK
     ret = RegGetValueW(*hkey, NULL, L"MRUList", RRF_RT_REG_SZ, &key_type,
             (LPBYTE)mru_list, &mru_list_size);
     if(ret || key_type != REG_SZ){
-        if(ret == ERROR_FILE_NOT_FOUND)
+        if(ret == ERROR_FILE_NOT_FOUND){
+            if(!hkey_ret)
+                RegCloseKey(*hkey);
             return 'a';
+        }
 
         WARN("Error getting MRUList data: type: %ld, ret: %ld\n", key_type, ret);
         RegCloseKey(*hkey);
@@ -2321,7 +2426,7 @@ static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHK
 }
 
 /* save the given filename as most-recently-used path for this module */
-static void FILEDLG95_MRU_save_filename(LPCWSTR filename)
+void FILEDLG95_MRU_save_filename(LPCWSTR filename)
 {
     WCHAR module_path[MAX_PATH], *module_name, slot, slot_name[2] = {0};
     LONG ret;
@@ -2350,13 +2455,21 @@ static void FILEDLG95_MRU_save_filename(LPCWSTR filename)
 
         /* use only the path segment of `filename' */
         path_ends = wcsrchr(filename, '\\');
+        if (!path_ends)
+        {
+            RegCloseKey(hkey);
+            return;
+        }
         path_len = path_ends - filename;
 
         final_len = path_len + lstrlenW(module_name) + 2;
 
         final = malloc(final_len * sizeof(WCHAR));
         if(!final)
+        {
+            RegCloseKey(hkey);
             return;
+        }
         lstrcpyW(final, module_name);
         memcpy(final + lstrlenW(final) + 1, filename, path_len * sizeof(WCHAR));
         final[final_len-1] = '\0';
@@ -2408,10 +2521,11 @@ static void FILEDLG95_MRU_save_filename(LPCWSTR filename)
             return;
         }
     }
+    RegCloseKey(hkey);
 }
 
 /* load the most-recently-used path for this module */
-static void FILEDLG95_MRU_load_filename(LPWSTR stored_path)
+void FILEDLG95_MRU_load_filename(LPWSTR stored_path)
 {
     WCHAR module_path[MAX_PATH], *module_name;
 
@@ -2610,7 +2724,12 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
   - the edit box contains ".." (or a path with ".." in it)
 */
 
-  COMDLG32_GetCanonicalPath(fodInfos->ShellInfos.pidlAbsCurrent, lpstrFileList, lpstrPathAndFile);
+  if (!COMDLG32_GetCanonicalPath(fodInfos->ShellInfos.pidlAbsCurrent, lpstrFileList, lpstrPathAndFile))
+  {
+    free(lpstrFileList);
+    FILEDLG95_OnOpenMessage(hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
+    goto ret;
+  }
   free(lpstrFileList);
 
 /*
@@ -2959,7 +3078,7 @@ static LRESULT FILEDLG95_SHELL_Init(HWND hwnd)
      fodInfos->ShellInfos.folderSettings.fFlags |= FWF_SINGLESEL;
   }
   fodInfos->ShellInfos.folderSettings.fFlags |= FWF_AUTOARRANGE | FWF_ALIGNLEFT;
-  fodInfos->ShellInfos.folderSettings.ViewMode = FVM_LIST;
+  fodInfos->ShellInfos.folderSettings.ViewMode = COMDLG32_GetSavedViewMode(L"ClassicViewMode", FVM_LIST);
 
   /* Construct the IShellBrowser interface */
   fodInfos->Shell.FOIShellBrowser = IShellBrowserImpl_Construct(hwnd);
@@ -3036,8 +3155,13 @@ static void FILEDLG95_SHELL_Clean(HWND hwnd)
     /* clean Shell interfaces */
     if (fodInfos->Shell.FOIShellView)
     {
+      FOLDERSETTINGS settings;
+
+      if (SUCCEEDED(IShellView_GetCurrentInfo(fodInfos->Shell.FOIShellView, &settings)))
+        COMDLG32_SaveViewMode(L"ClassicViewMode", settings.ViewMode, fodInfos->initial_view_mode);
       IShellView_DestroyViewWindow(fodInfos->Shell.FOIShellView);
       IShellView_Release(fodInfos->Shell.FOIShellView);
+      fodInfos->Shell.FOIShellView = NULL;
     }
     if (fodInfos->Shell.FOIShellFolder)
       IShellFolder_Release(fodInfos->Shell.FOIShellFolder);

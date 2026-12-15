@@ -412,6 +412,7 @@ struct x11drv_thread_data
     XIM      xim;                  /* input method */
     HWND     last_xic_hwnd;        /* last xic window */
     XFontSet font_set;             /* international text drawing font set */
+    KeySym   dead_key;             /* dead key waiting for the next key, with windows_dead_keys */
     Window   selection_wnd;        /* window used for selection interactions */
     unsigned long warp_serial;     /* serial number of last pointer warp request */
     Window   clip_window;          /* window used for cursor clipping */
@@ -434,6 +435,9 @@ struct x11drv_thread_data
     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
 
     UINT ignore_focus_hack : 1;
+    UINT steam_overlay_unclipped : 1; /* clipping released while the Steam overlay is open */
+    UINT clip_regrab : 1;        /* a window moved while clipping, grab again */
+    UINT clip_ungrab : 1;        /* release existing pointer grab before re-grabbing */
 };
 
 extern struct x11drv_thread_data *x11drv_init_thread_data(void);
@@ -481,6 +485,7 @@ extern BOOL use_system_cursors;
 extern BOOL grab_fullscreen;
 extern int keyboard_layout;
 extern BOOL keyboard_scancode_detect;
+extern BOOL windows_dead_keys;
 extern BOOL usexcomposite;
 extern BOOL use_xfixes;
 extern BOOL managed_mode;
@@ -493,6 +498,9 @@ extern int xfixes_event_base;
 extern char *process_name;
 extern Display *clipboard_display;
 extern HANDLE steam_overlay_event;
+extern BOOL steam_overlay_is_open(void);
+extern BOOL present_window_has_visible_children( HWND hwnd );
+extern void update_steam_overlay_state(void);
 
 /* atoms */
 
@@ -760,7 +768,8 @@ extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL 
 extern UINT get_window_net_wm_state( Display *display, Window window );
 extern void get_window_monitors( Display *display, Window window, long *indices );
 extern void make_window_embedded( struct x11drv_win_data *data );
-extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap );
+extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap,
+                                    const POINT *pos );
 extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void destroy_client_window( HWND hwnd, Window client_window );

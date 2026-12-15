@@ -61,6 +61,43 @@ static CRITICAL_SECTION exclusive_datafile_list_section = { &critsect_debug, -1,
  ***********************************************************************/
 
 
+/* The Microsoft GameInput redistributable switches to a reduced XInput-only
+ * backend when it finds wine_get_host_version in ntdll, which loses native
+ * support for HID controllers such as the DualSense (identity, haptic info,
+ * raw reports). With WINE_GAMEINPUT_HIDE_WINE set, hide the Wine exports from
+ * that module only, so the rest of the process (e.g. anti-cheat) still sees them. */
+static BOOL hide_wine_export_from_caller( LPCSTR function )
+{
+    static const WCHAR *const modules[] = { L"GameInputRedist.dll" };
+    static int enabled = -1;
+    HMODULE self = NULL, caller;
+    WCHAR path[MAX_PATH], *name;
+    void *frames[4];
+    USHORT count, i, j;
+
+    if (strncmp( function, "wine_", 5 )) return FALSE;
+    if (enabled == -1)
+        enabled = GetEnvironmentVariableW( L"WINE_GAMEINPUT_HIDE_WINE", path, ARRAY_SIZE(path) ) && path[0] != '0';
+    if (!enabled) return FALSE;
+
+    RtlPcToFileHeader( (void *)hide_wine_export_from_caller, (void **)&self );
+    count = RtlCaptureStackBackTrace( 0, ARRAY_SIZE(frames), frames, NULL );
+    for (i = 0; i < count; i++)
+    {
+        if (!RtlPcToFileHeader( frames[i], (void **)&caller ) || caller == self) continue;
+        if (!GetModuleFileNameW( caller, path, ARRAY_SIZE(path) )) return FALSE;
+        name = wcsrchr( path, '\\' ) ? wcsrchr( path, '\\' ) + 1 : path;
+        for (j = 0; j < ARRAY_SIZE(modules); j++)
+        {
+            if (wcsicmp( name, modules[j] )) continue;
+            TRACE( "hiding %s from %s\n", debugstr_a(function), debugstr_w(name) );
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
 /******************************************************************
  *      get_proc_address
  */
@@ -73,6 +110,11 @@ FARPROC WINAPI get_proc_address( HMODULE module, LPCSTR function )
 
     if ((ULONG_PTR)function >> 16)
     {
+        if (hide_wine_export_from_caller( function ))
+        {
+            SetLastError( ERROR_PROC_NOT_FOUND );
+            return NULL;
+        }
         RtlInitAnsiString( &str, function );
         if (!set_ntstatus( LdrGetProcedureAddress( module, &str, 0, (void**)&proc ))) return NULL;
     }
@@ -550,6 +592,51 @@ HMODULE WINAPI DECLSPEC_HOTPATCH LoadLibraryExA( LPCSTR name, HANDLE file, DWORD
 }
 
 
+/*
+ * LoadLibraryExW upscaler hack
+ */
+BOOL loaddll_upscaler_hack(LPCWSTR name, LPWSTR override)
+{
+    WCHAR envW[64] = {0};
+    UINT ret;
+
+    ret = GetEnvironmentVariableW( L"WINE_UPSCALER_REPLACE", envW, sizeof(envW));
+    if ( !ret || ret >= ARRAY_SIZE(envW) ) return FALSE;
+
+    if ( wcsstr( envW, L"ffx3" ) )
+    {
+        /* HACK: override amd_fidelityfx_*.dll path to a non-standard location for FSR3 SDK upgrade */
+        if (wcsstr( name, L"amd_fidelityfx_vk.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\amd_fidelityfx_vk.dll" );
+        if (wcsstr( name, L"amd_fidelityfx_dx12.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\amd_fidelityfx_dx12.dll" );
+    }
+    if ( wcsstr( envW, L"ffx4" ) )
+    {
+        /* HACK: override amd_fidelityfx_*.dll path to a non-standard location for FSR4 SDK upgrade */
+        if (wcsstr( name, L"amd_fidelityfx_loader_dx12.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\amd_fidelityfx_loader_dx12.dll" );
+        if (wcsstr( name, L"amd_fidelityfx_upscaler_dx12.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\amd_fidelityfx_upscaler_dx12.dll" );
+        if (wcsstr( name, L"amd_fidelityfx_framegeneration_dx12.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\amd_fidelityfx_framegeneration_dx12.dll" );
+    }
+    if ( wcsstr( envW, L"dlss" ) )
+    {
+        /* HACK: override nvngx_dlss*.dll paths to a non-standard location for DLSS upgrade */
+        if (wcsstr( name, L"nvngx_dlss.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\nvngx_dlss.dll" );
+        if (wcsstr( name, L"nvngx_dlssd.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\nvngx_dlssd.dll" );
+        if (wcsstr( name, L"nvngx_dlssg.dll" ) && !wcsstr( name, L"nvidia/wine/nvngx_dlssg.dll" ))
+            wcscpy( override, L"c:\\windows\\system32\\umu\\nvngx_dlssg.dll" );
+    }
+    if ( wcsstr( envW, L"xess" ) )
+    {
+        /* HACK: override libxe*.dll paths to a non-standard location for XeSS upgrade */
+        if (wcsstr( name, L"libxess.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\libxess.dll" );
+        if (wcsstr( name, L"libxess_dx11.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\libxess_dx11.dll" );
+        if (wcsstr( name, L"libxell.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\libxell.dll" );
+        if (wcsstr( name, L"libxess_fg.dll" )) wcscpy( override, L"c:\\windows\\system32\\umu\\libxess_fg.dll" );
+    }
+
+    return override[0] ? TRUE : FALSE;
+}
+
+
 /***********************************************************************
  *	LoadLibraryExW   (kernelbase.@)
  */
@@ -557,6 +644,7 @@ HMODULE WINAPI DECLSPEC_HOTPATCH LoadLibraryExW( LPCWSTR name, HANDLE file, DWOR
 {
     UNICODE_STRING str;
     HMODULE module;
+    WCHAR overrideW[MAX_PATH] = {0};
 
     if (!name)
     {
@@ -571,11 +659,14 @@ HMODULE WINAPI DECLSPEC_HOTPATCH LoadLibraryExW( LPCWSTR name, HANDLE file, DWOR
         flags = 0;
     }
 
-    RtlInitUnicodeString( &str, name );
+    if ( loaddll_upscaler_hack(name, overrideW) )
+        FIXME( "HACK: redirecting %s to %s\n", debugstr_w(name), debugstr_w(overrideW));
+
+    RtlInitUnicodeString( &str, overrideW[0] ? overrideW : name );
     if (str.Length && str.Buffer[str.Length/sizeof(WCHAR) - 1] != ' ') return load_library( &str, flags );
 
     /* library name has trailing spaces */
-    RtlCreateUnicodeString( &str, name );
+    RtlCreateUnicodeString( &str, overrideW[0] ? overrideW : name );
     while (str.Length > sizeof(WCHAR) && str.Buffer[str.Length/sizeof(WCHAR) - 1] == ' ')
         str.Length -= sizeof(WCHAR);
 

@@ -4974,7 +4974,9 @@ PEPROCESS WINAPI IoGetRequestorProcess(IRP *irp)
 ULONG WINAPI IoGetRequestorProcessId(IRP *irp)
 {
     TRACE("irp %p.\n", irp);
-    return irp->Tail.Overlay.Thread->kthread.process->info.UniqueProcessId;
+    /* The thread has no process object when the process could not be opened,
+     * which a DACL without the driver host's account is enough for. */
+    return HandleToUlong( irp->Tail.Overlay.Thread->kthread.id.UniqueProcess );
 }
 
 #ifdef _WIN64

@@ -1277,10 +1277,16 @@ static void set_initial_wm_hints( Display *display, Window window )
         const char *app_id = getenv("SteamAppId");
         char proton_app_class[128];
 
-        if(app_id && *app_id){
+        /* Launchers outside of Steam (umu) export SteamAppId=0 or "default"
+         * for every game, and games started from a launcher inherit it. Use
+         * the exe name like upstream Wine then, so their windows differ. */
+        if(app_id && *app_id && strcmp(app_id, "0") && strcmp(app_id, "default")){
             snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
             class_hints->res_name = proton_app_class;
             class_hints->res_class = proton_app_class;
+        }else if(process_name){
+            class_hints->res_name = process_name;
+            class_hints->res_class = process_name;
         }else{
             class_hints->res_name = steam_proton;
             class_hints->res_class = steam_proton;
@@ -1821,6 +1827,29 @@ static BOOL window_minimize_unsupported( struct x11drv_win_data *data )
            !is_net_supported( x11drv_atom(_NET_WM_STATE_HIDDEN) );
 }
 
+/* Ask the window manager to restore an iconic window, the counterpart of XIconifyWindow().
+ * ICCCM only has the message for IconicState, the window manager of wlroots takes it for
+ * NormalState as well. */
+static void restore_iconic_window( struct x11drv_win_data *data )
+{
+    XEvent xev;
+
+    xev.xclient.type = ClientMessage;
+    xev.xclient.window = data->whole_window;
+    xev.xclient.message_type = XInternAtom( data->display, "WM_CHANGE_STATE", False );
+    xev.xclient.serial = 0;
+    xev.xclient.display = data->display;
+    xev.xclient.send_event = True;
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = NormalState;
+    xev.xclient.data.l[1] = 0;
+    xev.xclient.data.l[2] = 0;
+    xev.xclient.data.l[3] = 0;
+    xev.xclient.data.l[4] = 0;
+    XSendEvent( data->display, DefaultRootWindow( data->display ), False,
+                SubstructureRedirectMask | SubstructureNotifyMask, &xev );
+}
+
 static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, BOOL activate )
 {
     UINT old_state = data->pending_state.wm_state;
@@ -1867,10 +1896,15 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
          * unexpected IconicState WM_STATE notify that will override the NormalState soon to be queued */
         if (data->wm_state_serial) return;
 
-        WARN( "window %p/%lx is iconic, remapping to workaround Mutter issues.\n", data->hwnd, data->whole_window );
-        window_set_wm_state( data, WithdrawnState, FALSE );
-        window_set_wm_state( data, NormalState, activate );
-        return;
+        /* A window that is withdrawn and mapped again stays minimized on wlroots compositors
+         * (labwc answers the map request with IconicState). They are asked to restore it below. */
+        if (!X11DRV_HasWindowManager( "wlroots wm" ))
+        {
+            WARN( "window %p/%lx is iconic, remapping to workaround Mutter issues.\n", data->hwnd, data->whole_window );
+            window_set_wm_state( data, WithdrawnState, FALSE );
+            window_set_wm_state( data, NormalState, activate );
+            return;
+        }
     }
     /* Bug 27190 - XCOM® 2 (268500) Keyboard Controls Not Working
      *
@@ -1882,11 +1916,18 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
      * have a meaningful user base. The PR for Muffin is at https://github.com/linuxmint/muffin/pull/826.
      * Remove this hack when the fix has been widely deployed.
      */
-    else if (X11DRV_HasWindowManager( "Mutter (Muffin)" ) && data->managed
+    /* The window manager of wlroots compositors (labwc, Sway, Wayfire...) maps a window in NormalState
+     * as well, whatever its XWMHints.initial_state is: its WM_STATE is set to NormalState and nothing
+     * follows. Waiting for the IconicState keeps the request pending for good, and every later
+     * WM_STATE and _NET_WM_STATE request with it: a game that minimizes its window before it is
+     * shown for the first time never gets _NET_WM_STATE_FULLSCREEN afterwards. Map the window, then
+     * ask for it to be iconified, which these compositors do handle.
+     */
+    else if ((X11DRV_HasWindowManager( "Mutter (Muffin)" ) || X11DRV_HasWindowManager( "wlroots wm" )) && data->managed
              && MAKELONG(old_state, new_state) == MAKELONG(WithdrawnState, IconicState))
     {
         WARN( "window %p/%lx is in WithdrawnState requesting IconicState, change to NormalState "
-              "first to workaround a bug on older Muffin on Cinnamon desktop.\n", data->hwnd, data->whole_window );
+              "first to workaround window managers that ignore the initial state.\n", data->hwnd, data->whole_window );
         window_set_wm_state( data, NormalState, FALSE );
         window_set_wm_state( data, IconicState, FALSE );
         return;
@@ -1940,9 +1981,15 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
 
     switch (MAKELONG(old_state, new_state))
     {
+    case MAKELONG(IconicState, NormalState):
+        if (data->managed && !data->embedded && X11DRV_HasWindowManager( "wlroots wm" ))
+        {
+            restore_iconic_window( data );
+            break;
+        }
+        /* fallthrough */
     case MAKELONG(WithdrawnState, IconicState):
     case MAKELONG(WithdrawnState, NormalState):
-    case MAKELONG(IconicState, NormalState):
         if (data->embedded) set_xembed_flags( data, XEMBED_MAPPED );
         else XMapWindow( data->display, data->whole_window );
         break;
@@ -2379,6 +2426,11 @@ void window_configure_notify( struct x11drv_win_data *data, unsigned long serial
                               current, expected, prefix, received, NULL ))
         return;
     data->pending_state.above = FALSE; /* allow requesting it again */
+
+    /* Xwayland confines the pointer to the window containing the clipping
+     * window when grabbing, grab again once the window got its geometry back
+     * (e.g. after a restore) */
+    if (x11drv_thread_data()->clipping_cursor) x11drv_thread_data()->clip_regrab = TRUE;
 
     /* send any pending changes from the desired state */
     window_request_desired_state( data );
@@ -2818,7 +2870,8 @@ void destroy_client_window( HWND hwnd, Window client_window )
 /**********************************************************************
  *		create_client_window
  */
-Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap )
+Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap,
+                             const POINT *pos )
 {
     struct x11drv_win_data *data = get_win_data( hwnd ), dummy = {0};
     XSetWindowAttributes attr;
@@ -2835,8 +2888,8 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
     attr.backing_store = NotUseful;
     attr.border_pixel = 0;
 
-    x = data->rects.client.left - data->rects.visible.left;
-    y = data->rects.client.top - data->rects.visible.top;
+    x = pos ? pos->x : data->rects.client.left - data->rects.visible.left;
+    y = pos ? pos->y : data->rects.client.top - data->rects.visible.top;
     cx = min( max( 1, client_rect.right - client_rect.left ), 65535 );
     cy = min( max( 1, client_rect.bottom - client_rect.top ), 65535 );
 

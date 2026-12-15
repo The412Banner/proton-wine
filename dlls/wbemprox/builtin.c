@@ -3564,12 +3564,122 @@ static WCHAR *build_pnp_device_id( const WCHAR *class, const WCHAR *product, con
     return ret;
 }
 
+struct pnp_interface
+{
+    WCHAR *instance;
+    BOOL linked;
+};
+
+/* the device interfaces in the registry, with the device instance that each
+ * one belongs to and whether it is enabled at the moment */
+static struct pnp_interface *get_pnp_interfaces( UINT *count )
+{
+    WCHAR class[MAX_PATH], iface[MAX_PATH], ref[MAX_PATH];
+    DWORD nb_allocated = 64, i = 0, idx_class = 0, idx_iface, idx_ref, linked, size, type;
+    HKEY key_classes, key_class, key_iface, key_ref, key_control;
+    struct pnp_interface *ret, *tmp;
+    LONG res;
+
+    *count = 0;
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\DeviceClasses", 0,
+                       KEY_ENUMERATE_SUB_KEYS, &key_classes ))
+        return NULL;
+    if (!(ret = malloc( nb_allocated * sizeof(*ret) )))
+    {
+        RegCloseKey( key_classes );
+        return NULL;
+    }
+
+    while ((res = RegEnumKeyW( key_classes, idx_class++, class, ARRAY_SIZE(class) )) != ERROR_NO_MORE_ITEMS)
+    {
+        if (res || RegOpenKeyExW( key_classes, class, 0, KEY_ENUMERATE_SUB_KEYS, &key_class )) continue;
+
+        idx_iface = 0;
+        while ((res = RegEnumKeyW( key_class, idx_iface++, iface, ARRAY_SIZE(iface) )) != ERROR_NO_MORE_ITEMS)
+        {
+            if (res || RegOpenKeyExW( key_class, iface, 0, KEY_READ, &key_iface )) continue;
+
+            if (i == nb_allocated)
+            {
+                if (!(tmp = realloc( ret, nb_allocated * 2 * sizeof(*ret) )))
+                {
+                    RegCloseKey( key_iface );
+                    break;
+                }
+                nb_allocated *= 2;
+                ret = tmp;
+            }
+
+            if ((ret[i].instance = get_reg_value( key_iface, L"DeviceInstance" )))
+            {
+                ret[i].linked = FALSE;
+
+                /* one subkey for each reference string */
+                idx_ref = 0;
+                while (!ret[i].linked &&
+                       (res = RegEnumKeyW( key_iface, idx_ref++, ref, ARRAY_SIZE(ref) )) != ERROR_NO_MORE_ITEMS)
+                {
+                    if (res || ref[0] != '#' || RegOpenKeyExW( key_iface, ref, 0, KEY_READ, &key_ref )) continue;
+                    if (!RegOpenKeyExW( key_ref, L"Control", 0, KEY_READ, &key_control ))
+                    {
+                        size = sizeof(linked);
+                        if (!RegQueryValueExW( key_control, L"Linked", NULL, &type, (BYTE *)&linked, &size ) &&
+                            type == REG_DWORD && linked)
+                            ret[i].linked = TRUE;
+                        RegCloseKey( key_control );
+                    }
+                    RegCloseKey( key_ref );
+                }
+                i++;
+            }
+            RegCloseKey( key_iface );
+        }
+        RegCloseKey( key_class );
+    }
+
+    RegCloseKey( key_classes );
+    *count = i;
+    return ret;
+}
+
+/* A device that has been removed keeps its key, but none of its interfaces
+ * is enabled any more. A device without interfaces is taken to be present. */
+static BOOL is_pnp_device_removed( const struct pnp_interface *interfaces, UINT count, const WCHAR *id,
+                                   const WCHAR *service )
+{
+    WCHAR *hid_id = NULL;
+    const WCHAR *ptr;
+    BOOL found = FALSE;
+    UINT i;
+
+    /* the interfaces of a device that winehid drives are those of its HID child */
+    if (service && !wcsicmp( service, L"winehid" ) && wcsnicmp( id, L"HID\\", 4 ) && (ptr = wcschr( id, '\\' )) &&
+        (hid_id = malloc( (wcslen( ptr ) + 4) * sizeof(WCHAR) )))
+    {
+        wcscpy( hid_id, L"HID" );
+        wcscat( hid_id, ptr );
+        id = hid_id;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        if (wcsicmp( interfaces[i].instance, id )) continue;
+        found = TRUE;
+        if (interfaces[i].linked) break;
+    }
+
+    free( hid_id );
+    return found && i == count;
+}
+
 static struct record_pnpentity *get_pnp_entities( UINT *count )
 {
     WCHAR class[MAX_PATH], product[MAX_PATH], instance[MAX_PATH];
     DWORD nb_allocated = 16, i = 0, idx_enum = 0, idx_class = 0, idx_product = 0;
     HKEY key_enum, key_class, key_product, key_instance;
     struct record_pnpentity *ret, *tmp;
+    struct pnp_interface *interfaces;
+    UINT nb_interfaces;
     LONG res;
 
     if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Enum", 0, KEY_ENUMERATE_SUB_KEYS, &key_enum ))
@@ -3579,6 +3689,11 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
         RegCloseKey( key_enum );
         return NULL;
     }
+
+    /* Applications look for XInput devices by their "IG_" device id. A game
+     * controller that was an XInput device in an earlier session, with another
+     * winebus backend, must not be reported as one when it is not now. */
+    interfaces = get_pnp_interfaces( &nb_interfaces );
 
     while (RegEnumKeyW( key_enum, idx_enum++, class, ARRAY_SIZE(class) ) != ERROR_NO_MORE_ITEMS)
     {
@@ -3592,12 +3707,23 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
                     {
                         if (!RegOpenKeyExW( key_product, instance, 0, KEY_READ, &key_instance ))
                         {
+                            WCHAR *device_id = build_pnp_device_id( class, product, instance );
+                            WCHAR *service = get_reg_value( key_instance, L"Service" );
+
+                            if (device_id && is_pnp_device_removed( interfaces, nb_interfaces, device_id, service ))
+                            {
+                                free( device_id );
+                                free( service );
+                                RegCloseKey( key_instance );
+                                continue;
+                            }
+
                             ret[i].caption = get_reg_value( key_instance, L"DeviceDesc" );
                             ret[i].class_guid = wcslwr( get_reg_value( key_instance, L"ClassGUID" ) );
-                            ret[i].device_id = wcsupr( build_pnp_device_id( class, product, instance ) );
+                            ret[i].device_id = wcsupr( device_id );
                             ret[i].manufacturer = L"The Wine Project";
                             ret[i].name = get_reg_value( key_instance, L"DeviceDesc" );
-                            ret[i].service = get_reg_value( key_instance, L"Service" );
+                            ret[i].service = service;
                             RegCloseKey( key_instance );
                             if (++i >= nb_allocated)
                             {
@@ -3629,6 +3755,8 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
 
 done:
     RegCloseKey( key_enum );
+    while (nb_interfaces--) free( interfaces[nb_interfaces].instance );
+    free( interfaces );
     if (!i)
     {
         free( ret );

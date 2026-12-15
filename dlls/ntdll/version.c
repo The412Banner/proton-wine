@@ -573,22 +573,65 @@ BOOLEAN WINAPI RtlGetProductInfo(DWORD dwOSMajorVersion, DWORD dwOSMinorVersion,
     return TRUE;
 }
 
+/* AMD's FSR 4 frame generation provider (amdxcffx64.dll, shipped with the AMD
+ * driver) only sets up ML frame generation when RtlGetVersion() reports Windows 11.
+ * Report Windows 11 to that DLL alone when the prefix reports Windows 10; the
+ * application and everything else keep seeing the configured version.
+ * No loader lock here: callers may hold it or be waited on by a thread that does. */
+static BOOL is_amd_fg_provider( void *addr )
+{
+    static const WCHAR provider[] = L"amdxcffx64.dll";
+    static ULONG_PTR cache; /* allocation base of the last caller, bit 0 set for the provider */
+    ULONG_PTR buffer[(sizeof(MEMORY_SECTION_NAME) + 1024 * sizeof(WCHAR)) / sizeof(ULONG_PTR)];
+    MEMORY_SECTION_NAME *name = (MEMORY_SECTION_NAME *)buffer;
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR base, cached;
+    const WCHAR *file, *end, *p;
+    BOOL ret = FALSE;
+
+    if (NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryBasicInformation, &mbi, sizeof(mbi), NULL )
+            || mbi.Type != MEM_IMAGE)
+        return FALSE;
+    base = (ULONG_PTR)mbi.AllocationBase;
+    cached = *(volatile ULONG_PTR *)&cache;
+    if ((cached & ~(ULONG_PTR)1) == base) return cached & 1;
+
+    if (!NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryMappedFilenameInformation,
+                               name, sizeof(buffer), NULL ))
+    {
+        file = name->SectionFileName.Buffer;
+        end = file + name->SectionFileName.Length / sizeof(WCHAR);
+        for (p = file; p < end; p++) if (*p == '\\') file = p + 1;
+        ret = end - file == ARRAY_SIZE(provider) - 1 && !wcsnicmp( file, provider, ARRAY_SIZE(provider) - 1 );
+    }
+    if (ret) TRACE( "reporting Windows 11 to %s\n", debugstr_w(provider) );
+    *(volatile ULONG_PTR *)&cache = base | ret;
+    return ret;
+}
+
 /***********************************************************************
  *         RtlGetVersion   (NTDLL.@)
  */
 NTSTATUS WINAPI RtlGetVersion( RTL_OSVERSIONINFOEXW *info )
 {
-    info->dwMajorVersion = current_version->dwMajorVersion;
-    info->dwMinorVersion = current_version->dwMinorVersion;
-    info->dwBuildNumber  = current_version->dwBuildNumber;
-    info->dwPlatformId   = current_version->dwPlatformId;
-    wcscpy( info->szCSDVersion, current_version->szCSDVersion );
+    const RTL_OSVERSIONINFOEXW *version = current_version;
+
+    if (version->dwPlatformId == VER_PLATFORM_WIN32_NT && version->dwMajorVersion == 10
+            && !version->dwMinorVersion && version->dwBuildNumber < VersionData[WIN11].dwBuildNumber
+            && is_amd_fg_provider( __builtin_return_address(0) ))
+        version = &VersionData[WIN11];
+
+    info->dwMajorVersion = version->dwMajorVersion;
+    info->dwMinorVersion = version->dwMinorVersion;
+    info->dwBuildNumber  = version->dwBuildNumber;
+    info->dwPlatformId   = version->dwPlatformId;
+    wcscpy( info->szCSDVersion, version->szCSDVersion );
     if(info->dwOSVersionInfoSize == sizeof(RTL_OSVERSIONINFOEXW))
     {
-        info->wServicePackMajor = current_version->wServicePackMajor;
-        info->wServicePackMinor = current_version->wServicePackMinor;
-        info->wSuiteMask        = current_version->wSuiteMask;
-        info->wProductType      = current_version->wProductType;
+        info->wServicePackMajor = version->wServicePackMajor;
+        info->wServicePackMinor = version->wServicePackMinor;
+        info->wSuiteMask        = version->wSuiteMask;
+        info->wProductType      = version->wProductType;
     }
     return STATUS_SUCCESS;
 }

@@ -97,5 +97,6 @@ SOURCES = \
 	shlmenu.c \
 	shlview.c \
 	shlview_cmenu.c \
+	shlview_sort.c \
 	shpolicy.c \
 	systray.c

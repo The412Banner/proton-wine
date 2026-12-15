@@ -730,7 +730,22 @@ static const struct property_desc device_properties[] =
 static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
 {
     if (!memcmp( &DEVPKEY_Device_InstanceId, &prop->key, sizeof(prop->key) ))
-        return return_property_string( prop, dev->instance );
+    {
+        WCHAR id[MAX_DEVICE_ID_LEN];
+        UINT len = swprintf( id, ARRAY_SIZE(id), L"%s", dev->enumerator );
+        if (*dev->device) len += swprintf( id + len, ARRAY_SIZE(id) - len, L"\\%s", dev->device );
+        if (*dev->instance) swprintf( id + len, ARRAY_SIZE(id) - len, L"\\%s", dev->instance );
+        return return_property_string( prop, id );
+    }
+    if (!memcmp( &DEVPKEY_NAME, &prop->key, sizeof(prop->key) ))
+    {
+        /* the display name is the friendly name, falling back to the device description */
+        DWORD size = *prop->size;
+        LSTATUS err = query_named_property( hkey, L"FriendlyName", DEVPROP_TYPE_STRING, prop );
+        if (err != ERROR_NOT_FOUND) return err;
+        *prop->size = size;
+        return query_named_property( hkey, L"DeviceDesc", DEVPROP_TYPE_STRING, prop );
+    }
 
     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
     {

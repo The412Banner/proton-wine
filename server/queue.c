@@ -2343,6 +2343,20 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
 
     if (send_flags & SEND_HWMSG_NO_MSG) return 0;
 
+    /* a relative move against the clip rectangle doesn't move the cursor, so
+     * don't send WM_MOUSEMOVE for it, as for absolute moves (Lords of Magic
+     * scrolls its map slowly while it gets them with the cursor at an edge) */
+    if ((flags & MOUSEEVENTF_MOVE) && !(flags & MOUSEEVENTF_ABSOLUTE))
+    {
+        struct rectangle clip = desktop_shm->cursor.clip;
+        int clip_x = max( min( x, clip.right - 1 ), clip.left );
+        int clip_y = max( min( y, clip.bottom - 1 ), clip.top );
+
+        if (clip_x == desktop_shm->cursor.x && clip_y == desktop_shm->cursor.y &&
+            (!win || desktop->cursor_win == win))
+            flags &= ~MOUSEEVENTF_MOVE;
+    }
+
     for (i = 0; i < ARRAY_SIZE( messages ); i++)
     {
         if (!messages[i]) continue;

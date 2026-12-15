@@ -47,6 +47,7 @@ extern ULONG_PTR set_icon_param( HICON handle, const struct free_icon_params *pa
 /* dce.c */
 extern struct window_surface dummy_surface;
 extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, UINT monitor_dpi,
+                                   const RECT *monitor_visible, const RECT *monitor_contents,
                                    struct window_surface **window_surface );
 extern struct window_surface *get_driver_window_surface( struct window_surface *surface, UINT monitor_dpi );
 extern void erase_now( HWND hwnd, UINT rdw_flags );
@@ -59,6 +60,7 @@ extern void register_window_surface( struct window_surface *old,
 extern void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
 
 extern int force_present_to_surface( const RECT *win_rect );
+extern BOOL window_keeps_surface_for_children( HWND hwnd );
 
 /* defwnd.c */
 extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
@@ -187,6 +189,7 @@ extern HRGN map_dpi_region( HRGN region, UINT dpi_from, UINT dpi_to );
 extern struct window_rects map_dpi_window_rects( struct window_rects rects, UINT dpi_from, UINT dpi_to );
 extern RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to );
 extern RECT map_rect_virt_to_raw( RECT rect, UINT dpi_from );
+extern POINT map_point_raw_to_virt( POINT pt, UINT dpi_to );
 extern struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UINT dpi_from );
 extern POINT point_phys_to_win_dpi( HWND hwnd, POINT pt );
 extern POINT point_thread_to_win_dpi( HWND hwnd, POINT pt );
@@ -194,6 +197,7 @@ extern RECT rect_thread_to_win_dpi( HWND hwnd, RECT rect );
 extern HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi );
 extern MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi );
 extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
+extern BOOL get_raw_monitor_rect( const RECT *raw_rect, RECT *monitor_rect );
 extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, UINT *raw_dpi );
 extern BOOL update_display_cache( BOOL force );
 extern void reset_monitor_update_serial(void);
@@ -205,6 +209,7 @@ extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_m
 extern BOOL get_float_gamma_ramp( float *ramp, LONG *serial );
 extern BOOL get_global_gamma_ramp( void *data );
 extern BOOL set_global_gamma_ramp( void *data );
+extern BOOL fs_hack_is_fsr(BOOL *lite, float *sharpness);
 
 extern void fixup_device_id( const struct pci_id **pci_id );
 
@@ -262,6 +267,7 @@ extern NTSTATUS d3dkmt_destroy_sync( D3DKMT_HANDLE local );
 /* opengl.c */
 
 extern BOOL get_opengl_gpus( struct list *gpus );
+extern void opengl_flush_front_buffer(void);
 
 /* winstation.c */
 

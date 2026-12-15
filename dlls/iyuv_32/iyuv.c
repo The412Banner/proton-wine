@@ -42,8 +42,17 @@ static HINSTANCE IYUV_32_module;
 
 #define FOURCC_I420 mmioFOURCC('I', '4', '2', '0')
 #define FOURCC_IYUV mmioFOURCC('I', 'Y', 'U', 'V')
+#define FOURCC_YVU9 mmioFOURCC('Y', 'V', 'U', '9')
 
 #define compare_fourcc(fcc1, fcc2) (((fcc1) ^ (fcc2)) & ~0x20202020)
+
+/* YVU9 is planar like I420, with 4x4 subsampled chroma and the V plane first
+ * (Close Combat's videos). */
+static BOOL is_supported_fourcc(DWORD fourcc)
+{
+    return !compare_fourcc(fourcc, FOURCC_I420) || !compare_fourcc(fourcc, FOURCC_IYUV) ||
+           !compare_fourcc(fourcc, FOURCC_YVU9);
+}
 
 static inline UINT64 make_uint64(UINT32 high, UINT32 low)
 {
@@ -59,7 +68,7 @@ static LRESULT IYUV_Open(const ICINFO *icinfo)
     if (icinfo && compare_fourcc(icinfo->fccType, ICTYPE_VIDEO))
         return 0;
 
-    if (FAILED(winegstreamer_create_color_converter(&transform)))
+    if (FAILED(winedmo_create_color_converter(&transform)))
         transform = NULL;
 
     return (LRESULT)transform;
@@ -73,7 +82,7 @@ static LRESULT IYUV_DecompressQuery(const BITMAPINFOHEADER *in, const BITMAPINFO
     TRACE("in->width   = %ld\n", in->biWidth);
     TRACE("in->compr   = %#lx\n", in->biCompression);
 
-    if (compare_fourcc(in->biCompression, FOURCC_I420) && compare_fourcc(in->biCompression, FOURCC_IYUV))
+    if (!is_supported_fourcc(in->biCompression))
     {
         TRACE("can't do %#lx decompression\n", in->biCompression);
         return ICERR_BADFORMAT;
@@ -108,7 +117,7 @@ static LRESULT IYUV_DecompressGetFormat(BITMAPINFOHEADER *in, BITMAPINFOHEADER *
 {
     TRACE("ICM_DECOMPRESS_GETFORMAT %p %p\n", in, out);
 
-    if (compare_fourcc(in->biCompression, FOURCC_I420) && compare_fourcc(in->biCompression, FOURCC_IYUV))
+    if (!is_supported_fourcc(in->biCompression))
         return ICERR_BADFORMAT;
 
     if (out)
@@ -167,7 +176,9 @@ static LRESULT IYUV_DecompressBegin(IMFTransform *transform, const BITMAPINFOHEA
     }
 
     if (FAILED(IMFMediaType_SetGUID(input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)) ||
-        FAILED(IMFMediaType_SetGUID(input_type, &MF_MT_SUBTYPE, &MFVideoFormat_I420)))
+        FAILED(IMFMediaType_SetGUID(input_type, &MF_MT_SUBTYPE,
+                                    compare_fourcc(in->biCompression, FOURCC_YVU9) ? &MFVideoFormat_I420
+                                                                                   : &MFVideoFormat_YVU9)))
         goto done;
     if (FAILED(IMFMediaType_SetUINT64(input_type, &MF_MT_FRAME_SIZE, make_uint64(in->biWidth, in->biHeight))))
         goto done;

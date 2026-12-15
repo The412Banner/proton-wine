@@ -39,7 +39,7 @@ MENU_002 MENUEX
 BEGIN
 	POPUP ""
 	BEGIN
-	  POPUP "&View",                0x40   /* Submenus need ids <= FCIDM_SHVIEWLAST so they don't get removed by MergeMenu */
+	  POPUP "&View",                IDM_SHVIEW_VIEW_MENU
 	  BEGIN
 	    MENUITEM "Lar&ge Icons",	FCIDM_SHVIEW_BIGICON
 	    MENUITEM "S&mall Icons",	FCIDM_SHVIEW_SMALLICON
@@ -47,12 +47,15 @@ BEGIN
 	    MENUITEM "&Details",	FCIDM_SHVIEW_REPORTVIEW
 	  END
 	  MENUITEM SEPARATOR
-	  POPUP "Arrange &Icons",       0x41
+	  POPUP "Arrange &Icons",       IDM_SHVIEW_ARRANGE_MENU
 	  BEGIN
-	    MENUITEM "By &Name",	0x30	/* column 0 */
-	    MENUITEM "By &Type",	0x32	/* column 2 */
-	    MENUITEM "By &Size",	0x31	/* ... */
-	    MENUITEM "By &Date",	0x33
+	    MENUITEM "By &Name",	IDM_SHVIEW_SORT_NAME
+	    MENUITEM "By &Type",	IDM_SHVIEW_SORT_TYPE
+	    MENUITEM "By &Size",	IDM_SHVIEW_SORT_SIZE
+	    MENUITEM "By &Date",	IDM_SHVIEW_SORT_DATE
+	    MENUITEM SEPARATOR
+	    MENUITEM "As&cending",	IDM_SHVIEW_SORT_ASCENDING
+	    MENUITEM "D&escending",	IDM_SHVIEW_SORT_DESCENDING
 	    MENUITEM SEPARATOR
 	    MENUITEM "&Auto Arrange",	FCIDM_SHVIEW_AUTOARRANGE
 	  END
@@ -63,11 +66,9 @@ BEGIN
 	  MENUITEM "Paste",		FCIDM_SHVIEW_INSERT
 	  MENUITEM "Paste as Link",	FCIDM_SHVIEW_INSERTLINK
 	  MENUITEM SEPARATOR
-	  POPUP "New",                  0x42
+	  POPUP "New",                  IDM_SHVIEW_NEW_MENU
 	  BEGIN
 	    MENUITEM "New &Folder",	FCIDM_SHVIEW_NEWFOLDER
-	    MENUITEM "New &Link",	FCIDM_SHVIEW_NEWLINK
-	    MENUITEM SEPARATOR
 	  END
 	  MENUITEM SEPARATOR
 	  MENUITEM "Properties",	FCIDM_SHVIEW_PROPERTIES

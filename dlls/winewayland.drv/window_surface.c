@@ -149,7 +149,7 @@ static BOOL wayland_gdi_overlay_slot_create(struct wayland_gdi_overlay_slot *slo
     }
 
     status = NtMapViewOfSection(slot->section, GetCurrentProcess(), &slot->bits, 0, 0, NULL,
-                                &view_size, ViewUnmap, 0, PAGE_READWRITE);
+                                &view_size, ViewUnmap, MEM_TOP_DOWN, PAGE_READWRITE);
     if (status)
     {
         WARN("failed to map GDI overlay shm section status %#x\n", status);
@@ -241,8 +241,10 @@ static BOOL wayland_gdi_overlay_ensure_channel(HWND hwnd, struct wayland_gdi_ove
         return FALSE;
     }
 
-    producer_id = InterlockedIncrement64(&gdi_overlay_next_producer_id);
-    if (!producer_id) producer_id = InterlockedIncrement64(&gdi_overlay_next_producer_id);
+    /* Unique across processes: the consumer keeps a dead producer's slots
+     * cached under its id, and a replacement process must not reuse it. */
+    producer_id = ((UINT64)GetCurrentProcessId() << 32) |
+                  (UINT32)InterlockedIncrement64(&gdi_overlay_next_producer_id);
     producer->producer_unique_id = producer_id;
     producer->channel_fd = fd;
     TRACE("gdi_overlay hwnd=%p opened producer channel fd=%d producer=%s\n",
@@ -1042,6 +1044,42 @@ static void clear_pixel_region(struct wayland_shm_buffer *buffer, HRGN region)
     free(rgndata);
 }
 
+/* Give the pixels of a region the constant alpha of a layered window,
+ * premultiplied as wl_shm wants them. The window's own alpha bits are not
+ * used: it isn't drawn with per-pixel alpha. */
+static void apply_global_alpha(struct wayland_shm_buffer *buffer, HRGN region, BYTE alpha)
+{
+    RGNDATA *rgndata = get_region_data(region);
+    RECT buffer_rect = {0, 0, buffer->width, buffer->height};
+    RECT *rgn_rect, *rgn_rect_end;
+
+    if (!rgndata) return;
+
+    rgn_rect = (RECT *)rgndata->Buffer;
+    rgn_rect_end = rgn_rect + rgndata->rdh.nCount;
+
+    for (; rgn_rect < rgn_rect_end; rgn_rect++)
+    {
+        RECT rect;
+        int x, y;
+
+        if (!intersect_rect(&rect, rgn_rect, &buffer_rect)) continue;
+
+        for (y = rect.top; y < rect.bottom; y++)
+        {
+            UINT32 *pixel = (UINT32 *)buffer->map_data + (size_t)y * buffer->width;
+
+            for (x = rect.left; x < rect.right; x++)
+                pixel[x] = (UINT32)alpha << 24 |
+                           ((pixel[x] >> 16 & 0xff) * alpha / 255) << 16 |
+                           ((pixel[x] >> 8 & 0xff) * alpha / 255) << 8 |
+                           (pixel[x] & 0xff) * alpha / 255;
+        }
+    }
+
+    free(rgndata);
+}
+
 static void wayland_shm_buffer_clear_outside_clip(struct wayland_shm_buffer *buffer,
                                                   const RECT *dirty, HRGN clip_region)
 {
@@ -1175,6 +1213,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
     HRGN copy_from_window_region = NULL;
     HRGN self_paint_clip = NULL, clip_region = window_surface->clip_region;
     uint32_t buffer_format;
+    BYTE global_alpha = 0xff;
 
     if (!window_surface->app_painted_full && !window_surface->app_painted_region)
     {
@@ -1213,7 +1252,13 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
         clip_region = self_paint_clip;
     }
 
-    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered) ?
+    /* The constant alpha of a layered window, such as the overlay Qt dims a
+     * window with under a modal dialog, goes in the pixels where the
+     * compositor can't apply it (mutter): the window was opaque, black. */
+    if (!wws->layered && !process_wayland.wp_alpha_modifier_v1 && window_surface->alpha_bits != ~0u)
+        global_alpha = window_surface->alpha_bits >> 24;
+
+    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered || global_alpha != 0xff) ?
                     WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
     if (wws->wayland_buffer_queue->format != buffer_format)
     {
@@ -1270,6 +1315,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
 
     wayland_shm_buffer_copy_data(shm_buffer, color_bits, &surface_rect, copy_from_window_region,
                                  (shape_bits || wws->occlusion_clipped) && !wws->layered);
+    if (global_alpha != 0xff) apply_global_alpha(shm_buffer, copy_from_window_region, global_alpha);
     if (shape_bits) wayland_shm_buffer_copy_shape(shm_buffer, rect, shape_info, shape_bits);
 
     gdi_over_region = window_surface->gdi_over_producer_region;

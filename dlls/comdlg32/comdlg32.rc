@@ -47,6 +47,11 @@ STRINGTABLE
     IDS_LISTVIEW         "List"
     IDS_REPORTVIEW       "Details"
     IDS_TODESKTOP        "Browse to Desktop"
+    IDS_VIEW_MENU        "View"
+    IDS_LARGEICONS       "Lar&ge Icons"
+    IDS_SMALLICONS       "S&mall Icons"
+    IDS_OPEN_BUTTON      "&Open"
+    IDS_OPEN_READONLY    "Open as &read-only"
 }
 
 STRINGTABLE

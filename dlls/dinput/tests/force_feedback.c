@@ -1904,6 +1904,66 @@ static void test_condition_effect( IDirectInputDevice8W *device, HANDLE file, DW
     set_hid_expect( file, NULL, 0 );
 }
 
+static void test_effect_user_offsets( IDirectInputDevice8W *device, DWORD version )
+{
+    DIOBJECTDATAFORMAT objects[] =
+    {
+        {&GUID_XAxis, 0x100, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE( 0 ), DIDOI_ASPECTPOSITION},
+        {&GUID_Button, 0x104, DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE( 0 ), DIDOI_FFEFFECTTRIGGER},
+    };
+    DIDATAFORMAT format =
+    {
+        .dwSize = sizeof(DIDATAFORMAT),
+        .dwObjSize = sizeof(DIOBJECTDATAFORMAT),
+        .dwFlags = DIDF_ABSAXIS,
+        .dwDataSize = 0x108,
+        .dwNumObjs = ARRAY_SIZE(objects),
+        .rgodf = objects,
+    };
+    DIEFFECT desc = {0}, get = {0};
+    IDirectInputEffect *effect = NULL;
+    DWORD axis = 0x100, trigger = 0x104, got_axis = 0;
+    HRESULT hr;
+
+    hr = IDirectInputDevice8_SetDataFormat( device, &format );
+    ok( hr == DI_OK, "SetDataFormat returned %#lx\n", hr );
+    if (FAILED(hr)) goto done;
+
+    hr = IDirectInputDevice8_CreateEffect( device, &GUID_ConstantForce, NULL, &effect, NULL );
+    ok( hr == DI_OK, "CreateEffect returned %#lx\n", hr );
+    if (FAILED(hr)) goto done;
+
+    desc.dwSize = version >= 0x700 ? sizeof(DIEFFECT_DX6) : sizeof(DIEFFECT_DX5);
+    desc.dwFlags = DIEFF_OBJECTOFFSETS;
+    desc.dwTriggerButton = trigger;
+    desc.cAxes = 1;
+    desc.rgdwAxes = &axis;
+    hr = IDirectInputEffect_SetParameters( effect, &desc,
+                                           DIEP_AXES | DIEP_TRIGGERBUTTON | DIEP_NODOWNLOAD );
+    ok( hr == DI_DOWNLOADSKIPPED, "SetParameters returned %#lx\n", hr );
+
+    get.dwSize = desc.dwSize;
+    get.dwFlags = DIEFF_OBJECTOFFSETS;
+    get.cAxes = 1;
+    get.rgdwAxes = &got_axis;
+    hr = IDirectInputEffect_GetParameters( effect, &get, DIEP_AXES );
+    ok( hr == DI_OK, "GetParameters returned %#lx\n", hr );
+    ok( got_axis == axis, "got axis %#lx expected %#lx\n", got_axis, axis );
+
+    memset( &get, 0, sizeof(get) );
+    get.dwSize = desc.dwSize;
+    get.dwFlags = DIEFF_OBJECTOFFSETS;
+    hr = IDirectInputEffect_GetParameters( effect, &get, DIEP_TRIGGERBUTTON );
+    ok( hr == DI_OK, "GetParameters returned %#lx\n", hr );
+    ok( get.dwTriggerButton == trigger, "got trigger %#lx expected %#lx\n",
+        get.dwTriggerButton, trigger );
+
+done:
+    if (effect) IDirectInputEffect_Release( effect );
+    hr = IDirectInputDevice8_SetDataFormat( device, &c_dfDIJoystick2 );
+    ok( hr == DI_OK, "SetDataFormat returned %#lx\n", hr );
+}
+
 static void test_constantforce_effect( IDirectInputDevice8W *device, HANDLE file, DWORD version )
 {
     struct hid_expect expect_create_0[] =
@@ -3643,6 +3703,8 @@ static BOOL test_force_feedback_joystick( DWORD version )
     hr = IDirectInputDevice8_Unacquire( device );
     ok( hr == DI_OK, "Unacquire returned: %#lx\n", hr );
     set_hid_expect( file, NULL, 0 );
+
+    test_effect_user_offsets( device, version );
 
     ref = IDirectInputDevice8_Release( device );
     ok( ref == 0, "Release returned %ld\n", ref );

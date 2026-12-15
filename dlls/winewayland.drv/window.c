@@ -37,6 +37,7 @@
 #include "wine/hwnd_dmabuf.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+WINE_DECLARE_DEBUG_CHANNEL(focus);
 
 
 static int wayland_win_data_cmp_rb(const void *key,
@@ -52,6 +53,8 @@ static int wayland_win_data_cmp_rb(const void *key,
 }
 
 static pthread_mutex_t win_data_mutex;
+/* a WM_WAYLAND_MINIMIZE was posted, see wayland_minimize_overdue() */
+static LONG minimize_waiting;
 static struct rb_tree win_data_rb = { wayland_win_data_cmp_rb };
 static BOOL window_surface_configure_blocks_dmabuf(HWND hwnd);
 static BOOL window_surface_has_requested_configure(HWND hwnd);
@@ -73,6 +76,9 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct 
 {
     struct wayland_win_data *data;
     struct rb_entry *rb_entry;
+    COLORREF key;
+    DWORD flags;
+    BYTE alpha;
     HWND parent;
 
     /* Don't create win data for desktop or HWND_MESSAGE windows. */
@@ -86,7 +92,8 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct 
     data->rects = *rects;
     data->ime_enabled = FALSE;
     data->num_ime_children = 0;
-    data->alpha_multiplier = UINT32_MAX;
+    if (!NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) flags = 0;
+    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
     list_init(&data->client_surfaces);
 
     pthread_mutex_lock(&win_data_mutex);
@@ -105,6 +112,23 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct 
     return data;
 }
 
+/* number of popups not recreated where they were dismissed, see
+ * xdg_popup_handle_done(); protected by win_data_mutex */
+static unsigned int suppressed_popup_count;
+
+/***********************************************************************
+ *           wayland_win_data_set_popup_suppressed
+ *
+ * Must be called with win_data_mutex held.
+ */
+void wayland_win_data_set_popup_suppressed(struct wayland_win_data *data, BOOL suppressed)
+{
+    if (data->popup_suppressed == !!suppressed) return;
+    data->popup_suppressed = !!suppressed;
+    if (suppressed) suppressed_popup_count++;
+    else suppressed_popup_count--;
+}
+
 /***********************************************************************
  *           wayland_win_data_destroy
  */
@@ -113,6 +137,8 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
     struct wayland_client_surface *client, *next;
 
     TRACE("hwnd=%p\n", data->hwnd);
+
+    wayland_win_data_set_popup_suppressed(data, FALSE);
 
     LIST_FOR_EACH_ENTRY_SAFE(client, next, &data->client_surfaces,
                              struct wayland_client_surface, hwnd_entry)
@@ -169,6 +195,253 @@ void wayland_win_data_release(struct wayland_win_data *data)
 }
 
 /***********************************************************************
+ *           wayland_win_data_for_each_nolock
+ *
+ * Call a function for the data of every window.
+ * Must be called with win_data_mutex held.
+ */
+void wayland_win_data_for_each_nolock(void (*callback)(struct wayland_win_data *data, void *context),
+                                      void *context)
+{
+    struct wayland_win_data *data;
+
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+        callback(data, context);
+}
+
+struct client_stack_hwnds
+{
+    HWND *hwnds;
+    UINT count;
+    UINT size;
+};
+
+/* Windows that have a presentation owner, attached or not. */
+static void client_stack_hwnds_collect(struct wayland_win_data *data, void *context)
+{
+    struct client_stack_hwnds *list = context;
+    HWND *hwnds;
+
+    if (!data->client_surface) return;
+    if (list->count == list->size)
+    {
+        UINT size = list->size ? list->size * 2 : 16;
+        if (!(hwnds = realloc(list->hwnds, size * sizeof(*hwnds)))) return;
+        list->hwnds = hwnds;
+        list->size = size;
+    }
+    list->hwnds[list->count++] = data->hwnd;
+}
+
+/* Count the windows recorded for a toplevel, and forget them. */
+static void client_stack_clear(struct wayland_win_data *data, void *context)
+{
+    struct { HWND toplevel; UINT count; } *clear = context;
+
+    if (data->client_stack_toplevel != clear->toplevel) return;
+    data->client_stack_toplevel = NULL;
+    data->client_stack_pos = 0;
+    clear->count++;
+}
+
+/* All descendants of a window, in one server request: each one followed by
+ * its own descendants, siblings from the top one down. */
+static HWND *get_window_descendants(HWND hwnd, ULONG *count)
+{
+    ULONG size = 256;
+    NTSTATUS status;
+    HWND *list;
+    UINT tries;
+
+    /* The list can grow between the requests: retry a few times. */
+    for (tries = 0; tries < 4; tries++)
+    {
+        if (!(list = malloc(size * sizeof(*list)))) return NULL;
+        status = NtUserBuildHwndList(0, hwnd, TRUE, FALSE, 0, size, list, count);
+        if (!status)
+        {
+            (*count)--;  /* the list ends with HWND_BOTTOM */
+            return list;
+        }
+        free(list);
+        if (status != STATUS_BUFFER_TOO_SMALL) return NULL;
+        size = *count;
+    }
+    return NULL;
+}
+
+struct client_stack_window
+{
+    HWND hwnd;
+    ULONG index;         /* in the list of the toplevel's descendants */
+    HWND ancestors[64];  /* its ancestors below the toplevel */
+    UINT ancestor_count;
+};
+
+/* Find where a window of the toplevel is: its index in the list of
+ * descendants and its ancestors. FALSE if it's not one of its windows. */
+static BOOL client_stack_window_init(struct client_stack_window *win, HWND hwnd, HWND toplevel,
+                                     const HWND *descendants, ULONG count)
+{
+    HWND parent;
+
+    win->hwnd = hwnd;
+    win->index = 0;
+    win->ancestor_count = 0;
+    if (hwnd == toplevel) return TRUE;
+
+    while (win->index < count && descendants[win->index] != hwnd) win->index++;
+    if (win->index == count) return FALSE;
+
+    for (parent = NtUserGetAncestor(hwnd, GA_PARENT); parent != toplevel;
+         parent = NtUserGetAncestor(parent, GA_PARENT))
+    {
+        if (!parent || win->ancestor_count == ARRAY_SIZE(win->ancestors)) return FALSE;
+        win->ancestors[win->ancestor_count++] = parent;
+    }
+    return TRUE;
+}
+
+static BOOL client_stack_window_has_ancestor(const struct client_stack_window *win, HWND ancestor)
+{
+    UINT i;
+
+    for (i = 0; i < win->ancestor_count; i++) if (win->ancestors[i] == ancestor) return TRUE;
+    return FALSE;
+}
+
+/* Whether a is painted below b: the toplevel below all its windows, a window
+ * below its descendants, otherwise the one in the lower sibling branch, which
+ * comes later in the list of descendants. */
+static BOOL client_stack_window_below(const struct client_stack_window *a,
+                                      const struct client_stack_window *b, HWND toplevel)
+{
+    if (a->hwnd == toplevel) return TRUE;
+    if (b->hwnd == toplevel) return FALSE;
+    if (client_stack_window_has_ancestor(b, a->hwnd)) return TRUE;
+    if (client_stack_window_has_ancestor(a, b->hwnd)) return FALSE;
+    return a->index > b->index;
+}
+
+/***********************************************************************
+ *           update_client_stack_order
+ *
+ * Stack the client surfaces of a toplevel's windows below its surface in the
+ * Win32 Z order of the windows, bottom to top: the toplevel, a parent below
+ * its children, a lower sibling's branch below a higher one's.
+ * Only the presentation owner of each window is moved; the order among the
+ * presenters of one window is left as it is.
+ *
+ * Done only when the Z order changed or a client surface was attached since
+ * the last time, and the surface is committed only when the order differs.
+ * It is done here on the window thread to keep the server requests and the
+ * USER lock off render threads, which restack in the recorded order while
+ * holding win_data_mutex. Must be called without win_data_mutex held.
+ */
+static void update_client_stack_order(HWND toplevel, BOOL zorder_changed)
+{
+    struct client_stack_hwnds list = {0};
+    struct { HWND toplevel; UINT count; } clear = { toplevel, 0 };
+    struct wayland_win_data *data, *toplevel_data = NULL;
+    struct client_stack_window *order = NULL, win;
+    HWND *descendants = NULL;
+    ULONG descendant_count = 0;
+    UINT i, j, count = 0;
+    BOOL dirty = FALSE, changed, placed = FALSE;
+
+    if (!toplevel) return;
+
+    if (!(data = wayland_win_data_get(toplevel))) return;
+    if (data->wayland_surface && (zorder_changed || data->client_stack_dirty))
+    {
+        dirty = data->client_stack_dirty;
+        data->client_stack_dirty = FALSE;
+        wayland_win_data_for_each_nolock(client_stack_hwnds_collect, &list);
+    }
+    wayland_win_data_release(data);
+    /* Nothing to order unless there are two of them. */
+    if (list.count < 2)
+    {
+        free(list.hwnds);
+        return;
+    }
+
+    /* Windows with presentation owners, bottom to top. Those of other
+     * toplevels, or that are no longer windows, are left out. */
+    if (!(order = malloc(list.count * sizeof(*order))) ||
+        !(descendants = get_window_descendants(toplevel, &descendant_count)))
+    {
+        /* Try again on the next window change. */
+        if (dirty && (data = wayland_win_data_get(toplevel)))
+        {
+            data->client_stack_dirty = TRUE;
+            wayland_win_data_release(data);
+        }
+        goto done;
+    }
+    for (i = 0; i < list.count; i++)
+    {
+        if (!client_stack_window_init(&win, list.hwnds[i], toplevel, descendants, descendant_count))
+            continue;
+        /* Insertion sort, bottom to top. */
+        for (j = count; j > 0 && client_stack_window_below(&win, &order[j - 1], toplevel); j--)
+            order[j] = order[j - 1];
+        order[j] = win;
+        count++;
+    }
+
+    pthread_mutex_lock(&win_data_mutex);
+    /* The order changed if a window moved, or one was added or removed. */
+    changed = dirty;
+    for (i = 0; i < count; i++)
+    {
+        if (!(data = wayland_win_data_get_nolock(order[i].hwnd))) continue;
+        if (data->client_stack_toplevel != toplevel || data->client_stack_pos != i + 1) changed = TRUE;
+    }
+    wayland_win_data_for_each_nolock(client_stack_clear, &clear);
+    if (clear.count != count) changed = TRUE;
+    /* A single client surface of this toplevel has nothing to be ordered against. */
+    if (count < 2) changed = FALSE;
+    for (i = 0; i < count; i++)
+    {
+        if (!(data = wayland_win_data_get_nolock(order[i].hwnd))) continue;
+        data->client_stack_toplevel = toplevel;
+        data->client_stack_pos = i + 1;
+    }
+    if (changed && (toplevel_data = wayland_win_data_get_nolock(toplevel)) &&
+        toplevel_data->wayland_surface &&
+        !wayland_surface_can_restack_clients(toplevel_data->wayland_surface))
+    {
+        /* Minimized: restack them on the next window change, when restored. */
+        toplevel_data->client_stack_dirty = TRUE;
+    }
+    else if (changed && toplevel_data && toplevel_data->wayland_surface)
+    {
+        for (i = 0; i < count; i++)
+        {
+            if (!(data = wayland_win_data_get_nolock(order[i].hwnd)) || !data->client_surface) continue;
+            TRACE("toplevel=%p %u/%u hwnd=%p\n", toplevel, i + 1, count, order[i].hwnd);
+            if (wayland_surface_restack_client(toplevel_data->wayland_surface, data->client_surface))
+                placed = TRUE;
+        }
+        /* Stacking is double-buffered on the parent. */
+        if (placed) wl_surface_commit(toplevel_data->wayland_surface->wl_surface);
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+
+done:
+    free(descendants);
+    free(order);
+    free(list.hwnds);
+}
+
+static BOOL is_zorder_change(UINT swp_flags)
+{
+    /* The window moved in the Z order, or was shown or hidden. */
+    return !(swp_flags & SWP_NOZORDER) || (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW));
+}
+
+/***********************************************************************
  *           wayland_win_data_clear_owned_popups
  *
  * Clear the role of the xdg_popups parented to the owner window surface.
@@ -190,6 +463,34 @@ void wayland_win_data_clear_owned_popups(HWND owner)
 
         TRACE("clearing popup hwnd=%p before owner hwnd=%p\n", data->hwnd, owner);
         wayland_surface_clear_role(surface);
+        NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+/***********************************************************************
+ *           wayland_win_data_update_subsurfaces
+ *
+ * Subsurfaces are not shown once their parent wl_surface is destroyed, as
+ * when a toplevel starts over with a new surface on restore. Have the windows
+ * attached to it update their surface: wayland_surface_make_subsurface()
+ * attaches them to the new surface of the parent.
+ */
+void wayland_win_data_update_subsurfaces(HWND parent)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+
+    /* the caller may or may not hold the (recursive) lock */
+    pthread_mutex_lock(&win_data_mutex);
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (data->hwnd == parent || !(surface = data->wayland_surface)) continue;
+        if (surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE || !surface->wl_subsurface ||
+            surface->toplevel_hwnd != parent)
+            continue;
+
+        TRACE("updating subsurface hwnd=%p of destroyed parent hwnd=%p\n", data->hwnd, parent);
         NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
     }
     pthread_mutex_unlock(&win_data_mutex);
@@ -257,10 +558,17 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     DWORD style, exstyle;
     BOOL fullscreen;
 
-    conf->rect = data->rects.visible;
-    conf->window_rect = data->rects.window;
-    conf->client_rect = data->rects.client;
     style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
+    /* The rectangles of a minimized window are those of its icon, 160x31 and
+     * off screen. Keep the ones the window had: the compositor resizes a
+     * toplevel around its center, and placed the window elsewhere once it
+     * was restored (the Vermintide 2 launcher went to the top left on KWin). */
+    if (!(style & WS_MINIMIZE) || IsRectEmpty(&conf->window_rect))
+    {
+        conf->rect = data->rects.visible;
+        conf->window_rect = data->rects.window;
+        conf->client_rect = data->rects.client;
+    }
     exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
     conf->exstyle = exstyle;
     fullscreen = wayland_win_data_is_fullscreen(data, style);
@@ -291,10 +599,14 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     }
 
     /* A frame removal and fullscreen resize may arrive in separate WindowPos
-     * updates, leaving the cached client rect with the old frame insets. */
+     * updates, leaving the cached client rect with the old frame insets.
+     * Without a frame the client area is the window rect, which is not the
+     * visible rect when an exclusive fullscreen window keeps the aspect
+     * ratio of an emulated display mode (e.g. an 800x600 mode pillarboxed on
+     * a 3840x2160 monitor). */
     if ((window_state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
         !(style & (WS_CAPTION | WS_THICKFRAME)))
-        conf->client_rect = conf->rect;
+        conf->client_rect = conf->window_rect;
 
     conf->resizeable = (style & WS_THICKFRAME) && !fullscreen;
     conf->state = window_state;
@@ -326,6 +638,23 @@ static BOOL should_keep_minimized_toplevel_mapped(struct wayland_surface *surfac
 {
     if (!surface || surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL) return FALSE;
     return !!(style & WS_MINIMIZE);
+}
+
+/* The rectangle of a minimized window is that of its icon, which is never on
+ * screen. Where the window is, and how large, shows in the position that it
+ * is restored to. Returns FALSE if that is not on screen either. */
+static BOOL get_minimized_window_restore_rect(HWND hwnd, RECT *rect)
+{
+    WINDOWPLACEMENT placement = {.length = sizeof(placement)};
+    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+    BOOL ret;
+
+    ret = NtUserGetWindowPlacement(hwnd, &placement) &&
+          !IsRectEmpty(&placement.rcNormalPosition) &&
+          rect_intersects_virtual_screen(&placement.rcNormalPosition);
+    NtUserSetThreadDpiAwarenessContext(context);
+    if (ret) *rect = placement.rcNormalPosition;
+    return ret;
 }
 
 static BOOL is_menu_popup_candidate_style(DWORD style, DWORD exstyle)
@@ -374,6 +703,27 @@ static HWND get_fullscreen_backing_parent(HWND hwnd, HWND insert_after, BOOL ful
     return parent;
 }
 
+static BOOL wayland_surface_is_client_decorated(struct wayland_surface *surface);
+
+/* A minimized window that is owned by a hidden window and isn't a
+ * WS_EX_APPWINDOW, like a WPF window with ShowInTaskbar=false, has no task
+ * bar button on Windows, and only its own thread can restore it. A
+ * compositor shows its minimized toplevel all the same, and brings it back
+ * without asking the application: the Vermintide 2 launcher, which waits for
+ * the game without handling messages once it minimized itself, came back
+ * over the game on KWin as an empty window with its Play button, whenever
+ * the game lost the focus. Such a window has no toplevel until it is
+ * restored. The windows attached to it stay attached to its wl_surface, and
+ * are hidden with it. */
+static BOOL is_minimized_with_hidden_owner(HWND hwnd, DWORD style, DWORD exstyle)
+{
+    HWND owner;
+
+    if (!(style & WS_MINIMIZE) || (exstyle & WS_EX_APPWINDOW)) return FALSE;
+    if (!(owner = NtUserGetWindowRelative(hwnd, GW_OWNER))) return FALSE;
+    return !(NtUserGetWindowLongW(owner, GWL_STYLE) & WS_VISIBLE);
+}
+
 static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data,
                                                     struct wayland_surface *toplevel_surface,
                                                     struct wayland_surface *owner_surface,
@@ -387,7 +737,8 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     struct wayland_client_surface *client = data->client_surface;
     struct wayland_surface *surface;
     enum wayland_surface_role role;
-    BOOL visible, layer_set, keep_minimized_geometry, server_decor = FALSE;
+    BOOL visible, layer_set, keep_minimized_geometry, server_decor = FALSE, new_surface = FALSE;
+    RECT restore_rect;
     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
     DWORD style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
 
@@ -410,9 +761,14 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         (client || wayland_surface_has_hwnd_dmabuf_content(surface)))
         visible = TRUE;
 
+    /* A window that is minimized before it had a toplevel role gets one all
+     * the same (a program that is started minimized, a game that minimizes
+     * itself before its first frame): without it the compositor has no
+     * window, and there is nothing in a task bar to bring it back with. */
     if (visible && !owner_surface && !use_layer_shell && !toplevel_surface &&
         !rect_intersects_virtual_screen(&data->rects.window) &&
-        !should_keep_minimized_toplevel_mapped(surface, style))
+        !should_keep_minimized_toplevel_mapped(surface, style) &&
+        !((style & WS_MINIMIZE) && get_minimized_window_restore_rect(data->hwnd, &restore_rect)))
         visible = FALSE;
 
     if (!visible || (stack_below_parent && !toplevel_surface)) role = WAYLAND_SURFACE_ROLE_NONE;
@@ -426,6 +782,40 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     else if (!IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
     else role = WAYLAND_SURFACE_ROLE_NONE;
 
+    if (role == WAYLAND_SURFACE_ROLE_TOPLEVEL && is_minimized_with_hidden_owner(data->hwnd, style, exstyle))
+    {
+        TRACE("hwnd=%p minimized with a hidden owner, no toplevel\n", data->hwnd);
+        role = WAYLAND_SURFACE_ROLE_NONE;
+    }
+
+    if (data->popup_dismissed)
+    {
+        struct wayland_win_data *owner_data = NULL;
+        BOOL same_place = FALSE;
+
+        if (role == WAYLAND_SURFACE_ROLE_POPUP &&
+            owner_surface->hwnd == data->popup_dismissed_owner &&
+            (owner_data = wayland_win_data_get_nolock(owner_surface->hwnd)))
+        {
+            same_place = EqualRect(&data->rects.window, &data->popup_dismissed_rect) &&
+                         EqualRect(&owner_data->rects.window, &data->popup_dismissed_owner_rect);
+        }
+
+        /* Moved, its owner moved, hidden or no longer a popup: it may be
+         * placed now, so recreate it as usual. */
+        if (!same_place)
+        {
+            data->popup_dismissed = FALSE;
+            wayland_win_data_set_popup_suppressed(data, FALSE);
+        }
+        else if (data->popup_suppressed)
+        {
+            TRACE("hwnd=%p not recreating popup dismissed at %s\n", data->hwnd,
+                  wine_dbgstr_rect(&data->rects.window));
+            role = WAYLAND_SURFACE_ROLE_NONE;
+        }
+    }
+
     if (surface && role == WAYLAND_SURFACE_ROLE_LAYER &&
         (surface->role == WAYLAND_SURFACE_ROLE_NONE ||
          (surface->role == WAYLAND_SURFACE_ROLE_LAYER && !surface->zwlr_layer_surface_v1)))
@@ -436,8 +826,25 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         surface = NULL;
     }
 
+    /* A toplevel that was mapped while its window was minimized is minimized
+     * in the compositor, see ensure_window_surface_contents(), and no request
+     * takes that back. A window that the compositor brings back has the
+     * keyboard focus when it is restored. One that the application restores
+     * itself starts over with a new surface, which the compositor shows as it
+     * would have shown the first. */
+    if (surface && surface->mapped_minimized && !(style & WS_MINIMIZE) &&
+        role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->role == role)
+    {
+        if (process_wayland.keyboard.focused_hwnd != data->hwnd)
+        {
+            TRACE("hwnd=%p restored by the application while the compositor has it minimized\n", data->hwnd);
+            new_surface = TRUE;
+        }
+        surface->mapped_minimized = FALSE;
+    }
+
     /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
-    if (surface && role && surface->role && surface->role != role)
+    if (surface && role && surface->role && (surface->role != role || new_surface))
     {
         /* Make sure any attached client surface is detached before we destroy the surface.
          * They will be reattached when win32u updates them again after WindowPosChanged.
@@ -454,12 +861,20 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
 
     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
 
-    if (!EqualRect(&data->rects.visible, &data->rects.window)
+    /* A window that has its own caption because of the compositor's
+     * decoration mode still asks for server side decorations: the compositor
+     * has not answered that yet, or leaves the decorations to us. */
+    if ((!EqualRect(&data->rects.visible, &data->rects.window) ||
+         (data->managed && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
+          wayland_surface_is_client_decorated(surface)))
         && !NtUserGetProp(data->hwnd, frameless_window_prop)
         && is_decoration_enabled(style, exstyle))
     {
         server_decor = TRUE;
     }
+    /* the rectangles of a minimized window say nothing about its caption */
+    if ((style & WS_MINIMIZE) && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
+        server_decor = surface->server_decoration;
 
     surface->window.visible = visible;
     keep_minimized_geometry = role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
@@ -524,6 +939,23 @@ static BOOL wayland_surface_has_pending_state(struct wayland_surface *surface,
     return FALSE;
 }
 
+/* Whether the compositor has made the window fullscreen without being asked
+ * to (a key binding in Hyprland or labwc, a window menu) and the window goes
+ * along with it. That is not a Win32 state: the window keeps its styles, which
+ * do not say fullscreen, and has been given the size of the output. An
+ * application that gives its window another size leaves the state. */
+static BOOL wayland_surface_has_compositor_fullscreen(struct wayland_surface *surface)
+{
+    const RECT *rect = &surface->window.rect, *conf = &surface->current.rect;
+
+    if (surface->fullscreen_requested) return FALSE;
+    if (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) return FALSE;
+    if (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) return FALSE;
+
+    return rect->right - rect->left == conf->right - conf->left &&
+           rect->bottom - rect->top == conf->bottom - conf->top;
+}
+
 static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
 {
     const RECT *rect = &surface->window.rect;
@@ -552,19 +984,35 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
          * fullscreen, so keep the maximized bit while the window stays
          * fullscreen: unsetting it makes those compositors leave fullscreen
          * and send a tiled configure, which the application sees as a resize. */
+        /* The styles of a window that the compositor made fullscreen do not
+         * say so, and the window state derived from them made us ask the
+         * compositor to leave the state as soon as the window was updated
+         * again after the configure (Battle.net on Hyprland dropped out of
+         * fullscreen on the first toggle). Leave the compositor's choice alone. */
+        BOOL compositor_fullscreen = wayland_surface_has_compositor_fullscreen(surface);
+
+        if (compositor_fullscreen)
+            TRACE("hwnd=%p keeping the fullscreen state the compositor chose\n", surface->hwnd);
+
         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
             (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
             !(surface->window.state & surface->current.state &
-              WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+              WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+            !compositor_fullscreen)
         {
             xdg_toplevel_unset_maximized(surface->xdg_toplevel);
         }
         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+            !compositor_fullscreen)
         {
             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+            wayland_surface_resend_decoration_mode(surface);
             wayland_surface_shortcut_control(surface, FALSE);
             surface->requested_output = NULL;
+            /* a configure that still has the state now may be an older one,
+             * see wayland_surface_config_is_stale_fullscreen() */
+            wayland_surface_leave_fullscreen(surface);
         }
 
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
@@ -579,11 +1027,14 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
             struct wayland_output *output;
             struct wl_output *wl_output = NULL;
 
+            wayland_surface_end_leaving_fullscreen(surface);
             if ((output = wayland_output_for_rect(rect)))
                 wl_output = output->wl_output;
 
             if (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)
             {
+                /* the compositor's own choice, there is nothing to ask for */
+                if (!surface->fullscreen_requested) goto skip_fullscreen;
                 if (surface->requested_output != wl_output)
                 {
                     xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
@@ -602,13 +1053,22 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
             xdg_toplevel_set_fullscreen(surface->xdg_toplevel, wl_output);
             wayland_surface_shortcut_control(surface, TRUE);
             surface->requested_output = wl_output;
+            surface->fullscreen_requested = TRUE;
 
         skip_fullscreen:
             if (output) wayland_output_release(output);
         }
-        if (surface->window.minimized && !surface->comitted.minimized)
+        /* Ask for it from the window thread once the current messages are
+         * handled, see wayland_surface_minimize(). */
+        if (surface->window.minimized && !surface->comitted.minimized &&
+            !surface->minimize_posted)
         {
-            xdg_toplevel_set_minimized(surface->xdg_toplevel);
+            surface->minimize_posted = TRUE;
+            surface->minimize_post_time = NtGetTickCount();
+            NtUserPostMessage(surface->hwnd, WM_WAYLAND_MINIMIZE, 0, 0);
+            /* in case the window thread doesn't get to it */
+            InterlockedExchange(&minimize_waiting, TRUE);
+            wayland_dispatcher_wake();
         }
 
         /* Reset the size hint on state changes, and invalidate the cache so
@@ -621,7 +1081,8 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
             wl_surface_commit(surface->wl_surface);
         }
 
-        surface->comitted.minimized = surface->window.minimized;
+        /* set when the minimize is sent, see wayland_surface_minimize() */
+        if (!surface->window.minimized) surface->comitted.minimized = FALSE;
         surface->comitted.state = surface->window.state;
     }
     else
@@ -629,6 +1090,102 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         /* Keep compositor configures authoritative until promotion. */
         surface->processing.processed = TRUE;
     }
+}
+
+/***********************************************************************
+ *           wayland_surface_minimize
+ *
+ * Ask the compositor to minimize a toplevel whose window is still minimized.
+ *
+ * Wayland has no request to undo a minimize. The compositor takes the
+ * keyboard focus from the window and may drop its fullscreen state, which
+ * the window doesn't get back when it is restored. Some applications
+ * minimize and restore their window right away, which Windows doesn't
+ * show: Warframe does it while it resets its swapchain before it enters
+ * fullscreen, and then minimizes itself for the focus loss. So the request
+ * is made from a posted message, after the window thread is done with the
+ * calls it is in the middle of. Must be called with win_data_mutex held.
+ */
+static void wayland_surface_minimize(struct wayland_surface *surface)
+{
+    surface->minimize_posted = FALSE;
+    if (!surface->xdg_toplevel || !surface->window.minimized || surface->comitted.minimized)
+    {
+        TRACE("hwnd=%p restored before it was minimized\n", surface->hwnd);
+        return;
+    }
+
+    TRACE("hwnd=%p\n", surface->hwnd);
+    xdg_toplevel_set_minimized(surface->xdg_toplevel);
+    surface->comitted.minimized = TRUE;
+    wl_display_flush(process_wayland.wl_display);
+    /* The compositor takes the keyboard focus from a window that it
+     * minimizes, and the leave event takes the foreground from the
+     * window. One that does not have the focus gets no such event.
+     * If it never had the focus it would stay the foreground window:
+     * the focus that it is given when the compositor brings it back
+     * would be no change then, and it would not be restored, see
+     * WAYLAND_GetWindowStateUpdates(). A window that has the focus
+     * is left to its leave event: a state update before that would
+     * restore it, where the application has made another window the
+     * foreground window in the meantime. */
+    if (process_wayland.keyboard.focused_hwnd != surface->hwnd)
+        NtUserPostMessage(surface->hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
+}
+
+/* How long the window thread has to handle WM_WAYLAND_MINIMIZE. */
+#define MINIMIZE_TIMEOUT 250
+
+struct minimize_overdue_context
+{
+    DWORD now;
+    int next; /* ms until the next minimize is due, -1 if none */
+};
+
+static void minimize_overdue_callback(struct wayland_win_data *data, void *context)
+{
+    struct minimize_overdue_context *ctx = context;
+    struct wayland_surface *surface = data->wayland_surface;
+    DWORD waited;
+
+    if (!surface || !surface->minimize_posted) return;
+
+    waited = ctx->now - surface->minimize_post_time;
+    if (waited < MINIMIZE_TIMEOUT)
+    {
+        if (ctx->next == -1 || MINIMIZE_TIMEOUT - waited < ctx->next)
+            ctx->next = MINIMIZE_TIMEOUT - waited;
+        return;
+    }
+
+    TRACE("hwnd=%p WM_WAYLAND_MINIMIZE not handled after %u ms\n", data->hwnd, (UINT)waited);
+    if (surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL) wayland_surface_minimize(surface);
+    else surface->minimize_posted = FALSE;
+}
+
+/***********************************************************************
+ *           wayland_minimize_overdue
+ *
+ * Ask for the minimizes that the window threads didn't get to. A program
+ * may minimize its window and then not handle messages for as long as it
+ * waits for something: the Vermintide 2 launcher waits for the game. The
+ * compositor then kept the window on screen, with the windows attached to
+ * it. Called from the dispatcher thread, returns the time in ms until the
+ * next call is due, or -1.
+ */
+int wayland_minimize_overdue(void)
+{
+    struct minimize_overdue_context ctx = {.next = -1};
+
+    if (!InterlockedExchange(&minimize_waiting, FALSE)) return -1;
+
+    pthread_mutex_lock(&win_data_mutex);
+    ctx.now = NtGetTickCount();
+    wayland_win_data_for_each_nolock(minimize_overdue_callback, &ctx);
+    if (ctx.next != -1) InterlockedExchange(&minimize_waiting, TRUE);
+    pthread_mutex_unlock(&win_data_mutex);
+
+    return ctx.next;
 }
 
 static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
@@ -649,6 +1206,31 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
         break;
     }
 
+    wl_display_flush(process_wayland.wl_display);
+}
+
+/* A surface that gets its subsurface role again (its owner was hidden and
+ * shown, it was attached to another window) starts without a buffer, and the
+ * window is not necessarily painted again: a layered window that the
+ * application updates only when it changes stays invisible (the Vermintide 2
+ * launcher's Play button until the pointer hovers it). Show the last contents. */
+static void wayland_win_data_reattach_subsurface_contents(struct wayland_win_data *data)
+{
+    struct wayland_surface *surface = data->wayland_surface;
+    struct wayland_shm_buffer *shm_buffer = data->window_contents;
+    HRGN damage;
+
+    if (!surface || !shm_buffer || surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE ||
+        !surface->wl_subsurface || wayland_surface_has_buffer(surface))
+        return;
+    if (!wayland_surface_reconfigure(surface)) return;
+    if (!(damage = NtGdiCreateRectRgn(0, 0, shm_buffer->width, shm_buffer->height))) return;
+
+    TRACE("hwnd=%p reattaching the last window contents %p\n", data->hwnd, shm_buffer);
+    wl_surface_set_opaque_region(surface->wl_surface, NULL);
+    wayland_surface_attach_shm(surface, shm_buffer, damage);
+    wl_surface_commit(surface->wl_surface);
+    NtGdiDeleteObjectApp(damage);
     wl_display_flush(process_wayland.wl_display);
 }
 
@@ -977,6 +1559,38 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
     return TRUE;
 }
 
+/* A popup suppressed at its place because its owner was elsewhere: have it
+ * reconsidered once its owner moved, as nothing else may update it. */
+static void retry_suppressed_popup(struct wayland_win_data *data, void *context)
+{
+    HWND owner = context;
+
+    if (!data->popup_suppressed || data->popup_dismissed_owner != owner) return;
+    NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+}
+
+/* Whether a window covers the client area of its owner, a window of this
+ * process, and stays within the owner: it is drawn over the owner like a
+ * part of it, as the overlay Qt dims a window with while one of its modal
+ * dialogs is open. A larger window, such as a fullscreen one, is not. */
+static BOOL covers_owner_client_area(HWND owner, const struct window_rects *rects)
+{
+    const RECT *rect = &rects->window;
+    struct wayland_win_data *data;
+    RECT client, window;
+
+    if (!(data = wayland_win_data_get(owner))) return FALSE;
+    client = data->rects.client;
+    window = data->rects.window;
+    wayland_win_data_release(data);
+
+    return !IsRectEmpty(&client) &&
+           rect->left <= client.left && rect->top <= client.top &&
+           rect->right >= client.right && rect->bottom >= client.bottom &&
+           rect->left >= window.left && rect->top >= window.top &&
+           rect->right <= window.right && rect->bottom <= window.bottom;
+}
+
 /***********************************************************************
  *           WAYLAND_WindowPosChanged
  */
@@ -991,6 +1605,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL tray_menu = swp_flags & WINE_SWP_TRAY_MENU;
     BOOL notification = FALSE;
     BOOL use_layer_shell = FALSE;
+    BOOL attach_to_owner = FALSE;
+    HWND win32_owner;
 
     /* A hit-test owner hint may be one of our own dialogs. Do not invert
      * the Win32 owner chain by turning its owner into an xdg_popup above it. */
@@ -1027,17 +1643,48 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     {
         toplevel = NULL;
         owner = menu_popup_owner ? menu_popup_owner : owner_hint;
+        /* An owned window without WS_POPUP is part of its owner's UI, such as
+         * the transparent overlay a WPF launcher draws its buttons in. As an
+         * xdg_popup it stays above other applications (KWin keeps popups in
+         * its own layer) and on screen when the owner is minimized. */
+        if (!menu_popup_owner && !(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_POPUP) &&
+            (win32_owner = NtUserGetWindowRelative(hwnd, GW_OWNER)))
+        {
+            owner = win32_owner;
+            attach_to_owner = TRUE;
+        }
+        /* So is a popup covering its owner, such as the overlay Qt dims a
+         * window with under a modal dialog. As an xdg_popup it went above the
+         * dialog, a toplevel, which Windows keeps above it (Autodesk Fusion's
+         * New Design dialog hidden behind a black window). */
+        else if ((win32_owner = NtUserGetWindowRelative(hwnd, GW_OWNER)) &&
+                 covers_owner_client_area(win32_owner, new_rects))
+        {
+            owner = win32_owner;
+            attach_to_owner = TRUE;
+        }
     }
 
     TRACE("hwnd %p toplevel %p owner %p owner_hint %p menu_owner %p new_rects %s after %p flags %08x\n",
           hwnd, toplevel, owner, owner_hint, menu_popup_owner, debugstr_window_rects(new_rects),
           insert_after, swp_flags);
 
-    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(data = wayland_win_data_get(hwnd)))
+    {
+        /* Its descendants may still have client surfaces. */
+        update_client_stack_order(NtUserGetAncestor(hwnd, GA_ROOT), is_zorder_change(swp_flags));
+        return;
+    }
     toplevel_data = toplevel && toplevel != hwnd ? wayland_win_data_get_nolock(toplevel) : NULL;
     toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
     owner_data = owner && owner != hwnd ? wayland_win_data_get_nolock(owner) : NULL;
     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+    /* Attach such a window to its mapped owner, like the upstream driver does. */
+    if (attach_to_owner && owner_surface && owner_surface->role != WAYLAND_SURFACE_ROLE_NONE)
+    {
+        toplevel_surface = owner_surface;
+        owner_surface = NULL;
+    }
     /* for it to be a popup, we need a valid xdg surface.
      * Demote to subsurface instead if this condition is not met. */
     if (owner_surface && !owner_surface->xdg_surface)
@@ -1063,6 +1710,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         toplevel_surface = NULL;
     }
 
+    if (suppressed_popup_count && !EqualRect(&data->rects.window, &new_rects->window))
+    {
+        struct wayland_win_data *popup_data;
+
+        RB_FOR_EACH_ENTRY(popup_data, &win_data_rb, struct wayland_win_data, entry)
+            retry_suppressed_popup(popup_data, hwnd);
+    }
     data->rects = *new_rects;
     data->is_fullscreen = fullscreen;
     data->managed = managed;
@@ -1085,10 +1739,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
                                                      backing_parent != NULL))
     {
         wayland_win_data_update_wayland_state(data);
+        wayland_win_data_reattach_subsurface_contents(data);
     }
 
     if (owner_data) wayland_win_data_release(owner_data);
     wayland_win_data_release(data);
+
+    update_client_stack_order(NtUserGetAncestor(hwnd, GA_ROOT), is_zorder_change(swp_flags));
 }
 
 static void wayland_configure_window(HWND hwnd)
@@ -1102,6 +1759,7 @@ static void wayland_configure_window(HWND hwnd)
     DWORD style;
     BOOL needs_enter_size_move = FALSE;
     BOOL needs_exit_size_move = FALSE;
+    BOOL set_directly = FALSE;
     struct wayland_win_data *data;
     RECT rect;
 
@@ -1119,15 +1777,74 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
-    if (!surface->requested.serial)
+    /* A configure from before we asked the compositor to leave the fullscreen
+     * state is not for the window as it is now. Its size and state are not
+     * applied and it is not acknowledged: the window would get the size of
+     * the output, and keep it, as the configure that follows has no size. The
+     * decoration mode that came with it is kept for that one. If none
+     * follows, the compositor keeps the state, and this configure is applied
+     * then, see leaving_fullscreen_sync_done(). */
+    if (surface->requested.serial &&
+        wayland_surface_config_is_stale_fullscreen(surface, &surface->requested))
+    {
+        enum zxdg_toplevel_decoration_v1_mode decor = surface->requested.decor;
+
+        TRACE("hwnd=%p ignoring configure %u, which has the fullscreen state we asked to leave\n",
+              hwnd, surface->requested.serial);
+        surface->leaving_fullscreen_dropped = surface->requested;
+        memset(&surface->requested, 0, sizeof(surface->requested));
+        surface->requested.decor = decor;
+        wayland_win_data_release(data);
+        return;
+    }
+
+    if (surface->requested.serial)
+    {
+        surface->processing = surface->requested;
+        memset(&surface->requested, 0, sizeof(surface->requested));
+    }
+    /* The second pass over a configure that the window was maximized for, see
+     * below. A Win32 maximize makes the window as large as its monitor, with
+     * the caption inside, or as large as the application lets it be. Where the
+     * compositor has taken the decoration and gives the window a whole
+     * output, like cage -d, or KWin for a window without title bar, the part
+     * below the caption is smaller than the configure. Such a configure was
+     * never acked: the window was never shown, or never changed. */
+    else if (surface->processing.serial && surface->processing.processed &&
+             (surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+             !wayland_surface_config_is_compatible(&surface->processing, surface->window.rect,
+                                                   surface->window.state))
+    {
+        TRACE("hwnd=%p window=%s,%#x does not meet the configure it was maximized for, "
+              "setting state and size directly\n", hwnd,
+              wine_dbgstr_rect(&surface->window.rect), surface->window.state);
+        set_directly = TRUE;
+    }
+    else
     {
         TRACE("hwnd=%p requested configure event already handled, returning\n", hwnd);
         wayland_win_data_release(data);
         return;
     }
 
-    surface->processing = surface->requested;
-    memset(&surface->requested, 0, sizeof(surface->requested));
+    /* Windows can't maximize a window without a maximize box or a sizing
+     * frame, and such windows only draw at their own size. Some compositors
+     * maximize new windows anyway (Umbriel's default_maximize), even though
+     * we set their minimum and maximum size to their size: the Guild Wars 2
+     * launcher then became a blank screen-sized window. Unless the
+     * application maximized the window itself, keep its size and ask the
+     * compositor to restore it. */
+    style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+    if ((surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+        !(surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        !(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZE | WS_CHILD)) &&
+        surface->xdg_toplevel)
+    {
+        TRACE("hwnd=%p can't be maximized, asking the compositor to restore it\n", hwnd);
+        surface->processing.state &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+        SetRectEmpty(&surface->processing.rect);
+        xdg_toplevel_unset_maximized(surface->xdg_toplevel);
+    }
 
     state = surface->processing.state;
     /* Ignore size hints if we don't have a state that requires strict
@@ -1138,7 +1855,13 @@ static void wayland_configure_window(HWND hwnd)
      * transitioning from maximized/tiled to a stateless regular window. */
     if ((state & ~WAYLAND_SURFACE_CONFIG_STATE_SUSPENDED) || surface->resizing ||
         (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
-                                   WAYLAND_SURFACE_CONFIG_STATE_TILED)))
+                                   WAYLAND_SURFACE_CONFIG_STATE_TILED)) ||
+        /* A fullscreen state that the compositor chose gave the window the
+         * size of the output; the size it had before only comes back with
+         * this configure. An application that left the state itself has
+         * set the size it wants. */
+        ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+         !surface->fullscreen_requested))
     {
         width = surface->processing.rect.right - surface->processing.rect.left;
         height = surface->processing.rect.bottom - surface->processing.rect.top;
@@ -1146,6 +1869,22 @@ static void wayland_configure_window(HWND hwnd)
     else
     {
         width = height = 0;
+    }
+    /* A configure without the fullscreen state ends our own request for it,
+     * and answers our request to leave it. Not one from before our request
+     * for the state got there, which is for a toplevel that was not
+     * fullscreen yet and a window that still is: a window that gives up its
+     * caption for fullscreen asks for another decoration mode first, and the
+     * compositor answers that with a configure of its own. With the request
+     * taken for ended, the state that follows would count as the compositor's
+     * choice, and the window would get the size of the configure that ends
+     * it. */
+    if (!(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+    {
+        if ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+            !(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+            surface->fullscreen_requested = FALSE;
+        wayland_surface_end_leaving_fullscreen(surface);
     }
 
     if ((state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !surface->resizing)
@@ -1175,6 +1914,7 @@ static void wayland_configure_window(HWND hwnd)
      * are very insistent on a particular fullscreen size (which may not match
      * the monitor size). */
     if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        surface->fullscreen_requested && /* not for a state the compositor chose and leaves again */
         wayland_surface_config_is_compatible(&surface->processing, surface->window.rect,
                                              surface->window.state))
     {
@@ -1193,7 +1933,7 @@ static void wayland_configure_window(HWND hwnd)
     /* Compositors may report fixed-size windows as maximized without enlarging
      * them. Apply the configured geometry directly: SC_MAXIMIZE would instead
      * recalculate a monitor-sized rectangle and spuriously resize the window. */
-    if ((style & WS_THICKFRAME) && !(style & WS_MINIMIZE) &&
+    if ((style & WS_THICKFRAME) && !(style & WS_MINIMIZE) && !set_directly &&
         !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
     {
         if ((state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) && !(style & WS_MAXIMIZE))
@@ -1217,6 +1957,10 @@ static void wayland_configure_window(HWND hwnd)
         TRACE("hwnd=%p queueing state update %#x rect=%s\n", hwnd, state_cmd,
               wine_dbgstr_rect(&rect));
         NtUserPostMessage(hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
+        /* Look at the window again once it is maximized: if that did not give
+         * it the size of the configure, the size is set as it is for a
+         * window that is maximized already. */
+        if (state_cmd == SC_MAXIMIZE) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
         return;
     }
 
@@ -1404,6 +2148,22 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
         return 0;
     }
+    case WM_WAYLAND_RESTACK_CLIENTS:
+        /* A client surface was attached or placed on top by a render thread. */
+        update_client_stack_order(hwnd, FALSE);
+        return 0;
+    case WM_WAYLAND_MINIMIZE:
+    {
+        struct wayland_win_data *data;
+
+        if ((data = wayland_win_data_get(hwnd)))
+        {
+            if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
+                wayland_surface_minimize(data->wayland_surface);
+            wayland_win_data_release(data);
+        }
+        return 0;
+    }
     case WM_WAYLAND_EXPOSE:
         /* Event-thread callbacks use this for exposes that must follow the
          * window-thread lock order. */
@@ -1435,6 +2195,7 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
 
     if (!(data = wayland_win_data_get(hwnd))) return;
 
+    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
     if ((surface = data->wayland_surface))
         wayland_surface_set_opacity(surface, alpha, flags);
     data->layered_attribs_set = TRUE;
@@ -1499,6 +2260,7 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     /* Changing WS_EX_LAYERED resets attributes */
     if (offset == GWL_EXSTYLE && (changed & WS_EX_LAYERED))
     {
+        data->alpha_multiplier = UINT32_MAX;
         if ((surface = data->wayland_surface))
             wayland_surface_set_opacity(surface, 0, 0);
         data->layered_attribs_set = FALSE;
@@ -1589,6 +2351,7 @@ void WAYLAND_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 
     if (!(data = wayland_win_data_get(hwnd))) return;
 
+    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
     if ((surface = data->wayland_surface))
         wayland_surface_set_opacity(surface, alpha, flags);
 
@@ -1645,6 +2408,26 @@ void WAYLAND_ActivateWindow(HWND hwnd, HWND previous)
     wl_display_flush(process_wayland.wl_display);
 }
 
+/* Whether the compositor leaves the decoration of a toplevel to the client.
+ * The decoration mode of a configure goes with its size and state: while a
+ * configure is being applied, the window is measured and resized with the
+ * non-client area of that configure's mode, not of the last one acked. A
+ * compositor that maximizes a window and leaves its decoration to the client,
+ * like cage, got no ack otherwise: with its caption still taken as the
+ * compositor's, the window stayed smaller than the size it was given, and
+ * was never shown. */
+static BOOL wayland_surface_is_client_decorated(struct wayland_surface *surface)
+{
+    const struct wayland_surface_config *config =
+        surface->processing.serial ? &surface->processing : &surface->current;
+    enum zxdg_toplevel_decoration_v1_mode mode = config->decor;
+
+    /* no configure with a mode yet since the window gained its caption */
+    if (!mode && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL) mode = surface->decoration_mode;
+
+    return mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+}
+
 /***********************************************************************
  *           WAYLAND_GetWindowStyleMasks
  */
@@ -1666,7 +2449,7 @@ BOOL WAYLAND_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style,
     if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
     {
         if (!data->managed) ret = FALSE;
-        else if (surface->current.decor == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE)
+        else if (wayland_surface_is_client_decorated(surface))
             ret = FALSE;
     }
 
@@ -1735,10 +2518,20 @@ BOOL WAYLAND_GetWindowStateUpdates(HWND hwnd, UINT *state_cmd, UINT *swp_flags,
 
     /* if the foreground window is not the hwnd then this is a stale focus loss */
     if (!focused_hwnd && old_foreground == hwnd)
-        focused_hwnd = NtUserGetDesktopWindow();
+    {
+        /* With focus loss disabled the leave event doesn't post a state
+         * change, but another update may still be pending: a compositor's
+         * window switcher gives the focus back for a moment, and that enter
+         * is processed after the next leave (Age of Wonders hid its window
+         * on Alt+Tab with WAYLANDDRV_FOCUS_LOSS=0). */
+        if (!wayland_disable_focus_loss()) focused_hwnd = NtUserGetDesktopWindow();
+    }
     else if (focused_hwnd != hwnd) focused_hwnd = NULL;
 
     if (!*foreground && old_foreground != focused_hwnd) *foreground = focused_hwnd;
+
+    TRACE_(focus)("state update %p: foreground %p, host keyboard focus %p -> new foreground %p\n",
+                  hwnd, old_foreground, focused_hwnd, *foreground);
 
     /* we can't track if the host window is minimized or unminimized, but
      * if we have keyboard focus on this window we can treat it as restored.
@@ -1790,9 +2583,11 @@ BOOL WAYLAND_GetWindowMaxTrackSize(HWND hwnd, SIZE *size)
     if ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME) && data->wayland_surface)
         ret = wayland_surface_get_max_track_size(data->wayland_surface, size);
 
-    if (ret)
+    /* xdg-shell constrains visible geometry, not the hidden Win32 frame. A
+     * window that the client decorates has none: data->rects may still have
+     * that of the mode before the configure being applied. */
+    if (ret && !wayland_surface_is_client_decorated(data->wayland_surface))
     {
-        /* xdg-shell constrains visible geometry, not the hidden Win32 frame. */
         SetRect(&rect, 0, 0, size->cx, size->cy);
         rect = window_rect_from_visible(&data->rects, rect);
         size->cx = rect.right - rect.left;
@@ -2012,6 +2807,31 @@ void ensure_window_surface_contents(HWND hwnd)
             /* Producer content already visible: do not create a fallback
              * window surface that could replace its carrier with default pixels. */
             if (!data->window_contents && !has_dmabuf_content) expose = TRUE;
+
+            /* A toplevel is not mapped before it has a buffer, and nothing
+             * paints a minimized window. One that is minimized before its
+             * first buffer would never be mapped: the compositor would have
+             * no window to show in a task bar or to bring back. Give it a
+             * transparent buffer. The compositor places a window by the size
+             * that it has when it is mapped, and one as small as its icon
+             * would hang off the screen once it is restored: the buffer has
+             * the size that the window is restored to (with its frame, which
+             * is close enough for that). */
+            if (wayland_surface_is_toplevel(wayland_surface) &&
+                wayland_surface->window.minimized &&
+                !wayland_surface_has_buffer(wayland_surface))
+            {
+                RECT icon_rect = wayland_surface->window.rect, rect;
+
+                if (get_minimized_window_restore_rect(hwnd, &rect)) wayland_surface->window.rect = rect;
+                if (wayland_surface_attach_transparent_carrier(wayland_surface))
+                {
+                    TRACE("hwnd=%p mapped its minimized toplevel as %s\n", hwnd,
+                          wine_dbgstr_rect(&wayland_surface->window.rect));
+                    wayland_surface->mapped_minimized = TRUE;
+                }
+                wayland_surface->window.rect = icon_rect;
+            }
         }
 
         /* Flush queued commits now: the dmabuf present path has no other flush

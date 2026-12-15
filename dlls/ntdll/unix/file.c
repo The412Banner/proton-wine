@@ -1672,6 +1672,25 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
 
 
 /* get the stat info and file attributes for a file (by file descriptor) */
+static BOOL is_wine_file( HANDLE handle );
+
+/* return TRUE if this real (symlink-resolved) unix path belongs to Wine's own installation. */
+static BOOL is_wine_path( const char *unix_name )
+{
+    return strstr( unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) || strstr( unix_name, "/share/wine/" );
+}
+
+/* HACK: Proton links the builtin DLLs in the prefix's system32 to its read-only installation, so
+ * they would be reported as FILE_ATTRIBUTE_READONLY, which they aren't on Windows (writes are
+ * denied by their ACL there, as they are by the file permissions here). CopyFile() copies the
+ * attribute, and programs that copy a system DLL and then open the copy for writing fail with
+ * access denied (MapleStory's protection crashes on that). */
+static void hide_wine_file_readonly( const struct stat *st, ULONG *attr )
+{
+    if (!(*attr & FILE_ATTRIBUTE_READONLY) || !S_ISREG( st->st_mode )) return;
+    *attr &= ~FILE_ATTRIBUTE_READONLY;
+}
+
 static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
@@ -1683,6 +1702,8 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
     ret = fstat( fd, st );
     if (ret == -1) return ret;
     *attr |= get_file_attributes( st );
+    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_file( handle ))
+        hide_wine_file_readonly( st, attr );
     if (reparse_tag) *reparse_tag = 0;
     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
     if (options & FILE_OPEN_REPARSE_POINT)
@@ -1746,7 +1767,7 @@ static BOOL is_wine_file( HANDLE handle )
 
     if (server_get_unix_name( handle, &unix_name ))
         return FALSE;
-    ret = strstr(unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) ||strstr( unix_name, "/share/wine/" );
+    ret = is_wine_path( unix_name );
     free(unix_name);
     return ret;
 }
@@ -1800,6 +1821,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     char *parent_path;
     char attr_data[65];
     int attr_len, ret;
+    BOOL is_link = FALSE;
 
     *attr = 0;
     ret = lstat( path, st );
@@ -1807,6 +1829,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     if (reparse_tag) *reparse_tag = 0;
     if (S_ISLNK( st->st_mode ))
     {
+        is_link = TRUE;
         ret = stat( path, st );
         if (ret == -1) return ret;
         /* is a symbolic link and a directory, consider these "reparse points" */
@@ -1842,6 +1865,13 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         free( parent_path );
     }
     *attr |= get_file_attributes( st );
+    if (is_link && (*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ))
+    {
+        char *real_path = realpath( path, NULL );
+
+        if (real_path && is_wine_path( real_path )) hide_wine_file_readonly( st, attr );
+        free( real_path );
+    }
 
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
@@ -3038,18 +3068,25 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  *           find_file_in_dir
  *
  * Find a file in a directory the hard way, by doing a case-insensitive search.
+ * Also matches a Wine reparse point stored with a trailing '?' in the same pass,
+ * preferring any normal file (exact, case-insensitive, or 8.3) over '<name>?'
+ * and an exact-case '<name>?' over a case-insensitive one, setting *is_reparse.
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case )
+                                  BOOLEAN check_case, BOOLEAN *is_reparse )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
-    BOOLEAN is_name_8_dot_3;
+    char reparse_match[MAX_DIR_ENTRY_LEN + 1];
+    BOOLEAN is_name_8_dot_3, reparse_exact;
+    char first_char;
     DIR *dir;
     struct dirent *de;
     struct stat st;
     int fd, ret;
+
+    *is_reparse = FALSE;
 
     /* try a shortcut for this directory */
 
@@ -3060,8 +3097,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
     }
-    if (check_case) goto not_found;  /* we want an exact match */
+    if (check_case)
+    {
+        if (ret > 0 && ret < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos + ret] = '?';
+            unix_name[pos + ret + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;  /* we want an exact match */
+    }
 
+    first_char = (ret > 0 && ret < MAX_DIR_ENTRY_LEN) ? unix_name[pos] : 0;
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
 
@@ -3072,7 +3123,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
-    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name ))
+    {
+        if (ret > 0 && ret < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos - 1] = '/';
+            unix_name[pos] = first_char;
+            unix_name[pos + ret] = '?';
+            unix_name[pos + ret + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;
+    }
 
     /* now look for it through the directory */
 
@@ -3131,15 +3197,28 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         return errno_to_status( errno );
     }
 
+    reparse_match[0] = 0;
+    reparse_exact = FALSE;
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+        size_t d_len = strlen( de->d_name );
+        ret = ntdll_umbstowcs( de->d_name, d_len, buffer, MAX_DIR_ENTRY_LEN );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
             return STATUS_SUCCESS;
+        }
+        if ((!reparse_match[0] || !reparse_exact) && ret == length + 1 && buffer[length] == '?' &&
+            d_len <= MAX_DIR_ENTRY_LEN && !wcsnicmp( buffer, name, length ))
+        {
+            BOOLEAN is_exact = !wcsncmp( buffer, name, length );
+            if (!reparse_match[0] || is_exact)
+            {
+                memcpy( reparse_match, de->d_name, d_len + 1 );
+                reparse_exact = is_exact;
+            }
         }
 
         if (!is_name_8_dot_3) continue;
@@ -3157,6 +3236,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         }
     }
     closedir( dir );
+
+    if (reparse_match[0])
+    {
+        strcpy( unix_name + pos, reparse_match );
+        *is_reparse = TRUE;
+        return STATUS_SUCCESS;
+    }
 
 not_found:
     unix_name[pos - 1] = 0;
@@ -3220,6 +3306,101 @@ static BOOL replace_steam_input_path( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *r
     len += serial_end - serial;
     memcpy( redir->Buffer + len, hid_tailW, sizeof(hid_tailW) );
 
+    TRACE( "HACK: %s -> %s\n", debugstr_us(attr->ObjectName), debugstr_us(redir) );
+    attr->ObjectName = redir;
+    return TRUE;
+}
+
+/* HACK: PROTON_STREAMLINE_UPGRADE (WINE_UPSCALER_REPLACE contains "streamline").
+ * kernelbase lists upgraded Streamline plugins the game's plugin folder doesn't
+ * ship, such as sl.pcl.dll. When such a missing sl.*.dll is opened from a folder
+ * that holds sl.interposer.dll, open the upgraded copy instead, so the
+ * interposer's checks and the loader see a real file. */
+static BOOL streamline_upgrade_enabled(void)
+{
+    static int enabled = -1;
+    const char *env;
+
+    if (enabled == -1) enabled = (env = getenv( "WINE_UPSCALER_REPLACE" )) && strstr( env, "streamline" );
+    return enabled;
+}
+
+NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                               char **name_ret, UINT disposition, BOOL open_reparse );
+
+static BOOL nt_path_exists( const WCHAR *path, USHORT len )
+{
+    UNICODE_STRING name = { len, len, (WCHAR *)path }, nt_tmp = { 0 };
+    OBJECT_ATTRIBUTES attr;
+    char *unix_name = NULL;
+    NTSTATUS status;
+
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = nt_to_unix_file_name( &attr, &nt_tmp, &unix_name, FILE_OPEN, FALSE );
+    free( unix_name );
+    free( nt_tmp.Buffer );
+    return !status;
+}
+
+static BOOL ascii_wcsnicmp( const WCHAR *str, const char *ascii, size_t len )
+{
+    size_t i;
+
+    for (i = 0; i < len; i++)
+    {
+        WCHAR c = str[i] >= 'A' && str[i] <= 'Z' ? str[i] + 'a' - 'A' : str[i];
+        if (c != (unsigned char)ascii[i]) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL replace_streamline_path( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
+{
+    static const char streamline_dir[] = "\\??\\c:\\windows\\system32\\umu\\streamline\\";
+    static const char interposer[] = "sl.interposer.dll";
+    const size_t dir_len = sizeof(streamline_dir) - 1, interposer_len = sizeof(interposer) - 1;
+    UNICODE_STRING *path = attr->ObjectName;
+    const WCHAR *base;
+    size_t len, base_len, prefix_len, i;
+    WCHAR *buffer;
+
+    if (attr->RootDirectory || !path || !path->Buffer || !streamline_upgrade_enabled()) return FALSE;
+    len = path->Length / sizeof(WCHAR);
+    if (len < 4 || ascii_wcsnicmp( path->Buffer, "\\??\\", 4 )) return FALSE;
+
+    for (base = path->Buffer + len; base > path->Buffer && base[-1] != '\\'; base--) ;
+    base_len = path->Buffer + len - base;
+    prefix_len = base - path->Buffer;
+    if (base_len <= 7 || ascii_wcsnicmp( base, "sl.", 3 ) || ascii_wcsnicmp( base + base_len - 4, ".dll", 4 ))
+        return FALSE;
+    if (base_len == interposer_len && !ascii_wcsnicmp( base, interposer, interposer_len )) return FALSE;
+    if (prefix_len == dir_len && !ascii_wcsnicmp( path->Buffer, streamline_dir, dir_len )) return FALSE;
+    if (nt_path_exists( path->Buffer, path->Length )) return FALSE;
+
+    if (!(buffer = malloc( (max( prefix_len + interposer_len, dir_len + base_len ) + 1) * sizeof(WCHAR) )))
+        return FALSE;
+
+    /* only for folders with the game's Streamline */
+    memcpy( buffer, path->Buffer, prefix_len * sizeof(WCHAR) );
+    for (i = 0; i < interposer_len; i++) buffer[prefix_len + i] = interposer[i];
+    if (!nt_path_exists( buffer, (prefix_len + interposer_len) * sizeof(WCHAR) ))
+    {
+        free( buffer );
+        return FALSE;
+    }
+
+    for (i = 0; i < dir_len; i++) buffer[i] = streamline_dir[i];
+    memcpy( buffer + dir_len, base, base_len * sizeof(WCHAR) );
+    buffer[dir_len + base_len] = 0;
+    if (!nt_path_exists( buffer, (dir_len + base_len) * sizeof(WCHAR) ))
+    {
+        free( buffer );
+        return FALSE;
+    }
+
+    redir->Buffer = buffer;
+    redir->Length = (dir_len + base_len) * sizeof(WCHAR);
+    redir->MaximumLength = redir->Length + sizeof(WCHAR);
     TRACE( "HACK: %s -> %s\n", debugstr_us(attr->ObjectName), debugstr_us(redir) );
     attr->ObjectName = redir;
     return TRUE;
@@ -3328,6 +3509,7 @@ static void get_redirect( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
 
     /* CW-Bug-Id: #23185 Emulate Steam Input native hooks for native SDL */
     if (replace_steam_input_path( attr, redir )) return;
+    if (replace_streamline_path( attr, redir )) return;
 
     if (!attr->RootDirectory)
     {
@@ -3768,7 +3950,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     while (name_len)
     {
         const WCHAR *end, *next;
-        WCHAR *reparse_name;
+        BOOLEAN is_reparse;
 
         end = name;
         while (end < name + name_len && *end != '\\') end++;
@@ -3786,33 +3968,22 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &is_reparse );
 
         /* try to resolve it as a reparse point */
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+        if (status == STATUS_SUCCESS && is_reparse && (name_len || !open_reparse))
         {
             int reparse_fd;
 
-            memcpy( reparse_name, name, (end - name) * sizeof(WCHAR) );
-            reparse_name[end - name] = '?';
-
-            if (!name_len && open_reparse)
+            if ((reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
+                status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+                                                unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
+                close( reparse_fd );
+                return status;
             }
-            else
-            {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
-                    && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
-                {
-                    status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
-                                                    unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
-                    close( reparse_fd );
-                    free( reparse_name );
-                    return status;
-                }
-            }
-            free( reparse_name );
+            unix_name[pos] = 0;
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
         /* if this is the last element, not finding it is not necessarily fatal */
@@ -4662,7 +4833,8 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         get_redirect( attr, nt_name );
 #else
         /* CW-Bug-Id: #23185 Emulate Steam Input native hooks for native SDL */
-        replace_steam_input_path( attr, nt_name );
+        if (!replace_steam_input_path( attr, nt_name ))
+            replace_streamline_path( attr, nt_name );
 #endif
         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
     }

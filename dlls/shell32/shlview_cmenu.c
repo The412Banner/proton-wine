@@ -41,8 +41,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
-#define FCIDM_BASE 0x7000
-
 #define VERB_ID_OFFSET 0x200
 
 struct verb
@@ -1403,28 +1401,29 @@ static HRESULT WINAPI BackgroundMenu_QueryContextMenu(
     return hr;
 }
 
-static void DoNewFolder(ContextMenu *This, IShellView *view)
+static void DoNewFolder(ContextMenu *This, IShellView *view, HWND hwnd)
 {
-    ISFHelper *helper;
+    ISFHelper *helper = NULL;
 
-    IShellFolder_QueryInterface(This->parent, &IID_ISFHelper, (void**)&helper);
-    if (helper)
+    if (SUCCEEDED(IShellFolder_QueryInterface(This->parent, &IID_ISFHelper, (void**)&helper)) && helper)
     {
         WCHAR nameW[MAX_PATH];
-        LPITEMIDLIST pidl;
+        LPITEMIDLIST pidl = NULL;
 
-        ISFHelper_GetUniqueName(helper, nameW, MAX_PATH);
-        ISFHelper_AddFolder(helper, 0, nameW, &pidl);
-
-        if (view)
+        if (SUCCEEDED(ISFHelper_GetUniqueName(helper, nameW, MAX_PATH))
+                && SUCCEEDED(ISFHelper_AddFolder(helper, hwnd ? GetAncestor(hwnd, GA_ROOT) : NULL, nameW, &pidl))
+                && pidl)
         {
-	    /* if we are in a shellview do labeledit */
-	    IShellView_SelectItem(view,
-                    pidl,(SVSI_DESELECTOTHERS | SVSI_EDIT | SVSI_ENSUREVISIBLE
-                    |SVSI_FOCUSED|SVSI_SELECT));
+            if (view)
+            {
+                /* if we are in a shellview do labeledit */
+                IShellView_SelectItem(view,
+                        pidl,(SVSI_DESELECTOTHERS | SVSI_EDIT | SVSI_ENSUREVISIBLE
+                        |SVSI_FOCUSED|SVSI_SELECT));
+            }
+            SHFree(pidl);
         }
 
-        SHFree(pidl);
         ISFHelper_Release(helper);
     }
 }
@@ -1453,7 +1452,7 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
 
         if (!strcmp(lpcmi->lpVerb, CMDSTR_NEWFOLDERA))
         {
-            DoNewFolder(This, view);
+            DoNewFolder(This, view, lpcmi->hwnd);
         }
         else if (!strcmp(lpcmi->lpVerb, CMDSTR_VIEWLISTA))
         {
@@ -1481,7 +1480,7 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
                 break;
 
             case FCIDM_SHVIEW_NEWFOLDER:
-                DoNewFolder(This, view);
+                DoNewFolder(This, view, lpcmi->hwnd);
                 break;
 
             case FCIDM_SHVIEW_INSERT:
@@ -1498,7 +1497,7 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
 
             default:
                 /* if it's an id just pass it to the parent shv */
-                if (hWnd) SendMessageA(hWnd, WM_COMMAND, MAKEWPARAM(LOWORD(lpcmi->lpVerb), 0), 0);
+                if (hWnd) SendMessageA(hWnd, WM_COMMAND, MAKEWPARAM(LOWORD(lpcmi->lpVerb) + FCIDM_BASE, 0), 0);
                 break;
          }
     }

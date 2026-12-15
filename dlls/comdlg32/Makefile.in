@@ -11,6 +11,8 @@ SOURCES = \
 	comdlg32_classes.idl \
 	filedlg.c \
 	filedlg31.c \
+	filedlg_complete.c \
+	filedlg_item.c \
 	filedlgbrowser.c \
 	finddlg.c \
 	fontdlg.c \

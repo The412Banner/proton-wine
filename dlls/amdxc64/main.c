@@ -39,7 +39,36 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(amdxc);
 
-static void check_intrinsic_support(ID3D12Device *device, BOOL *fp8, BOOL *p_wmma, ULONG *intrinsics)
+/* Whether FSR4_MODEL asks for one of the INT8 models, with the values that
+ * win32u takes for it, see NtGdiDdDDIQueryAdapterInfo(). */
+static BOOL fsr4_model_is_int8(void)
+{
+    const char *e = getenv("FSR4_MODEL");
+
+    if (!e || !*e) e = getenv("PROTON_FSR4_MODEL");
+    return e && (!strcmp(e, "int8") || !strcmp(e, "int8_lite") || !strcmp(e, "int8_rdna2"));
+}
+
+/* The FidelityFX loader asks UpdateFfxApiProvider() for a provider of the
+ * context type it is about to create, and the provider then creates the
+ * context and queries FP8 support on the same thread. Remember the type per
+ * thread, so the emulated FP8 can be left out for an INT8 upscaler model
+ * while ML frame generation, which has an FP8 model only, still gets it. */
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION 0x00020001
+static DWORD provider_type_tls = TLS_OUT_OF_INDEXES;
+
+static BOOL creating_frame_generation(void)
+{
+    DWORD error = GetLastError();
+    BOOL ret = provider_type_tls != TLS_OUT_OF_INDEXES &&
+               (ULONG_PTR)TlsGetValue(provider_type_tls) == FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+
+    SetLastError(error);
+    return ret;
+}
+
+static void check_intrinsic_support(ID3D12Device *device, BOOL *fp8, BOOL *p_wmma, ULONG *intrinsics,
+                                    BOOL for_frame_generation)
 {
     ID3D12DeviceExt3 *ext;
     const char *e;
@@ -54,7 +83,17 @@ static void check_intrinsic_support(ID3D12Device *device, BOOL *fp8, BOOL *p_wmm
     if (*fp8) TRACE("FSR4 FP8 supported!\n");
     if ((e = getenv("DXIL_SPIRV_CONFIG")) && !strcmp(e, "wmma_rdna3_workaround"))
     {
-        if ((*fp8 = wmma) && !once++)
+        /* The FSR4 provider takes its FP8 model wherever FP8 is reported,
+         * whatever GPU win32u reports. Don't report the emulated FP8 to the
+         * upscaler where an INT8 model was asked for with FSR4_MODEL: the
+         * model would not be used. ML frame generation has no INT8 model,
+         * keep reporting it there. */
+        if (fsr4_model_is_int8() && !for_frame_generation)
+        {
+            if (wmma && !once++)
+                TRACE("FSR4_MODEL asks for an INT8 model, not reporting the emulated FP8 to the upscaler\n");
+        }
+        else if ((*fp8 = wmma) && !once++)
             FIXME("FSR4 FP16 emulation is not recommended, please use FSR 4.1.1\n");
     }
     if (p_wmma) *p_wmma = wmma;
@@ -123,6 +162,7 @@ struct AMDFSR4FFX
     IAmdExtFfxApi IAmdExtFfxApi_iface;
     LONG ref;
     BOOL fp8_supported, rdna2;
+    BOOL fg_fp8_supported;
 };
 
 static struct AMDFSR4FFX* impl_from_IAmdExtFfxApi(IAmdExtFfxApi* iface)
@@ -207,8 +247,13 @@ HRESULT STDMETHODCALLTYPE AMDFSR4FFX_UpdateFfxApiProvider(IAmdExtFfxApi *iface, 
 
     if (!data) return E_INVALIDARG;
 
+    TRACE("requested type %I64x\n", data->descType);
+    if (provider_type_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(provider_type_tls, (void *)(ULONG_PTR)data->descType);
+
     env = getenv("MLFG_UPGRADE");
-    if (this->fp8_supported || (env && !strcmp(env, "1")))
+    if (this->fp8_supported || (this->fg_fp8_supported && data->descType == FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION) ||
+        (env && !strcmp(env, "1")))
         unk_data->unk[2] = !env || strcmp(env, "0");
 
     fsr4 = (env = getenv("FSR4_UPGRADE")) && !strcmp(env, "1");
@@ -595,7 +640,8 @@ HRESULT STDMETHODCALLTYPE AmdExtD3DFactory_CreateInterface(IAmdExtD3DFactory *if
         struct AmdExtD3DShaderIntrinsics *this = calloc(1, sizeof(struct AmdExtD3DShaderIntrinsics));
         this->IAmdExtD3DShaderIntrinsics_iface.lpVtbl = &AmdExtD3DShaderIntrinsics_vtable;
         this->ref = 1;
-        check_intrinsic_support((ID3D12Device *)outer, &this->supports_fp8, &this->supports_wmma, &this->intrinsics);
+        check_intrinsic_support((ID3D12Device *)outer, &this->supports_fp8, &this->supports_wmma, &this->intrinsics,
+                                creating_frame_generation());
         *out = &this->IAmdExtD3DShaderIntrinsics_iface;
         return S_OK;
     }
@@ -604,7 +650,7 @@ HRESULT STDMETHODCALLTYPE AmdExtD3DFactory_CreateInterface(IAmdExtD3DFactory *if
         struct AmdExtD3DDevice8 *this = calloc(1, sizeof(struct AmdExtD3DDevice8));
         this->IAmdExtD3DDevice8_iface.lpVtbl = &AmdExtD3DDevice8_vtable;
         this->ref = 1;
-        check_intrinsic_support((ID3D12Device *)outer, &this->fp8_supported, NULL, NULL);
+        check_intrinsic_support((ID3D12Device *)outer, &this->fp8_supported, NULL, NULL, creating_frame_generation());
         *out = &this->IAmdExtD3DDevice8_iface;
         return S_OK;
     }
@@ -720,7 +766,8 @@ HRESULT CDECL AmdExtD3DCreateInterface(IUnknown *outer, REFIID iid, void **obj)
         ffx->IAmdExtFfxApi_iface.lpVtbl = &AMDFSR4FFX_vtable;
         ffx->ref = 1;
         ffx->rdna2 = is_rdna2((ID3D12Device *)outer);
-        check_intrinsic_support((ID3D12Device *)outer, &ffx->fp8_supported, NULL, NULL);
+        check_intrinsic_support((ID3D12Device *)outer, &ffx->fp8_supported, NULL, NULL, FALSE);
+        check_intrinsic_support((ID3D12Device *)outer, &ffx->fg_fp8_supported, NULL, NULL, TRUE);
         *obj = &ffx->IAmdExtFfxApi_iface;
         return S_OK;
     } else if (IsEqualGUID(iid, &IID_IAmdExtAntiLagApi)) {
@@ -751,6 +798,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
     {
         case DLL_PROCESS_ATTACH:
         {
+            provider_type_tls = TlsAlloc();
             /* this creates a watermark for driver side FSR3 as well */
             if ((env = getenv("FSR_WATERMARK")) && !strcmp(env, "1"))
                 _putenv("MLSR-WATERMARK=1");

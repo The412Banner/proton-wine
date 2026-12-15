@@ -19,7 +19,9 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <winternl.h>
 #include <dbt.h>
+#include <ntuser.h>
 #include "winsvc.h"
 #include "wine/debug.h"
 #include "wine/list.h"
@@ -139,6 +141,56 @@ void __cdecl plugplay_unregister_listener( plugplay_rpc_handle handle )
     destroy_listener( handle );
 }
 
+static BOOL CALLBACK notify_devnodes_changed_window( HWND hwnd, LPARAM lparam )
+{
+    SendNotifyMessageW( hwnd, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0 );
+    return TRUE;
+}
+
+static BOOL CALLBACK notify_devnodes_changed_desktop( WCHAR *name, LPARAM lparam )
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HDESK desktop;
+
+    RtlInitUnicodeString( &str, name );
+    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, (HANDLE)lparam, NULL );
+    if (!(desktop = NtUserOpenDesktop( &attr, 0, DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | STANDARD_RIGHTS_WRITE )))
+    {
+        WARN( "Failed to open desktop %s, error %lu.\n", debugstr_w(name), GetLastError() );
+        return TRUE;
+    }
+    EnumDesktopWindows( desktop, notify_devnodes_changed_window, 0 );
+    NtUserCloseDesktop( desktop );
+    return TRUE;
+}
+
+/* Services run in session 0, and BroadcastSystemMessageW() only reaches the
+ * window stations of the session of the caller. Applications are in the
+ * console session: tell their top-level windows that devices have changed,
+ * which is what they rescan their game controllers on. */
+static void notify_console_session_devnodes_changed(void)
+{
+    DWORD session = WTSGetActiveConsoleSessionId();
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HWINSTA winstation;
+    WCHAR name[64];
+
+    if (session == NtCurrentTeb()->Peb->SessionId) return;
+
+    swprintf( name, ARRAY_SIZE(name), L"\\Sessions\\%lu\\Windows\\WindowStations\\WinSta0", session );
+    RtlInitUnicodeString( &str, name );
+    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    if (!(winstation = NtUserOpenWindowStation( &attr, WINSTA_ENUMDESKTOPS )))
+    {
+        WARN( "Failed to open %s, error %lu.\n", debugstr_w(name), GetLastError() );
+        return;
+    }
+    EnumDesktopsW( winstation, notify_devnodes_changed_desktop, (LPARAM)winstation );
+    NtUserCloseWindowStation( winstation );
+}
+
 void __cdecl plugplay_send_event( const WCHAR *path, DWORD code, const BYTE *data, unsigned int size )
 {
     struct listener *listener;
@@ -149,6 +201,7 @@ void __cdecl plugplay_send_event( const WCHAR *path, DWORD code, const BYTE *dat
     {
         BroadcastSystemMessageW( 0, NULL, WM_DEVICECHANGE, code, (LPARAM)data );
         BroadcastSystemMessageW( 0, NULL, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0 );
+        notify_console_session_devnodes_changed();
     }
 
     EnterCriticalSection( &plugplay_cs );

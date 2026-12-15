@@ -74,6 +74,7 @@ struct xkb_compose_table;
 
 extern char *process_activate_token;
 extern char *process_name;
+extern char *process_app_id;
 extern struct wayland process_wayland;
 
 /**********************************************************************
@@ -88,6 +89,8 @@ enum wayland_window_message
     WM_WAYLAND_DMABUF_FRAME,
     WM_WAYLAND_EXPOSE,
     WM_WAYLAND_RECALC_CLIENT_RECT,
+    WM_WAYLAND_RESTACK_CLIENTS,
+    WM_WAYLAND_MINIMIZE,
 };
 
 enum wayland_surface_config_state
@@ -136,12 +139,23 @@ struct wayland_keyboard
     unsigned char keystate[0x300];
 };
 
+struct wayland_cursor_frame
+{
+    struct wayland_shm_buffer *shm_buffer;
+    int hotspot_x, hotspot_y;
+    UINT delay_ms;
+};
+
 struct wayland_cursor
 {
     struct wayland_shm_buffer *shm_buffer;
     struct wl_surface *wl_surface;
     struct wp_viewport *wp_viewport;
     int hotspot_x, hotspot_y;
+    double scale;
+    /* Frames of an animated cursor, NULL for a static one. */
+    struct wayland_cursor_frame *frames;
+    UINT num_frames, current_frame;
 };
 
 enum wayland_pointer_frame_flags
@@ -269,6 +283,9 @@ struct wayland_dmabuf_feedback
     struct wl_list pending_formats;
     uint32_t tranche_index;
     uint32_t tranche_flags;
+    unsigned int main_pci_address;
+    unsigned int main_device_major;
+    unsigned int main_device_minor;
     BOOL valid;
 };
 
@@ -288,6 +305,9 @@ struct wayland
     struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1;
     struct wayland_dmabuf_feedback dmabuf_default_feedback;
     struct wl_list dmabuf_formats;
+    unsigned int dmabuf_main_pci_address;
+    unsigned int dmabuf_main_device_major;
+    unsigned int dmabuf_main_device_minor;
     pthread_mutex_t dmabuf_mutex;
     struct wp_fractional_scale_manager_v1 *wp_fractional_scale_manager_v1;
     struct zwp_pointer_constraints_v1 *zwp_pointer_constraints_v1;
@@ -306,6 +326,7 @@ struct wayland
     struct wp_color_manager_v1 *wp_color_manager_v1;
     struct xdg_activation_v1 *xdg_activation_v1;
     struct zwp_keyboard_shortcuts_inhibit_manager_v1* zwp_keyboard_shortcuts_inhibit_manager_v1;
+    uint32_t wp_fifo_manager_v1_id; /* not bound here, see wayland_client_surface_has_newer_sibling() */
     struct wayland_seat seat;
     struct wayland_keyboard keyboard;
     struct wayland_pointer pointer;
@@ -447,8 +468,28 @@ struct wayland_client_surface
     RECT rect;
     struct wl_surface *wl_surface;
     const struct wl_surface *toplevel_wl_surface;
+    /* serial of the toplevel wayland_surface: libwayland reuses proxy addresses */
+    unsigned int toplevel_serial;
     struct wl_subsurface *wl_subsurface;
     BOOL stack_above_parent;
+    /* when the surface was last placed below its parent, see
+     * wayland_client_surface_raise_owner() */
+    LONG below_stamp;
+    /* when the surface got its sub-surface, see
+     * wayland_client_surface_has_newer_sibling() */
+    LONG subsurface_stamp;
+    BOOL renew_subsurface;
+    /* win32u can discard the frames that host WSI swapchains present to the
+     * surface, known from the first of them */
+    BOOL discardable;
+    /* lost the window to a presenter that presents at the same time, see
+     * wayland_client_surface_prepare_present() */
+    BOOL retired;
+    /* a frame is on its way to the surface through host WSI: from
+     * wayland_client_surface_prepare_present() until the present is reported,
+     * or is over without that, see wayland_client_surface_finish_present().
+     * The surface keeps its place in the stack for that long. */
+    BOOL host_present;
     struct wp_color_management_surface_v1 *wp_color_management_surface_v1;
     struct wp_viewport *wp_viewport;
     struct wp_content_type_v1 *wp_content_type_v1;
@@ -456,6 +497,16 @@ struct wayland_client_surface
     /* if true then the client surface has an alpha channel controlling transparency */
     BOOL has_alpha;
     BOOL has_presented;
+    /* tick count of the last frame presented as presentation owner, or of
+     * when the surface became the owner */
+    LONG last_present_time;
+    /* order of the latest frame presented to the surface through host WSI
+     * among all client surfaces, 0 before the first */
+    LONG present_serial;
+    /* frames discarded as a locally retired presenter since the owner's last
+     * frame, and the tick count of the last one */
+    UINT retired_frames;
+    DWORD retired_present_time;
     struct wayland_visual_constraint visual_constraint;
 };
 
@@ -507,7 +558,20 @@ struct wayland_surface
             struct xdg_toplevel *xdg_toplevel;
             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
             struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+            BOOL server_decoration; /* the decoration mode we asked for */
+            enum zxdg_toplevel_decoration_v1_mode decoration_mode; /* the last one the compositor sent */
             const struct wl_output *requested_output;
+            BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
+            BOOL minimize_posted; /* WM_WAYLAND_MINIMIZE is on its way, see wayland_surface_minimize() */
+            DWORD minimize_post_time; /* when it was posted, see wayland_minimize_overdue() */
+            /* we asked the compositor to leave the fullscreen state, see
+             * wayland_surface_config_is_stale_fullscreen() */
+            BOOL leaving_fullscreen;
+            struct wl_callback *leaving_fullscreen_sync; /* sent after the request */
+            int leaving_fullscreen_round; /* of that sync, 1 or 2 */
+            uint32_t leaving_fullscreen_stale_serial; /* the newest configure before the first round */
+            struct wayland_surface_config leaving_fullscreen_dropped; /* the newest one not applied */
+            uint32_t last_configure_serial; /* the newest configure received */
         };
         struct
         {
@@ -552,6 +616,9 @@ struct wayland_surface
     struct wayland_window_config window, comitted;
     RECT geometry;
     int content_width, content_height;
+    /* the toplevel got its first buffer while the window was minimized, see
+     * ensure_window_surface_contents(), and the window was not restored since */
+    BOOL mapped_minimized;
     UINT32 alpha_multiplier;
 };
 
@@ -584,6 +651,7 @@ unsigned long long wayland_time_ms(void);
 struct wayland_surface *wayland_surface_create(HWND hwnd);
 void wayland_surface_destroy(struct wayland_surface *surface);
 void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_decor);
+void wayland_surface_resend_decoration_mode(struct wayland_surface *surface);
 void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                      struct wayland_surface *parent,
                                      BOOL stack_below_parent);
@@ -595,6 +663,10 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
 BOOL wayland_surface_reconfigure(struct wayland_surface *surface);
+BOOL wayland_surface_config_is_stale_fullscreen(struct wayland_surface *surface,
+                                                const struct wayland_surface_config *conf);
+void wayland_surface_leave_fullscreen(struct wayland_surface *surface);
+void wayland_surface_end_leaving_fullscreen(struct wayland_surface *surface);
 BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
                                           enum wayland_surface_config_state state);
 void wayland_surface_update_toplevel_parent(struct wayland_surface *surface);
@@ -612,6 +684,8 @@ void wayland_surface_prepare_direct_dmabuf_shm_commit(struct wayland_surface *su
 void wayland_surface_finish_direct_dmabuf_shm_commit(struct wayland_surface *surface);
 void wayland_surface_reannounce_hwnd_dmabuf_consumers(struct wayland_surface *surface);
 void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface);
+BOOL wayland_surface_restack_client(struct wayland_surface *surface, struct wayland_client_surface *client);
+BOOL wayland_surface_can_restack_clients(struct wayland_surface *surface);
 void wayland_surface_coords_from_window(struct wayland_surface *surface,
                                         int window_x, int window_y,
                                         int *surface_x, int *surface_y);
@@ -629,6 +703,7 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface,
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
 void wayland_surface_assign_icon(struct wayland_surface *surface);
 void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type, const ICONINFO *ii);
+UINT32 wayland_alpha_multiplier(BYTE alpha, UINT flags);
 void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags);
 void wayland_surface_flash_window(struct wayland_surface *surface);
 void wayland_surface_activate(struct wayland_surface *surface);
@@ -643,6 +718,7 @@ void wayland_set_layer_menu_hwnd(HWND hwnd);
 void wayland_clear_layer_menu_hwnd(HWND hwnd);
 void wayland_cancel_layer_menu(HWND hwnd);
 void wayland_cancel_layer_menu_if_needed(HWND hwnd);
+void wayland_win_data_set_popup_suppressed(struct wayland_win_data *data, BOOL suppressed);
 
 static inline BOOL wayland_surface_is_toplevel(struct wayland_surface *surface)
 {
@@ -659,6 +735,13 @@ static inline BOOL wayland_surface_supports_minimize(const struct wayland_surfac
     if (!caps) caps = surface->current.caps;
 
     return !caps || (caps & WAYLAND_SURFACE_WM_CAPS_MINIMIZE);
+}
+
+/* Whether the surface has had a buffer since it got its role: the content
+ * size is set with every buffer and cleared with the role. */
+static inline BOOL wayland_surface_has_buffer(const struct wayland_surface *surface)
+{
+    return surface->content_width && surface->content_height;
 }
 
 static inline BOOL wayland_surface_is_popup(struct wayland_surface *surface)
@@ -704,6 +787,17 @@ struct wayland_win_data
     struct wayland_client_surface *client_surface;
     /* all graphics clients targeting this HWND, oldest to newest */
     struct list client_surfaces;
+    /* position of this window in the Win32 Z order of client_stack_toplevel,
+     * bottom to top, for stacking client surfaces; 0 if unknown */
+    HWND client_stack_toplevel;
+    UINT client_stack_pos;
+    /* for a toplevel: a client surface was attached since the Z order of
+     * its windows was last recorded */
+    BOOL client_stack_dirty;
+    /* host WSI presenters that took the window over by presenting, see
+     * wayland_client_surface_prepare_present() */
+    DWORD presenter_switch_time;
+    UINT presenter_switches;
     /* track a stale client surface to ensure DMABUF modifiers stay valid */
     struct wayland_client_surface *stashed_client;
     /* window rects, relative to parent client area */
@@ -720,12 +814,27 @@ struct wayland_win_data
     UINT state_update_swp_flags;
     RECT state_update_rect;
     HWND state_update_foreground;
+
+    /* Popup dismissed by the compositor at popup_dismissed_rect, with its owner
+     * at popup_dismissed_owner_rect, at popup_dismissed_time. If dismissed again
+     * there soon after being recreated, it's suppressed: not recreated there. */
+    BOOL popup_dismissed;
+    BOOL popup_suppressed;
+    DWORD popup_dismissed_time;
+    HWND popup_dismissed_owner;
+    RECT popup_dismissed_rect;
+    RECT popup_dismissed_owner_rect;
 };
 
 struct wayland_win_data *wayland_win_data_get_nolock(HWND hwnd);
 struct wayland_win_data *wayland_win_data_get(HWND hwnd);
 void wayland_win_data_release(struct wayland_win_data *data);
+void wayland_win_data_for_each_nolock(void (*callback)(struct wayland_win_data *data, void *context),
+                                      void *context);
 void wayland_win_data_clear_owned_popups(HWND owner);
+void wayland_win_data_update_subsurfaces(HWND parent);
+int wayland_minimize_overdue(void);
+void wayland_dispatcher_wake(void);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
 void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
@@ -748,6 +857,7 @@ void wayland_cancel_layer_menu_if_needed(HWND hwnd);
 
 void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
 void wayland_keyboard_deinit(void);
+BOOL wayland_disable_focus_loss(void);
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
 void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
 

@@ -530,6 +530,23 @@ BOOL X11DRV_ProcessEvents( DWORD mask )
 
     if (!data) return FALSE;
     if (data->current_event) mask = 0;  /* don't process nested events */
+    else
+    {
+        /* this may signal the overlay for games without the Steam API */
+        update_steam_overlay_state();
+        if (data->clip_regrab)
+        {
+            data->clip_regrab = FALSE;
+            if (data->clipping_cursor && !data->grab_hwnd)
+            {
+                TRACE( "a window moved while clipping, grabbing again\n" );
+                data->clip_ungrab = TRUE;
+                reapply_cursor_clipping();
+            }
+        }
+        if (NtWaitForSingleObject(steam_overlay_event, FALSE, &timeout) == WAIT_OBJECT_0)
+            overlay_enabled = TRUE;
+    }
 
     prev_event.type = 0;
     for (;;)

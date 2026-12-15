@@ -158,6 +158,8 @@ static void wayland_map_device_extensions(struct vulkan_device_extensions *exten
     if (extensions->has_VK_KHR_external_semaphore_fd) extensions->has_VK_KHR_external_semaphore_win32 = 1;
     if (extensions->has_VK_KHR_external_fence_win32) extensions->has_VK_KHR_external_fence_fd = 1;
     if (extensions->has_VK_KHR_external_fence_fd) extensions->has_VK_KHR_external_fence_win32 = 1;
+    extensions->has_VK_WINE_openvr_device_extensions = 1;
+    extensions->has_VK_WINE_openxr_device_extensions = 1;
 }
 
 static VkColorSpaceKHR wayland_vulkan_map_colorspace(VkColorSpaceKHR colorspace, struct client_surface *client)
@@ -258,6 +260,9 @@ static UINT wayland_vulkan_get_hwnd_dmabuf_caps(HWND hwnd, void *caps_ptr, void 
         count++;
 
     memset(caps, 0, sizeof(*caps));
+    caps->main_pci_address = process_wayland.dmabuf_main_pci_address;
+    caps->main_device_major = process_wayland.dmabuf_main_device_major;
+    caps->main_device_minor = process_wayland.dmabuf_main_device_minor;
     wl_list_for_each(entry, &process_wayland.dmabuf_formats, link)
     {
         if (copied >= max_format_modifiers)

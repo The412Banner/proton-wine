@@ -1002,9 +1002,30 @@ BOOL WINAPI WINTRUST_AddSgnr(CRYPT_PROVIDER_DATA *data,
     }
     if (fCounterSigner)
     {
-        FIXME("unimplemented for counter signers\n");
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        CRYPT_PROVIDER_SGNR *signer, *counterSigners;
+
+        if (idxSigner >= data->csSigners)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        signer = &data->pasSigners[idxSigner];
+        counterSigners = realloc(signer->pasCounterSigners,
+         (signer->csCounterSigners + 1) * sizeof(CRYPT_PROVIDER_SGNR));
+        if (!counterSigners)
+        {
+            SetLastError(ERROR_OUTOFMEMORY);
+            return FALSE;
+        }
+        signer->pasCounterSigners = counterSigners;
+        if (sgnr->cbStruct == sizeof(CRYPT_PROVIDER_SGNR))
+            memcpy(&counterSigners[signer->csCounterSigners], sgnr,
+             sizeof(CRYPT_PROVIDER_SGNR));
+        else
+            memset(&counterSigners[signer->csCounterSigners], 0,
+             sizeof(CRYPT_PROVIDER_SGNR));
+        signer->csCounterSigners++;
+        return TRUE;
     }
     data->pasSigners = realloc(data->pasSigners,
      (data->csSigners + 1) * sizeof(CRYPT_PROVIDER_SGNR));
@@ -1039,29 +1060,34 @@ BOOL WINAPI WINTRUST_AddCert(CRYPT_PROVIDER_DATA *data, DWORD idxSigner,
  BOOL fCounterSigner, DWORD idxCounterSigner, PCCERT_CONTEXT pCert2Add)
 {
     BOOL ret = FALSE;
+    CRYPT_PROVIDER_SGNR *sgnr;
+    CRYPT_PROVIDER_CERT *chain;
 
     TRACE("(%p, %ld, %d, %ld, %p)\n", data, idxSigner, fCounterSigner,
-     idxSigner, pCert2Add);
+     idxCounterSigner, pCert2Add);
 
+    sgnr = &data->pasSigners[idxSigner];
     if (fCounterSigner)
     {
-        FIXME("unimplemented for counter signers\n");
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        if (idxSigner >= data->csSigners ||
+         idxCounterSigner >= sgnr->csCounterSigners)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        sgnr = &sgnr->pasCounterSigners[idxCounterSigner];
     }
-    data->pasSigners[idxSigner].pasCertChain =
-     realloc(data->pasSigners[idxSigner].pasCertChain,
-     (data->pasSigners[idxSigner].csCertChain + 1) *
-     sizeof(CRYPT_PROVIDER_CERT));
-    if (data->pasSigners[idxSigner].pasCertChain)
+    chain = realloc(sgnr->pasCertChain,
+     (sgnr->csCertChain + 1) * sizeof(CRYPT_PROVIDER_CERT));
+    if (chain)
     {
-        CRYPT_PROVIDER_CERT *cert = &data->pasSigners[idxSigner].pasCertChain[
-         data->pasSigners[idxSigner].csCertChain];
+        CRYPT_PROVIDER_CERT *cert = &chain[sgnr->csCertChain];
 
+        sgnr->pasCertChain = chain;
         memset(cert, 0, sizeof(*cert));
         cert->cbStruct = sizeof(CRYPT_PROVIDER_CERT);
         cert->pCert = CertDuplicateCertificateContext(pCert2Add);
-        data->pasSigners[idxSigner].csCertChain++;
+        sgnr->csCertChain++;
         ret = TRUE;
     }
     else

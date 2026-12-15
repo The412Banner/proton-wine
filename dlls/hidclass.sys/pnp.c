@@ -36,6 +36,34 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_UsagePage, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 2);
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_UsageId, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 3);
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_IsReadOnly, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 4);
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_VendorId, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 5);
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_ProductId, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 6);
+DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_HID_VersionNumber, 0xcbf38310, 0x4a17, 0x4310, 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b, 7);
+
+static void set_hid_interface_properties( struct phys_device *pdo, HIDP_COLLECTION_DESC *desc )
+{
+    USHORT usage_page = desc->UsagePage, usage = desc->Usage;
+    USHORT vid = pdo->information.VendorID, pid = pdo->information.ProductID;
+    USHORT version = pdo->information.VersionNumber;
+    DEVPROP_BOOLEAN read_only = DEVPROP_FALSE;
+
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_UsagePage, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_UINT16, sizeof(usage_page), &usage_page );
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_UsageId, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_UINT16, sizeof(usage), &usage );
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_IsReadOnly, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_BOOLEAN, sizeof(read_only), &read_only );
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_VendorId, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_UINT16, sizeof(vid), &vid );
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_ProductId, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_UINT16, sizeof(pid), &pid );
+    IoSetDeviceInterfacePropertyData( &pdo->link_name, &DEVPKEY_DeviceInterface_HID_VersionNumber, LOCALE_NEUTRAL, 0,
+                                      DEVPROP_TYPE_UINT16, sizeof(version), &version );
+}
+
 DEFINE_GUID(GUID_DEVINTERFACE_WINEXINPUT, 0x6c53d5fd, 0x6480, 0x440f, 0xb6, 0x18, 0x47, 0x67, 0x50, 0xc5, 0xe1, 0xa6);
 
 #ifdef __ASM_USE_FASTCALL_WRAPPER
@@ -574,6 +602,8 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
                 ERR( "Failed to register interface, status %#lx.\n", status );
                 break;
             }
+
+            set_hid_interface_properties( pdo, desc );
 
             /* FIXME: This should probably be done in mouhid.sys. */
             if (desc->UsagePage == HID_USAGE_PAGE_GENERIC && desc->Usage == HID_USAGE_GENERIC_MOUSE)

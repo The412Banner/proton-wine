@@ -262,6 +262,21 @@ struct client_surface_funcs
     void (*deactivate)( struct client_surface *surface );
     /* present the client surface if necessary, hdc != NULL when offscreen, called from render thread */
     void (*present)( struct client_surface *surface, HDC hdc );
+    /* a swapchain or an OpenGL drawable is about to present to the surface through host WSI, called
+     * from render thread; superseded when a later swapchain of the same present targets the same
+     * window; returning FALSE discards the frame instead, which is only possible when discardable */
+    BOOL (*prepare_present)( struct client_surface *surface, BOOL superseded, BOOL discardable );
+    /* the present that prepare_present was called for is over, whether or not the frame was presented
+     * and whether or not the surface is still attached to a window, called from render thread */
+    void (*finish_present)( struct client_surface *surface );
+    /* a swapchain is about to queue a frame to the surface through host WSI, where the host waits for
+     * the compositor to take the previous frame: that one, this one (wait is set then) or both have a
+     * present mode that waits, called from render thread without locks; returning FALSE discards the
+     * frame instead, which the caller made sure is possible */
+    BOOL (*throttle_present)( struct client_surface *surface, BOOL wait );
+    /* the present that throttle_present returned TRUE for is over, queued when the host took the
+     * frame, called from render thread without locks */
+    void (*throttle_present_done)( struct client_surface *surface, BOOL queued );
 };
 
 struct client_surface
@@ -278,6 +293,8 @@ struct client_surface
     LONG                               updated;        /* has been moved / resized / reparented */
     LONG                               offscreen;      /* client window is offscreen */
     LONG                               presentation_generation; /* invalidates stale presentation waits */
+    RECT                               content_rect;   /* scaled contents rect in the drawable, empty to fill it */
+    SIZE                               drawable_size;  /* drawable size when content_rect is set */
 };
 
 W32KAPI void *client_surface_create( UINT size, const struct client_surface_funcs *funcs, HWND hwnd );
@@ -289,6 +306,10 @@ W32KAPI BOOL client_surface_activate( struct client_surface *surface, BOOL nativ
                                       struct client_surface **owner );
 W32KAPI void client_surface_deactivate( struct client_surface *surface, BOOL native );
 W32KAPI void client_surface_present( struct client_surface *surface );
+W32KAPI BOOL client_surface_prepare_present( struct client_surface *surface, BOOL superseded, BOOL discardable );
+W32KAPI void client_surface_finish_present( struct client_surface *surface );
+W32KAPI BOOL client_surface_throttle_present( struct client_surface *surface, BOOL wait );
+W32KAPI void client_surface_throttle_present_done( struct client_surface *surface, BOOL queued );
 W32KAPI void client_surface_update( struct client_surface *surface );
 W32KAPI void update_client_surfaces( HWND hwnd );
 W32KAPI void detach_client_surfaces( HWND hwnd );

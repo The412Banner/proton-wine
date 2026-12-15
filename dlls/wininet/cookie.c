@@ -912,8 +912,9 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
     substr_t value;
     const WCHAR *end_ptr;
     FILETIME expiry, create;
-    BOOL expired = FALSE, update_persistent = FALSE;
+    BOOL expired = FALSE, update_persistent = FALSE, has_max_age = FALSE;
     DWORD cookie_flags = 0, len;
+    LONGLONG max_age = 0;
 
     TRACE("%s %s %s=%s %lx\n", debugstr_wn(domain.str, domain.len), debugstr_wn(path.str, path.len),
           debugstr_wn(name.str, name.len), debugstr_wn(data.str, data.len), flags);
@@ -972,11 +973,13 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
 
             substr_skip(&data, len);
 
+            /* only this attribute: the rest of the cookie string does not have
+             * to fit into the buffer */
             if(end_ptr > data.str && (end_ptr - data.str < ARRAY_SIZE(buf) - 1)) {
-                memcpy(buf, data.str, data.len*sizeof(WCHAR));
-                buf[data.len] = 0;
+                memcpy(buf, data.str, (end_ptr - data.str) * sizeof(WCHAR));
+                buf[end_ptr - data.str] = 0;
 
-                if (InternetTimeToSystemTimeW(data.str, &st, 0)) {
+                if (InternetTimeToSystemTimeW(buf, &st, 0)) {
                     SystemTimeToFileTime(&st, &expiry);
 
                     if (CompareFileTime(&create,&expiry) > 0) {
@@ -1003,13 +1006,46 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
 
             FIXME("version not handled (%s)\n",debugstr_wn(data.str, data.len));
         }else if(data.len >= (len = ARRAY_SIZE(max_ageW)) && !wcsnicmp(data.str, max_ageW, len)) {
-            /* Native doesn't support Max-Age attribute. */
-            WARN("Max-Age ignored\n");
+            /* Native doesn't support the Max-Age attribute, and a cookie that
+             * has nothing else for its lifetime is gone when the process
+             * exits. Servers send it alone because every current browser
+             * supports it: an application with an embedded browser then
+             * forgets a saved login. Take it, like those browsers do. */
+            const WCHAR *ptr = data.str + len;
+            BOOL negative = FALSE;
+
+            max_age = 0;
+            if(ptr < end_ptr && *ptr == '-') {
+                negative = TRUE;
+                ptr++;
+            }
+            has_max_age = ptr < end_ptr;
+            for(; ptr < end_ptr; ptr++) {
+                if(*ptr < '0' || *ptr > '9') {
+                    has_max_age = FALSE;
+                    break;
+                }
+                if(max_age < 0x7fffffff) max_age = max_age * 10 + *ptr - '0';
+            }
+            if(negative) max_age = 0;
+            if(!has_max_age) WARN("Invalid Max-Age ignored\n");
         }else if(data.len) {
             FIXME("Unknown additional option %s\n", debugstr_wn(data.str, data.len));
         }
 
         substr_skip(&data, end_ptr - data.str);
+    }
+
+    /* Max-Age has precedence over Expires */
+    if(has_max_age) {
+        ULARGE_INTEGER time;
+
+        time.u.LowPart = create.dwLowDateTime;
+        time.u.HighPart = create.dwHighDateTime;
+        time.QuadPart += max_age * 10000000;
+        expiry.dwLowDateTime = time.u.LowPart;
+        expiry.dwHighDateTime = time.u.HighPart;
+        expired = !max_age;
     }
 
     EnterCriticalSection(&cookie_cs);

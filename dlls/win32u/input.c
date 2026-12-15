@@ -40,6 +40,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 WINE_DECLARE_DEBUG_CHANNEL(keyboard);
+WINE_DECLARE_DEBUG_CHANNEL(focus);
 
 static const WCHAR keyboard_layouts_keyW[] =
 {
@@ -776,7 +777,6 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
 {
     BOOL ret = TRUE;
     DWORD last_change = 0;
-    RECT rect;
 
     if (!pt) return FALSE;
 
@@ -789,9 +789,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
         if (!ret) return FALSE;
     }
 
-    SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
-    rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-    *pt = *(POINT *)&rect.left;
+    *pt = map_point_raw_to_virt( *pt, get_thread_dpi() );
     return ret;
 }
 
@@ -1420,7 +1418,8 @@ HKL WINAPI NtUserActivateKeyboardLayout( HKL layout, UINT flags )
     if (!user_driver->pActivateKeyboardLayout( layout, flags ))
         return 0;
 
-    old_layout = info->kbd_layout;
+    /* compare with the effective layout, kbd_layout is NULL until the first change */
+    old_layout = NtUserGetKeyboardLayout( 0 );
     if (old_layout != layout)
     {
         HWND ime_hwnd = get_default_ime_window( 0 );
@@ -2148,6 +2147,8 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             previous = wine_server_ptr_handle( reply->previous );
     }
     SERVER_END_REQ;
+    if (!ret || previous != hwnd)
+        TRACE_(focus)( "active %p -> %p, mouse %u, ret %u\n", previous, hwnd, mouse, ret );
     if (!ret) return FALSE;
     if (prev) *prev = previous;
     if (previous == hwnd) goto done;
@@ -2237,6 +2238,7 @@ HWND WINAPI NtUserSetActiveWindow( HWND hwnd )
     HWND prev;
 
     TRACE( "%p\n", hwnd );
+    TRACE_(focus)( "SetActiveWindow %p, active %p\n", hwnd, get_active_window() );
 
     if (hwnd)
     {
@@ -2298,9 +2300,14 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
         if (call_hooks( WH_CBT, HCBT_SETFOCUS, (WPARAM)hwnd, (LPARAM)previous, 0 )) return 0;
 
         /* activate hwndTop if needed. */
-        if (!(active = get_active_window()) && !set_foreground_window( hwndTop, FALSE, FALSE )) return 0;
+        if (!(active = get_active_window()))
+        {
+            TRACE_(focus)( "SetFocus %p with no active window, setting foreground %p\n", hwnd, hwndTop );
+            if (!set_foreground_window( hwndTop, FALSE, FALSE )) return 0;
+        }
         if (hwndTop != active)
         {
+            TRACE_(focus)( "SetFocus %p activates %p, active %p\n", hwnd, hwndTop, active );
             if (!set_active_window( hwndTop, NULL, FALSE, FALSE, 0 )) return 0;
             if (!is_window( hwnd )) return 0;  /* Abort if window destroyed */
 
@@ -2323,12 +2330,15 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
  */
 BOOL WINAPI NtUserSetForegroundWindow( HWND hwnd )
 {
+    TRACE_(focus)( "SetForegroundWindow %p, foreground %p\n", hwnd, NtUserGetForegroundWindow() );
     return set_foreground_window( hwnd, FALSE, FALSE );
 }
 
 /*******************************************************************
  *		set_foreground_window
  */
+static void apply_deferred_clip( HWND foreground );
+
 BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
 {
     BOOL ret, send_msg_old = FALSE, send_msg_new = FALSE;
@@ -2352,6 +2362,11 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
     SERVER_END_REQ;
 
     TRACE( "hwnd %p, mouse %u, internal %u -> ret %u, previous %p\n", hwnd, mouse, internal, ret, previous );
+    if (!ret || previous != hwnd)
+        TRACE_(focus)( "foreground %p -> %p (thread %04x), mouse %u, internal %u, ret %u, error %u\n", previous, hwnd,
+                       (int)new_thread_id, mouse, internal, ret, ret ? 0 : (int)RtlGetLastWin32Error() );
+
+    if (ret) apply_deferred_clip( hwnd );
 
     if (ret && previous != hwnd)
     {
@@ -2900,6 +2915,62 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
     return FALSE;
 }
 
+/* ClipCursor() calls made while the desktop is foreground are deferred until a
+ * window of the process is foreground again, raw coordinates */
+static pthread_mutex_t deferred_clip_lock = PTHREAD_MUTEX_INITIALIZER;
+static RECT deferred_clip;
+static BOOL deferred_clip_set;
+
+static void set_deferred_clip( const RECT *raw_rect )
+{
+    pthread_mutex_lock( &deferred_clip_lock );
+    if ((deferred_clip_set = !!raw_rect)) deferred_clip = *raw_rect;
+    pthread_mutex_unlock( &deferred_clip_lock );
+}
+
+static BOOL get_deferred_clip( RECT *raw_rect, BOOL take )
+{
+    BOOL ret;
+
+    pthread_mutex_lock( &deferred_clip_lock );
+    if ((ret = deferred_clip_set)) *raw_rect = deferred_clip;
+    if (take) deferred_clip_set = FALSE;
+    pthread_mutex_unlock( &deferred_clip_lock );
+    return ret;
+}
+
+static BOOL set_clip_cursor_rect( const RECT *raw_rect )
+{
+    BOOL ret;
+
+    SERVER_START_REQ( set_cursor )
+    {
+        if (raw_rect)
+        {
+            req->flags       = SET_CURSOR_CLIP;
+            req->clip        = wine_server_rectangle( *raw_rect );
+        }
+        else req->flags = SET_CURSOR_NOCLIP;
+
+        ret = !wine_server_call( req );
+    }
+    SERVER_END_REQ;
+
+    return ret;
+}
+
+/* apply a clip deferred while the desktop was foreground */
+static void apply_deferred_clip( HWND foreground )
+{
+    DWORD pid;
+    RECT rect;
+
+    if (!foreground || !get_window_thread( foreground, &pid ) || pid != GetCurrentProcessId()) return;
+    if (!get_deferred_clip( &rect, TRUE )) return;
+    TRACE( "applying the clip %s deferred while the desktop was foreground\n", wine_dbgstr_rect( &rect ) );
+    set_clip_cursor_rect( &rect );
+}
+
 static BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
@@ -2956,6 +3027,13 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
  */
 BOOL WINAPI NtUserGetClipCursor( RECT *rect )
 {
+    RECT raw;
+
+    if (rect && get_deferred_clip( &raw, FALSE ))
+    {
+        *rect = map_rect_raw_to_virt( raw, get_thread_dpi() );
+        return TRUE;
+    }
     return get_clip_cursor( rect, get_thread_dpi(), MDT_DEFAULT );
 }
 
@@ -2968,15 +3046,20 @@ BOOL WINAPI NtUserClipCursor( const RECT *rect )
     HWND foreground = NtUserGetForegroundWindow();
     UINT dpi = get_thread_dpi();
     RECT new_rect, full_rect;
-    BOOL ret;
 
     TRACE( "Clipping to %s\n", wine_dbgstr_rect(rect) );
 
     if (foreground == NtUserGetDesktopWindow())
     {
-        WARN( "desktop is foreground, ignoring ClipCursor\n" );
+        /* keep it for when a window of the process is foreground again, the
+         * graphics driver may save and restore it meanwhile (Age of Wonders:
+         * ddraw's clip to the display mode on restore) */
+        if (rect) new_rect = map_rect_virt_to_raw( *rect, dpi );
+        set_deferred_clip( rect ? &new_rect : NULL );
+        WARN( "desktop is foreground, deferring ClipCursor\n" );
         rect = NULL;
     }
+    else set_deferred_clip( NULL );
 
     if (rect)
     {
@@ -3010,20 +3093,7 @@ BOOL WINAPI NtUserClipCursor( const RECT *rect )
         rect = &new_rect;
     }
 
-    SERVER_START_REQ( set_cursor )
-    {
-        if (rect)
-        {
-            req->flags       = SET_CURSOR_CLIP;
-            req->clip        = wine_server_rectangle( *rect );
-        }
-        else req->flags = SET_CURSOR_NOCLIP;
-
-        ret = !wine_server_call( req );
-    }
-    SERVER_END_REQ;
-
-    return ret;
+    return set_clip_cursor_rect( rect );
 }
 
 /**********************************************************************

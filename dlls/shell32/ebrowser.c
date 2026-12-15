@@ -356,6 +356,11 @@ static HRESULT create_new_shellview(ExplorerBrowserImpl *This, IShellItem *psi)
         {
             if(This->hwnd_sv)
             {
+                FOLDERSETTINGS fs;
+
+                /* keep the view mode picked by the user when browsing elsewhere */
+                if (SUCCEEDED(IShellView_GetCurrentInfo(This->psv, &fs)) && fs.ViewMode)
+                    This->fs.ViewMode = fs.ViewMode;
                 IShellView_DestroyViewWindow(This->psv);
                 This->hwnd_sv = NULL;
             }

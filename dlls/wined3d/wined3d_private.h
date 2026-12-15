@@ -3692,6 +3692,9 @@ struct wined3d_device_context
     struct wined3d_state *state;
 };
 
+void wined3d_swapchain_refresh_front(struct wined3d_swapchain *swapchain);
+void wined3d_swapchain_flush_front(struct wined3d_swapchain *swapchain);
+
 struct wined3d_cs
 {
     struct wined3d_device_context c;
@@ -4117,6 +4120,10 @@ struct wined3d_swapchain
     struct wined3d_texture *front_buffer;
     struct wined3d_gamma_ramp orig_gamma;
     bool reapply_mode;
+    /* the front buffer was drawn to, flush it once the application stops
+     * drawing: the driver may hold front buffer presents back, see
+     * wined3d_swapchain_flush_front() */
+    bool front_flush_pending;
     const struct wined3d_format *ds_format;
     struct wined3d_palette *palette;
     RECT front_buffer_update;

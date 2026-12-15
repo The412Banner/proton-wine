@@ -31,7 +31,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
@@ -241,6 +243,9 @@ static void zwp_linux_dmabuf_feedback_v1_handle_done(void *data,
     }
 
     pthread_mutex_lock(&process_wayland.dmabuf_mutex);
+    process_wayland.dmabuf_main_pci_address = state->main_pci_address;
+    process_wayland.dmabuf_main_device_major = state->main_device_major;
+    process_wayland.dmabuf_main_device_minor = state->main_device_minor;
     wayland_dmabuf_clear_format_list(&process_wayland.dmabuf_formats);
     wl_list_for_each_safe(entry, next, &state->pending_formats, link)
     {
@@ -293,9 +298,29 @@ static void zwp_linux_dmabuf_feedback_v1_handle_format_table(void *data,
     munmap(map, size);
 }
 
+/* Remember the PCI address of the compositor's GPU, so producers rendering on
+ * another GPU can keep the buffers they share out of their VRAM. */
 static void zwp_linux_dmabuf_feedback_v1_handle_main_device(void *data,
         struct zwp_linux_dmabuf_feedback_v1 *feedback, struct wl_array *device)
 {
+    struct wayland_dmabuf_feedback *state = data;
+    unsigned int domain, bus, slot, function;
+    char path[64], link[256], *name;
+    dev_t main_device;
+    ssize_t len;
+
+    state->main_pci_address = state->main_device_major = state->main_device_minor = 0;
+    if (device->size != sizeof(main_device)) return;
+    memcpy(&main_device, device->data, sizeof(main_device));
+    state->main_device_major = major(main_device);
+    state->main_device_minor = minor(main_device);
+    snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device", major(main_device), minor(main_device));
+    if ((len = readlink(path, link, sizeof(link) - 1)) <= 0) return;
+    link[len] = 0;
+    name = strrchr(link, '/') ? strrchr(link, '/') + 1 : link;
+    if (sscanf(name, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4) return;
+    state->main_pci_address = domain << 16 | bus << 8 | slot << 3 | function;
+    TRACE("compositor GPU %u:%u, PCI %s\n", major(main_device), minor(main_device), name);
 }
 
 static void zwp_linux_dmabuf_feedback_v1_handle_tranche_done(void *data,
@@ -534,9 +559,9 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "zxdg_decoration_manager_v1") == 0)
     {
         if (wayland_disable_ssd()) return;
-        if (version < 2) return;
         process_wayland.zxdg_decoration_manager_v1 =
-            wl_registry_bind(registry, id, &zxdg_decoration_manager_v1_interface, 2);
+            wl_registry_bind(registry, id, &zxdg_decoration_manager_v1_interface,
+                             version < 2 ? version : 2);
     }
     else if (strcmp(interface, "wp_color_manager_v1") == 0)
     {
@@ -568,6 +593,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         process_wayland.wl_fixes = wl_registry_bind(registry, id, &wl_fixes_interface, 2);
     }
 #endif
+    else if (strcmp(interface, "wp_fifo_manager_v1") == 0)
+    {
+        process_wayland.wp_fifo_manager_v1_id = id;
+    }
     else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0)
     {
         process_wayland.zwp_linux_dmabuf_v1 =
@@ -601,6 +630,7 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
 #endif
 
     if (wayland_output_remove(id)) return;
+    if (process_wayland.wp_fifo_manager_v1_id == id) process_wayland.wp_fifo_manager_v1_id = 0;
 
     seat = &process_wayland.seat;
     if (seat->wl_seat && seat->global_id == id)

@@ -144,6 +144,19 @@
 
 #define MENU_SHV_FILE 144
 
+/* shell view background menu (MENU_002); it is merged with command ids
+ * relative to FCIDM_BASE, so everything in it must be in that range */
+#define FCIDM_BASE                  0x7000
+#define IDM_SHVIEW_SORT_NAME        0x7060  /* + list view column */
+#define IDM_SHVIEW_SORT_SIZE        0x7061
+#define IDM_SHVIEW_SORT_TYPE        0x7062
+#define IDM_SHVIEW_SORT_DATE        0x7063
+#define IDM_SHVIEW_SORT_ASCENDING   0x7064
+#define IDM_SHVIEW_SORT_DESCENDING  0x7065
+#define IDM_SHVIEW_VIEW_MENU        0x7070
+#define IDM_SHVIEW_ARRANGE_MENU     0x7071
+#define IDM_SHVIEW_NEW_MENU         0x7072
+
 #define MENU_CPANEL                 200
 #define IDM_CPANEL_EXIT             201
 #define IDM_CPANEL_ABOUT            202

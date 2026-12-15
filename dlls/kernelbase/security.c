@@ -618,6 +618,22 @@ exit:
     return ret;
 }
 
+/******************************************************************************
+ * CheckTokenMembershipEx    (kernelbase.@)
+ */
+BOOL WINAPI CheckTokenMembershipEx( HANDLE token, PSID sid_to_check, DWORD flags, PBOOL is_member )
+{
+    TRACE( "(%p %s %#lx %p)\n", token, debugstr_sid(sid_to_check), flags, is_member );
+
+    /* CTMF_INCLUDE_APPCONTAINER makes no difference without app containers. */
+    if (flags & ~0x1)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    return CheckTokenMembership( token, sid_to_check, is_member );
+}
+
 /*************************************************************************
  * CreateRestrictedToken    (kernelbase.@)
  */

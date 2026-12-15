@@ -77,6 +77,7 @@ enum device_status
     STATUS_UNACQUIRED,
     STATUS_ACQUIRED,
     STATUS_UNPLUGGED,
+    STATUS_LOST, /* unacquired by a foreground window change */
 };
 
 struct dinput_device

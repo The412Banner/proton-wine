@@ -1584,6 +1584,16 @@ static int collect_punch_through_holes( struct window *win, struct region *paren
                                         offset_y + win->client_rect.top ) &&
                 !union_region( transparent_above, transparent_above, visible ))
                 goto done;
+            /* A WS_EX_TRANSPARENT window can still host descendants that present
+             * their own content, such as an embedded browser's child window living
+             * in another process. Skipping the whole subtree leaves no hole and the
+             * parent paints over it. Walk into it when a descendant is clipped out. */
+            if ((ptr->paint_flags & PAINT_CLIP_CLIENT_CHILD) &&
+                !collect_punch_through_holes( ptr, client_clip, holes, covered,
+                                              transparent_above, gdi_over,
+                                              offset_x + win->client_rect.left,
+                                              offset_y + win->client_rect.top ))
+                goto done;
             continue;
         }
 
@@ -3400,7 +3410,11 @@ static int hwnd_dmabuf_alloc_gdi_overlay_producer_handle( struct window *win, ob
 
 static void hwnd_dmabuf_commit_producer_open( struct window *win, int exclusive )
 {
-    if (!window_has_self_presenting_content( win )) update_clip_client_flags( win );
+    /* The parents must be flagged even when this window already presents its own
+     * content: a cross-process child registers its pixel format in another process,
+     * so the ancestors here were never walked and collect_punch_through_holes()
+     * stops before reaching it. The flag is a heuristic and never reset. */
+    update_clip_client_flags( win );
     win->dmabuf_producer_count++;
     if (exclusive)
         win->dmabuf_exclusive_count++;

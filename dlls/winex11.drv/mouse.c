@@ -27,6 +27,7 @@
 
 #include <math.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/cursorfont.h>
 #include <stdarg.h>
@@ -127,6 +128,7 @@ static const UINT button_up_data[NB_BUTTONS] =
 XContext cursor_context = 0;
 
 static RECT clip_rect;
+static POINT clip_window_pos; /* origin of the clipping window, which may not be the origin of clip_rect */
 static Cursor create_cursor( HANDLE handle );
 
 #ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
@@ -452,6 +454,61 @@ void x11drv_xinput2_init( struct x11drv_thread_data *data )
 
 #endif /* HAVE_X11_EXTENSIONS_XINPUT2_H */
 
+/* Xwayland only confines the pointer to an InputOnly window if a toplevel
+ * contains it, keep the clipping window inside the toplevel of this thread it
+ * overlaps most: a window manager may not put a restored fullscreen window
+ * back at the top of the screen (labwc, Age of Wonders after a minimize).
+ * Only do that for fullscreen windows and windows that are large enough for
+ * the clip rectangle, otherwise an application that clips the cursor to the
+ * screen would get it confined to its window. */
+static void clamp_clip_window_to_toplevel( Display *display, POINT *pos, int *width, int *height )
+{
+    Window root, parent, *children = NULL, best = 0;
+    int best_area = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    unsigned int i, count = 0;
+    XWindowAttributes attr;
+    HWND hwnd;
+
+    if (!XQueryTree( display, DefaultRootWindow( display ), &root, &parent, &children, &count )) return;
+    for (i = 0; i < count; i++)
+    {
+        int left, top, right, bottom, area;
+
+        if (XFindContext( display, children[i], winContext, (char **)&hwnd )) continue;
+        if (!XGetWindowAttributes( display, children[i], &attr )) continue;
+        if (attr.map_state != IsViewable || attr.class != InputOutput) continue;
+        if (attr.width < *width || attr.height < *height)
+        {
+            struct x11drv_win_data *data;
+            BOOL fullscreen;
+
+            if (!(data = get_win_data( hwnd ))) continue;
+            fullscreen = data->is_fullscreen || (data->pending_state.net_wm_state & (1 << NET_WM_STATE_FULLSCREEN));
+            release_win_data( data );
+            if (!fullscreen) continue;
+        }
+        left = max( pos->x, attr.x );
+        top = max( pos->y, attr.y );
+        right = min( pos->x + *width, attr.x + attr.width );
+        bottom = min( pos->y + *height, attr.y + attr.height );
+        if (right <= left || bottom <= top) continue;
+        area = (right - left) * (bottom - top);
+        if (area <= best_area) continue;
+        best_area = area;
+        best = children[i];
+        x0 = left; y0 = top; x1 = right; y1 = bottom;
+    }
+    if (children) XFree( children );
+    if (!best || (x0 == pos->x && y0 == pos->y && x1 - x0 == *width && y1 - y0 == *height)) return;
+
+    TRACE( "keeping the clipping window inside %lx: %d,%d %dx%d -> %d,%d %dx%d\n", best, (int)pos->x, (int)pos->y,
+           *width, *height, x0, y0, x1 - x0, y1 - y0 );
+    pos->x = x0;
+    pos->y = y0;
+    *width = x1 - x0;
+    *height = y1 - y0;
+}
+
 /***********************************************************************
  *		grab_clipping_window
  *
@@ -463,12 +520,21 @@ static BOOL grab_clipping_window( const RECT *clip )
     struct x11drv_thread_data *data = x11drv_thread_data();
     Window clip_window;
     HCURSOR cursor;
+    BOOL regrab;
+    int width, height;
     POINT pos;
 
     /* don't clip in the desktop process */
     if (NtUserGetWindowThread( NtUserGetDesktopWindow(), NULL ) == GetCurrentThreadId()) return TRUE;
     /* don't clip the cursor if the X input focus is on another process window */
     if (!is_current_process_focused()) return TRUE;
+    /* the Steam overlay needs the pointer while it is open, clip again when it closes */
+    if (steam_overlay_is_open())
+    {
+        TRACE( "Steam overlay is open, not clipping to %s\n", wine_dbgstr_rect(clip) );
+        if (data) data->steam_overlay_unclipped = TRUE;
+        return FALSE;
+    }
 
     if (!data) return FALSE;
     if (!(clip_window = init_clip_window())) return TRUE;
@@ -490,14 +556,24 @@ static BOOL grab_clipping_window( const RECT *clip )
 
     TRACE( "clipping to %s win %lx\n", wine_dbgstr_rect(clip), clip_window );
 
+    regrab = data->clip_ungrab;
+    data->clip_ungrab = FALSE;
     if (!data->clipping_cursor) XUnmapWindow( data->display, clip_window );
     pos = virtual_screen_to_root( clip->left, clip->top );
-    XMoveResizeWindow( data->display, clip_window, pos.x, pos.y,
-                       max( 1, clip->right - clip->left ), max( 1, clip->bottom - clip->top ) );
+    width = max( 1, clip->right - clip->left );
+    height = max( 1, clip->bottom - clip->top );
+    clamp_clip_window_to_toplevel( data->display, &pos, &width, &height );
+    /* Xwayland only drops an existing pointer confinement when the grab ends */
+    if (regrab && data->clipping_cursor)
+    {
+        XUngrabPointer( data->display, CurrentTime );
+        clipping_cursor = FALSE;
+    }
+    XMoveResizeWindow( data->display, clip_window, pos.x, pos.y, width, height );
     XMapWindow( data->display, clip_window );
 
     /* if the rectangle is shrinking we may get a pointer warp */
-    if (!data->clipping_cursor || clip->left > clip_rect.left || clip->top > clip_rect.top ||
+    if (regrab || !data->clipping_cursor || clip->left > clip_rect.left || clip->top > clip_rect.top ||
         clip->right < clip_rect.right || clip->bottom < clip_rect.bottom)
         data->warp_serial = NextRequest( data->display );
 
@@ -523,6 +599,7 @@ static BOOL grab_clipping_window( const RECT *clip )
         return FALSE;
     }
     clip_rect = *clip;
+    clip_window_pos = root_to_virtual_screen( pos.x, pos.y );
     data->clipping_cursor = TRUE;
     return TRUE;
 #else
@@ -548,7 +625,278 @@ void ungrab_clipping_window(void)
     if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
     clipping_cursor = FALSE;
     data->clipping_cursor = FALSE;
+    data->clip_ungrab = FALSE;
     x11drv_xinput2_disable( data->display, DefaultRootWindow( data->display ) );
+}
+
+/* Games without the Steam API never receive GameOverlayActivated, so lsteamclient
+ * never signals the overlay. Steam's overlay renderer interposes XCheckIfEvent and
+ * swallows input events while the overlay is open, so probe it with a motion event
+ * at the current pointer position, as the Wayland overlay bridge does. */
+static int (*p_XPutBackEvent_internal)( Display *display, XEvent *event );
+static pthread_once_t steam_overlay_once = PTHREAD_ONCE_INIT;
+static BOOL steam_overlay_hooked, steam_overlay_open, steam_overlay_set_event;
+static HANDLE steam_overlay_present_event;
+static UINT steam_overlay_last_probe;
+static pthread_mutex_t steam_overlay_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+struct steam_overlay_probe
+{
+    Window window;
+    unsigned long serial;
+    int x, y;
+};
+
+static void init_steam_overlay_state(void)
+{
+    const char *env = getenv( "WINE_X11_STEAM_OVERLAY_STATE" );
+    void *func;
+    Dl_info info;
+
+    if (env && !atoi( env )) return;
+    if (!(func = dlsym( RTLD_DEFAULT, "XCheckIfEvent" ))) return;
+    if (!dladdr( func, &info ) || !info.dli_fname || !strstr( info.dli_fname, "gameoverlayrenderer" )) return;
+    if (!(p_XPutBackEvent_internal = dlsym( RTLD_DEFAULT, "_XPutBackEvent" ))) return;
+    TRACE( "XCheckIfEvent is interposed by %s\n", info.dli_fname );
+    steam_overlay_hooked = TRUE;
+
+    /* tells wined3d to present again while the overlay is open, Steam draws it
+     * in the X11 present hooks; the Wayland overlay bridge draws on its own */
+    {
+        OBJECT_ATTRIBUTES attr;
+        UNICODE_STRING str;
+        WCHAR buffer[MAX_PATH];
+        char path[MAX_PATH];
+        int len = snprintf( path, sizeof(path), "\\Sessions\\%u\\BaseNamedObjects\\__wine_x11_steam_overlay_present",
+                            (int)NtCurrentTeb()->Peb->SessionId );
+
+        ascii_to_unicode( buffer, path, len + 1 );
+        str.Buffer = buffer;
+        str.Length = len * sizeof(WCHAR);
+        str.MaximumLength = (len + 1) * sizeof(WCHAR);
+        InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, 0, NULL );
+        NtCreateEvent( &steam_overlay_present_event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE );
+    }
+}
+
+static Bool match_steam_overlay_probe( Display *display, XEvent *event, XPointer arg )
+{
+    const struct steam_overlay_probe *probe = (const struct steam_overlay_probe *)arg;
+
+    return event->type == MotionNotify && event->xmotion.window == probe->window &&
+           event->xmotion.serial == probe->serial && event->xmotion.x == probe->x &&
+           event->xmotion.y == probe->y;
+}
+
+/* returns TRUE if Steam swallowed the probe event */
+static BOOL probe_steam_overlay( Display *display )
+{
+    struct steam_overlay_probe probe;
+    Window window, root, child;
+    int root_x, root_y, x, y;
+    unsigned int state;
+    XEvent event, returned;
+    HWND hwnd;
+
+    if (!(hwnd = NtUserGetForegroundWindow())) return FALSE;
+    if (!(window = X11DRV_get_whole_window( hwnd ))) return FALSE;
+    if (!XQueryPointer( display, window, &root, &child, &root_x, &root_y, &x, &y, &state )) return FALSE;
+
+    memset( &event, 0, sizeof(event) );
+    event.xmotion.type = MotionNotify;
+    event.xmotion.serial = LastKnownRequestProcessed( display );
+    event.xmotion.send_event = False;
+    event.xmotion.display = display;
+    event.xmotion.window = window;
+    event.xmotion.root = root;
+    event.xmotion.subwindow = None;
+    event.xmotion.time = CurrentTime;
+    event.xmotion.x = x;
+    event.xmotion.y = y;
+    event.xmotion.x_root = root_x;
+    event.xmotion.y_root = root_y;
+    event.xmotion.state = state;
+    event.xmotion.is_hint = NotifyNormal;
+    event.xmotion.same_screen = True;
+
+    probe.window = window;
+    probe.serial = event.xmotion.serial;
+    probe.x = x;
+    probe.y = y;
+
+    /* bypass Steam's XPutBackEvent hook, only its XCheckIfEvent hook decides */
+    XLockDisplay( display );
+    p_XPutBackEvent_internal( display, &event );
+    XUnlockDisplay( display );
+    return !XCheckIfEvent( display, &returned, match_steam_overlay_probe, (XPointer)&probe );
+}
+
+/* whole window whose input the reader thread passes to Steam */
+static Window steam_overlay_input_window;
+
+/* Steam's XCheckIfEvent hook only sees the input events when the window thread
+ * reads its event queue, which games may do only a few times per second. While
+ * the overlay is open, read the queue from a helper thread so that Steam gets
+ * them as they arrive. The helper thread must not call into Wine. */
+static pthread_t steam_overlay_reader;
+static BOOL steam_overlay_reader_stop;
+static Display *steam_overlay_reader_display;
+static Window steam_overlay_reader_window;
+
+static Bool match_steam_overlay_input( Display *display, XEvent *event, XPointer arg )
+{
+    switch (event->type)
+    {
+    case MotionNotify:
+    case ButtonPress:
+    case ButtonRelease:
+        return event->xany.window == steam_overlay_reader_window;
+    }
+    return False;
+}
+
+static void *steam_overlay_reader_thread( void *arg )
+{
+    Display *display = steam_overlay_reader_display;
+    XEvent event;
+
+    while (!__atomic_load_n( &steam_overlay_reader_stop, __ATOMIC_ACQUIRE ))
+    {
+        /* Steam swallows the events for the overlay, give back any it leaves */
+        if (XCheckIfEvent( display, &event, match_steam_overlay_input, NULL ))
+        {
+            XLockDisplay( display );
+            p_XPutBackEvent_internal( display, &event );
+            XUnlockDisplay( display );
+        }
+        usleep( 4000 );
+    }
+    return NULL;
+}
+
+static void steam_overlay_reader_update( Display *display, Window window )
+{
+    if (steam_overlay_reader)
+    {
+        __atomic_store_n( &steam_overlay_reader_stop, TRUE, __ATOMIC_RELEASE );
+        pthread_join( steam_overlay_reader, NULL );
+        steam_overlay_reader = 0;
+        TRACE( "stopped Steam overlay input reader\n" );
+    }
+    if (!window) return;
+    steam_overlay_reader_display = display;
+    steam_overlay_reader_window = window;
+    steam_overlay_reader_stop = FALSE;
+    if (pthread_create( &steam_overlay_reader, NULL, steam_overlay_reader_thread, NULL )) steam_overlay_reader = 0;
+    else TRACE( "started Steam overlay input reader for window %lx\n", window );
+}
+
+static void update_steam_overlay_client_input( struct x11drv_thread_data *thread_data, BOOL open )
+{
+    struct x11drv_win_data *data;
+    Window window = 0;
+    HWND hwnd;
+
+    if (!(hwnd = NtUserGetForegroundWindow()) || !(data = get_win_data( hwnd ))) return;
+    /* only the thread that owns the window uses its display */
+    if (data->display != thread_data->display)
+    {
+        release_win_data( data );
+        return;
+    }
+    if (open) window = data->whole_window;
+    release_win_data( data );
+    if (window == steam_overlay_input_window) return;
+
+    steam_overlay_input_window = window;
+    steam_overlay_reader_update( thread_data->display, window );
+}
+
+/* Steam tracks the pointer grab window of the game (our clip window) and maps
+ * the overlay hover position relative to it, move it over the whole foreground
+ * window while the overlay is open; it is moved back when clipping again */
+static void cover_steam_overlay_grab_window( struct x11drv_thread_data *thread_data )
+{
+    Window clip_window = thread_data->clip_window, whole_window, root, child;
+    unsigned int width, height, border, depth;
+    int x, y;
+    HWND hwnd;
+
+    if (!clip_window || !(hwnd = NtUserGetForegroundWindow())) return;
+    if (!(whole_window = X11DRV_get_whole_window( hwnd ))) return;
+    if (!XGetGeometry( thread_data->display, whole_window, &root, &x, &y, &width, &height, &border, &depth )) return;
+    if (!XTranslateCoordinates( thread_data->display, whole_window, root, 0, 0, &x, &y, &child )) return;
+    TRACE( "moving clip window %lx to %d,%d %ux%u for the Steam overlay\n", clip_window, x, y, width, height );
+    XMoveResizeWindow( thread_data->display, clip_window, x, y, width, height );
+    XFlush( thread_data->display );
+}
+
+BOOL steam_overlay_is_open(void)
+{
+    return steam_overlay_open;
+}
+
+/***********************************************************************
+ *      update_steam_overlay_state
+ *
+ * Release the cursor clipping of this thread while the Steam overlay is open,
+ * so that Steam receives the pointer events, and restore it once it closes.
+ */
+void update_steam_overlay_state(void)
+{
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    LARGE_INTEGER timeout = {0};
+    UINT now = NtGetTickCount();
+    BOOL open;
+
+    pthread_once( &steam_overlay_once, init_steam_overlay_state );
+    if (!steam_overlay_hooked || !data) return;
+
+    pthread_mutex_lock( &steam_overlay_mutex );
+    if (now - steam_overlay_last_probe >= 50 && is_current_process_focused())
+    {
+        steam_overlay_last_probe = now;
+        open = probe_steam_overlay( data->display );
+        if (open != steam_overlay_open)
+        {
+            TRACE( "Steam overlay %s\n", open ? "opened" : "closed" );
+            steam_overlay_open = open;
+            if (steam_overlay_present_event)
+            {
+                if (open) NtSetEvent( steam_overlay_present_event, NULL );
+                else NtResetEvent( steam_overlay_present_event, NULL );
+            }
+            /* signal the overlay like lsteamclient does, unless it already did */
+            if (open && NtWaitForSingleObject( steam_overlay_event, FALSE, &timeout ) != WAIT_OBJECT_0)
+            {
+                NtSetEvent( steam_overlay_event, NULL );
+                steam_overlay_set_event = TRUE;
+            }
+            else if (!open && steam_overlay_set_event)
+            {
+                NtResetEvent( steam_overlay_event, NULL );
+                steam_overlay_set_event = FALSE;
+            }
+        }
+    }
+    open = steam_overlay_open;
+    pthread_mutex_unlock( &steam_overlay_mutex );
+
+    update_steam_overlay_client_input( data, open );
+
+    if (open && data->clipping_cursor)
+    {
+        TRACE( "releasing cursor clipping for the Steam overlay\n" );
+        ungrab_clipping_window();
+        data->steam_overlay_unclipped = TRUE;
+        cover_steam_overlay_grab_window( data );
+    }
+    else if (!open && data->steam_overlay_unclipped)
+    {
+        TRACE( "restoring cursor clipping after the Steam overlay\n" );
+        data->steam_overlay_unclipped = FALSE;
+        reapply_cursor_clipping();
+    }
 }
 
 /***********************************************************************
@@ -597,8 +945,8 @@ static void map_event_coords( HWND hwnd, Window window, Window event_root, int x
         thread_data = x11drv_thread_data();
         if (!thread_data->clipping_cursor) return;
         if (thread_data->clip_window != window) return;
-        pt.x += clip_rect.left;
-        pt.y += clip_rect.top;
+        pt.x += clip_window_pos.x;
+        pt.y += clip_window_pos.y;
     }
     else if ((data = get_win_data( hwnd )))
     {
@@ -738,6 +1086,90 @@ cleanup:
 }
 
 /***********************************************************************
+ *              get_cursor_scale
+ *
+ * Optional per-app scale for X cursors, set through WINE_CURSOR_SCALE.
+ * Games that draw their cursors for a low-DPI desktop look tiny on
+ * high-resolution or fractionally scaled displays.
+ */
+static double get_cursor_scale(void)
+{
+    static double scale = -1;
+    const char *env;
+    char *end;
+
+    if (scale >= 0) return scale;
+    scale = 1.0;
+    if ((env = getenv( "WINE_CURSOR_SCALE" )))
+    {
+        double value = strtod( env, &end );
+        if (end != env && value >= 0.25 && value <= 8.0) scale = value;
+    }
+    return scale;
+}
+
+/***********************************************************************
+ *              scale_xcursor_image
+ *
+ * Resize a (premultiplied ARGB) XcursorImage with bilinear filtering.
+ * Destroys the source image and returns the new one, or returns the
+ * source image unchanged if the new one cannot be created.
+ */
+static XcursorImage *scale_xcursor_image( XcursorImage *src, double scale )
+{
+    int width = max( 1, (int)(src->width * scale + 0.5) );
+    int height = max( 1, (int)(src->height * scale + 0.5) );
+    XcursorImage *dst;
+    int x, y, c;
+
+    width = min( width, 512 );
+    height = min( height, 512 );
+    if (width == src->width && height == src->height) return src;
+    if (!(dst = pXcursorImageCreate( width, height ))) return src;
+
+    dst->xhot = min( width - 1, (int)((double)src->xhot * width / src->width + 0.5) );
+    dst->yhot = min( height - 1, (int)((double)src->yhot * height / src->height + 0.5) );
+    dst->delay = src->delay;
+
+    for (y = 0; y < height; y++)
+    {
+        double sy = (y + 0.5) * src->height / height - 0.5;
+        int y0 = (int)floor( sy ), y1 = y0 + 1;
+        double fy = sy - y0;
+
+        y0 = max( 0, min( y0, (int)src->height - 1 ));
+        y1 = max( 0, min( y1, (int)src->height - 1 ));
+
+        for (x = 0; x < width; x++)
+        {
+            double sx = (x + 0.5) * src->width / width - 0.5;
+            int x0 = (int)floor( sx ), x1 = x0 + 1;
+            double fx = sx - x0;
+            XcursorPixel out = 0;
+
+            x0 = max( 0, min( x0, (int)src->width - 1 ));
+            x1 = max( 0, min( x1, (int)src->width - 1 ));
+
+            for (c = 0; c < 32; c += 8)
+            {
+                double p00 = (src->pixels[y0 * src->width + x0] >> c) & 0xff;
+                double p10 = (src->pixels[y0 * src->width + x1] >> c) & 0xff;
+                double p01 = (src->pixels[y1 * src->width + x0] >> c) & 0xff;
+                double p11 = (src->pixels[y1 * src->width + x1] >> c) & 0xff;
+                double top = p00 + (p10 - p00) * fx, bottom = p01 + (p11 - p01) * fx;
+                int value = (int)(top + (bottom - top) * fy + 0.5);
+
+                out |= (XcursorPixel)min( 255, max( 0, value )) << c;
+            }
+            dst->pixels[y * width + x] = out;
+        }
+    }
+
+    pXcursorImageDestroy( src );
+    return dst;
+}
+
+/***********************************************************************
  *              create_xcursor_cursor
  *
  * Use Xcursor to create an X cursor from a Windows one.
@@ -752,6 +1184,7 @@ static Cursor create_xcursor_cursor( HDC hdc, const ICONINFOEXW *iinfo, HANDLE i
     XcursorImages *images;
     XcursorImage **imgs;
     Cursor cursor = 0;
+    double cursor_scale = get_cursor_scale();
 
     /* Retrieve the number of frames to render */
     if (!NtUserGetCursorFrameInfo(icon, 0, &delay_jiffies, &nFrames)) return 0;
@@ -804,6 +1237,7 @@ static Cursor create_xcursor_cursor( HDC hdc, const ICONINFOEXW *iinfo, HANDLE i
                                         hbmMask, mask_bits, mask_size,
                                         width, height, i );
         if (!imgs[i]) goto cleanup;
+        if (cursor_scale != 1.0) imgs[i] = scale_xcursor_image( imgs[i], cursor_scale );
     }
 
     /* Build an X cursor out of all of the frames */
