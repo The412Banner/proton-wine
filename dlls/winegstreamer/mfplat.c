@@ -250,6 +250,21 @@ static IMFMediaType *mf_media_type_from_wg_format_audio(const struct wg_format *
     return NULL;
 }
 
+/* WINE_MF_DISPLAY_APERTURE=1: always report MF_MT_MINIMUM_DISPLAY_APERTURE on uncompressed video types, as the
+ * Windows decoders do. The Xbox 360 backward compatibility emulator stops on a type without it (MP4Reader.cpp). */
+static BOOL always_display_aperture(void)
+{
+    static LONG cached = -1;
+    char value[8];
+
+    if (cached == -1)
+    {
+        DWORD len = GetEnvironmentVariableA("WINE_MF_DISPLAY_APERTURE", value, sizeof(value));
+        InterlockedExchange(&cached, len && len < sizeof(value) && value[0] >= '1' && value[0] <= '9');
+    }
+    return cached;
+}
+
 static IMFMediaType *mf_media_type_from_wg_format_video(const struct wg_format *format)
 {
     IMFMediaType *type;
@@ -295,6 +310,13 @@ static IMFMediaType *mf_media_type_from_wg_format_video(const struct wg_format *
                 IMFMediaType_SetBlob(type, &MF_MT_GEOMETRIC_APERTURE,
                         (BYTE *)&aperture, sizeof(aperture));
                 IMFMediaType_SetBlob(type, &MF_MT_PAN_SCAN_APERTURE,
+                        (BYTE *)&aperture, sizeof(aperture));
+            }
+            else if (always_display_aperture())
+            {
+                MFVideoArea aperture = {.Area.cx = width, .Area.cy = height};
+
+                IMFMediaType_SetBlob(type, &MF_MT_MINIMUM_DISPLAY_APERTURE,
                         (BYTE *)&aperture, sizeof(aperture));
             }
 

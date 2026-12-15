@@ -1888,6 +1888,26 @@ NTSTATUS WINAPI NtTerminateThread( HANDLE handle, LONG exit_code )
 }
 
 
+/***********************************************************************
+ *           special_apc_interrupt_enabled
+ *
+ * WINE_SPECIAL_APC_INTERRUPT=1: special user APCs (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC)
+ * interrupt the target thread as on Windows, instead of waiting for an alertable wait.
+ * Off by default; read once at process start (signal_init_process).
+ */
+BOOL special_apc_interrupt_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled == -1)
+    {
+        const char *env = getenv( "WINE_SPECIAL_APC_INTERRUPT" );
+        enabled = env && atoi( env ) > 0;
+    }
+    return enabled;
+}
+
+
 /******************************************************************************
  *              NtQueueApcThreadEx2  (NTDLL.@)
  */
@@ -1909,6 +1929,8 @@ NTSTATUS WINAPI NtQueueApcThreadEx2( HANDLE handle, HANDLE reserve_handle, ULONG
             call.user.func    = wine_server_client_ptr( func );
             call.user.flags = 0;
             if (flags & QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) call.user.flags |= SERVER_USER_APC_SPECIAL;
+            if ((flags & QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) && special_apc_interrupt_enabled())
+                call.user.flags |= SERVER_USER_APC_ASYNC;
             if (flags & QUEUE_USER_APC_CALLBACK_DATA_CONTEXT) call.user.flags |= SERVER_USER_APC_CALLBACK_DATA_CONTEXT;
             call.user.args[0] = arg1;
             call.user.args[1] = arg2;

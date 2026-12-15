@@ -61,6 +61,7 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(seh);
+WINE_DECLARE_DEBUG_CHANNEL(specialapc);
 
 #define NTDLL_DWARF_H_NO_UNWINDER
 #include "dwarf.h"
@@ -68,6 +69,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 struct arm64_thread_data
 {
     BOOL suspend_pending;
+    BOOL special_apc_check;  /* WINE_SPECIAL_APC_INTERRUPT: SIGUSR1 may carry a special user APC */
+    UINT special_apc_retries;  /* doorbell stops in native code since the last delivery */
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -164,6 +167,9 @@ struct exc_stack_layout
 };
 C_ASSERT( offsetof(struct exc_stack_layout, rec) == 0x3b0 );
 C_ASSERT( sizeof(struct exc_stack_layout) == 0x470 );
+
+/* apc_stack_layout.align: ARM64EC KiUserApcDispatcher passes APC_CALLBACK_DATA (same value in signal_arm64ec.c) */
+#define APC_STACK_CALLBACK_DATA_MAGIC 0x4442434350410001ull
 
 /* stack layout when calling KiUserApcDispatcher */
 struct apc_stack_layout
@@ -364,6 +370,69 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 }
 
 
+/* FEX's ExitFunctionSuspendResumePoint, where it resumes a call from emulated into native code
+ * after stopping for the suspend doorbell: mov x17, x9; mov w16, #0x200; movk w16, #0xd63f, lsl #16 */
+static BOOL is_emulator_call_resume_point( ULONG_PTR pc )
+{
+    const UINT32 *insn = (const UINT32 *)pc;
+
+    if (pc & 3 || !virtual_check_buffer_for_read( insn, 3 * sizeof(*insn) )) return FALSE;
+    return insn[0] == 0xaa0903f1 && insn[1] == 0x52804010 && insn[2] == 0x72bac7f0;
+}
+
+
+/***********************************************************************
+ *           signal_take_special_apc_check
+ *
+ * WINE_SPECIAL_APC_INTERRUPT: TRUE when a special user APC may be queued and the thread
+ * stopped at an emulated instruction boundary (the suspend doorbell), so NtContinueEx can run it.
+ */
+BOOL signal_take_special_apc_check( CONTEXT *context )
+{
+    struct arm64_thread_data *arm64_data = arm64_thread_data();
+    CHPE_V2_CPU_AREA_INFO *cpu_area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+
+    if (!arm64_data->special_apc_check) return FALSE;
+    if (!cpu_area || !cpu_area->SuspendDoorbell) return FALSE;
+    /* Safe points, as on Windows: an emulated instruction, or the emulator resuming a call from
+     * emulated into native code (the x64 context conversion keeps the x9/sp it needs). Anywhere
+     * else (the emulator's own code, leave_syscall_callback(), a syscall callback) keep the doorbell
+     * rung for the emulator's next stop; leave_syscall_callback() then continues only once. The
+     * limit only guards against a thread that never stops in the emulator. */
+    if (cpu_area->InSyscallCallback || cpu_area->InSimulation ||
+        (!is_emulated_code( context->Pc ) && !is_emulator_call_resume_point( context->Pc )))
+    {
+        TRACE_(specialapc)( "not a safe point: pc %p sim %u cb %u retries %u\n", (void *)context->Pc,
+                            cpu_area->InSimulation, cpu_area->InSyscallCallback, arm64_data->special_apc_retries );
+        if (++arm64_data->special_apc_retries <= 4096) *cpu_area->SuspendDoorbell = -1;
+        else
+        {
+            WARN_(specialapc)( "no emulator stop after %u tries, pc %p\n", arm64_data->special_apc_retries - 1,
+                               (void *)context->Pc );
+            arm64_data->special_apc_retries = 0;
+            if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+        }
+        return FALSE;
+    }
+    TRACE_(specialapc)( "safe point: pc %p retries %u\n", (void *)context->Pc, arm64_data->special_apc_retries );
+    arm64_data->special_apc_retries = 0;
+    arm64_data->special_apc_check = FALSE;
+    if (!arm64_data->suspend_pending) *cpu_area->SuspendDoorbell = 0;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           signal_special_apc_delivered
+ *
+ * A special APC was taken: look for the next one when the APC continues.
+ */
+void signal_special_apc_delivered(void)
+{
+    arm64_thread_data()->special_apc_check = TRUE;
+}
+
+
 /***********************************************************************
  *           signal_set_full_context
  */
@@ -382,6 +451,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         arm64_data->suspend_pending = FALSE;
         wait_suspend( context );
         status = NtSetContextThread( GetCurrentThread(), context );
+        if (arm64_data->special_apc_check) *cpu_area->SuspendDoorbell = -1;  /* still waits for a stop */
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
     else status = NtSetContextThread( GetCurrentThread(), context );
@@ -865,7 +935,10 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     ULONG64 sp = context ? context->Sp : frame->sp;
     struct apc_stack_layout *stack;
 
-    if (flags) FIXME( "flags %#x are not supported.\n", flags );
+    BOOL callback_data = special_apc_interrupt_enabled() && (flags & SERVER_USER_APC_CALLBACK_DATA_CONTEXT);
+
+    if (flags & ~(special_apc_interrupt_enabled() ? SERVER_USER_APC_CALLBACK_DATA_CONTEXT | SERVER_USER_APC_SPECIAL |
+                  SERVER_USER_APC_ASYNC | USER_APC_INTERRUPT_DELIVERY : 0)) FIXME( "flags %#x are not supported.\n", flags );
 
     sp &= ~15;
     stack = (struct apc_stack_layout *)sp - 1;
@@ -884,7 +957,8 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->args[0]   = arg1;
     stack->args[1]   = arg2;
     stack->args[2]   = arg3;
-    stack->alertable = TRUE;
+    stack->alertable = !(flags & USER_APC_INTERRUPT_DELIVERY);
+    if (callback_data) stack->align = APC_STACK_CALLBACK_DATA_MAGIC;
 
     frame->sp = (ULONG64)stack;
     frame->pc = (ULONG64)pKiUserApcDispatcher;
@@ -1486,6 +1560,16 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         wait_suspend( &context );
         restore_context( &context, sigcontext );
     }
+
+    /* WINE_SPECIAL_APC_INTERRUPT: a special user APC runs at the emulator's next stop, as on Windows
+     * also right after a system call or non-alertable wait returns to emulated code (the emulator
+     * checks the doorbell at every block); inside a syscall callback leave_syscall_callback() stops */
+    if (special_apc_interrupt_enabled() && (chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell)
+    {
+        TRACE_(specialapc)( "SIGUSR1: sim %u cb %u\n", chpe->InSimulation, chpe->InSyscallCallback );
+        arm64_thread_data()->special_apc_check = TRUE;
+        *chpe->SuspendDoorbell = -1;
+    }
 }
 
 
@@ -1593,6 +1677,7 @@ void signal_init_process(void)
     struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
     void *kernel_stack = (char *)thread_data->kernel_stack + kernel_stack_size;
 
+    special_apc_interrupt_enabled();  /* read WINE_SPECIAL_APC_INTERRUPT outside signal handlers */
     thread_data->syscall_frame = (struct syscall_frame *)kernel_stack - 1;
     {
         const char *env = getenv( "WINE_FORCE_SSBS" );

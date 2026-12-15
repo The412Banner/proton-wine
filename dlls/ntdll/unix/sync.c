@@ -2585,10 +2585,26 @@ NTSTATUS WINAPI NtSetSystemTime( const LARGE_INTEGER *new, LARGE_INTEGER *old )
 /***********************************************************************
  *              NtQueryTimerResolution (NTDLL.@)
  */
+/* WINE_PRECISE_SLEEP=1: report a timer resolution of 0. NtDelayExecution already sleeps precisely (select()),
+ * so DXVK's sleep helper then sleeps for the whole wait instead of busy-waiting the last 4 ms + 1/6 of it.
+ * Its IDXGIOutput::WaitForVBlank emulation otherwise keeps a core busy in the Xbox 360 backward compatibility
+ * emulator's HostVBlankMonitor thread. */
+static BOOL precise_sleep(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv( "WINE_PRECISE_SLEEP" );
+        enabled = env && atoi( env ) > 0;
+    }
+    return enabled;
+}
+
 NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *current_res )
 {
     TRACE( "(%p,%p,%p)\n", min_res, max_res, current_res );
-    *max_res = *current_res = 10000; /* See NtSetTimerResolution() */
+    *max_res = *current_res = precise_sleep() ? 0 : 10000; /* See NtSetTimerResolution() */
     *min_res = 156250;
     return STATUS_SUCCESS;
 }

@@ -1199,6 +1199,17 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
     return ret;
 }
 
+/* is an async special user APC (SERVER_USER_APC_ASYNC) queued for the thread? */
+static struct thread_apc *find_async_special_apc( struct thread *thread )
+{
+    struct thread_apc *apc;
+
+    LIST_FOR_EACH_ENTRY( apc, &thread->user_apc, struct thread_apc, entry )
+        if ((apc->call.user.flags & (SERVER_USER_APC_SPECIAL | SERVER_USER_APC_ASYNC)) ==
+            (SERVER_USER_APC_SPECIAL | SERVER_USER_APC_ASYNC)) return apc;
+    return NULL;
+}
+
 /* check if the thread waiting condition is satisfied */
 static int check_wait( struct thread *thread )
 {
@@ -1236,6 +1247,7 @@ static int check_wait( struct thread *thread )
     }
 
     if ((wait->flags & SELECT_ALERTABLE) && !list_empty(&thread->user_apc)) return STATUS_USER_APC;
+    if ((wait->flags & SELECT_SPECIAL_APC) && find_async_special_apc( thread )) return STATUS_USER_APC;
     if (wait->when >= 0 && wait->when <= current_time) return STATUS_TIMEOUT;
     if (wait->when < 0 && -wait->when <= monotonic_time) return STATUS_TIMEOUT;
     return -1;
@@ -1517,6 +1529,12 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         }
         /* cancel a possible previous APC with the same owner */
         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );
+        /* an async special user APC interrupts the thread unless it is in an alertable wait */
+        if (apc->call.type == APC_USER &&
+            (apc->call.user.flags & (SERVER_USER_APC_SPECIAL | SERVER_USER_APC_ASYNC)) ==
+            (SERVER_USER_APC_SPECIAL | SERVER_USER_APC_ASYNC) &&
+            !(thread->wait && (thread->wait->flags & SELECT_ALERTABLE)))
+            send_thread_signal( thread, SIGUSR1 );
     }
 
     grab_object( apc );
@@ -1574,6 +1592,20 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system 
     {
         apc = LIST_ENTRY( ptr, struct thread_apc, entry );
         list_remove( ptr );
+        if (list_empty( &thread->user_apc ) && thread->alert_sync)
+            reset_inproc_sync( thread->alert_sync );
+    }
+    return apc;
+}
+
+/* remove the first async special user APC; the returned object must be released by the caller */
+static struct thread_apc *thread_dequeue_async_special_apc( struct thread *thread )
+{
+    struct thread_apc *apc = find_async_special_apc( thread );
+
+    if (apc)
+    {
+        list_remove( &apc->entry );
         if (list_empty( &thread->user_apc ) && thread->alert_sync)
             reset_inproc_sync( thread->alert_sync );
     }
@@ -2118,9 +2150,15 @@ DECL_HANDLER(select)
 
     if (get_error() == STATUS_USER_APC && get_reply_max_size() >= sizeof(union apc_call))
     {
-        apc = thread_dequeue_apc( current, 0 );
-        set_reply_data( &apc->call, sizeof(apc->call) );
-        release_object( apc );
+        if ((req->flags & (SELECT_SPECIAL_APC | SELECT_ALERTABLE)) == SELECT_SPECIAL_APC)
+            apc = thread_dequeue_async_special_apc( current );
+        else
+            apc = thread_dequeue_apc( current, 0 );
+        if (apc)
+        {
+            set_reply_data( &apc->call, sizeof(apc->call) );
+            release_object( apc );
+        }
     }
     else if (get_error() == STATUS_KERNEL_APC && get_reply_max_size() >= sizeof(union apc_call))
     {
