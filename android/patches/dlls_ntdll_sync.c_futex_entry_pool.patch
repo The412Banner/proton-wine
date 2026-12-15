@@ -27,15 +27,18 @@ readable; the wake removes it and alerts a thread id that no longer
 exists, which is harmless. Its slot is lost for the process lifetime,
 and if all 4096 slots are taken the wait falls back to the stack
 entry as before.
+
+Re-based onto the CachyOS futex spin lock series (1024 futex queues, 905ceeb1..3e1657b6): only the
+context of the first hunk changes (queue count and the new queue hash).
 ---
  dlls/ntdll/sync.c | 45 +++++++++++++++++++++++++++++++++++++--------
  1 file changed, 37 insertions(+), 8 deletions(-)
 
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
-@@ -837,6 +837,32 @@
+@@ -837,6 +837,32 @@ struct futex_queue
  
- static struct futex_queue futex_queues[256];
+ static struct futex_queue futex_queues[1024];
  
 +/* Waiters take their queue entry from here rather than from their stack. A thread terminated inside
 + * RtlWaitOnAddress() leaves its entry queued, and its stack is freed with it, so a later wake on that queue
@@ -65,8 +68,8 @@ entry as before.
 +
  static struct futex_queue *get_futex_queue( const void *addr )
  {
-     ULONG_PTR val = (ULONG_PTR)addr;
-@@ -918,7 +944,7 @@
+     ULONG_PTR val = (ULONG_PTR)addr >> 4;
+@@ -948,7 +974,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
                                    const LARGE_INTEGER *timeout )
  {
      struct futex_queue *queue = get_futex_queue( addr );
@@ -75,7 +78,7 @@ entry as before.
      BOOL queued = FALSE;
      NTSTATUS ret;
  
-@@ -927,8 +953,8 @@
+@@ -957,8 +983,8 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
      if (size != 1 && size != 2 && size != 4 && size != 8)
          return STATUS_INVALID_PARAMETER;
  
@@ -86,7 +89,7 @@ entry as before.
  
      spin_lock( &queue->lock );
  
-@@ -937,27 +963,28 @@
+@@ -967,27 +993,28 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
      if (!compare_addr( addr, cmp, size ))
      {
          spin_unlock( &queue->lock );
@@ -120,7 +123,7 @@ entry as before.
          spin_unlock( &queue->lock );
      }
  
-@@ -975,6 +1002,8 @@
+@@ -1005,6 +1032,8 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
  #endif
      }
  
