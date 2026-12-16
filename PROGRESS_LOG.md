@@ -3,6 +3,13 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-15 — DroidDeck-Proton 11.0-19.1 as the Bannerlator layer: Odin test in Bannerlator (`proton_11.19.1-DroidDeck` cab24cd7, prerelease build-bionic-layers-20261215-ge1119, not released for Bannerlator)
+- **Why:** user 2026-12-15 ~23:3x EST: build the new DroidDeck-Proton for Bannerlator to update DroidDeck-Proton 11-14.1 like before; then "test it" on this device (AYN Odin 3 Portal).
+- **Facts (checked live):** this branch = every `proton_11.14.1-DroidDeck` commit (compare: ahead 195, behind 0) + OG Xbox fixes + stable MAC + CachyOS picks + Valve 7f082c6b. Prerelease wcps sha-checked (arm64ec 8a65241f). profile.json: versionName 11.0-19.1-arm64ec, versionCode 20, description starts "DroidDeck-Proton" -> Bannerlator offers it as an update for 11.0-14.1 (LayerLine.sameLine/isNewer). Description still ends "work in progress, not released" (fix at release cut). Keep versionCode 20 (LayerList: lower verCodes go to "Older").
+- **Device test plan (Odin, Bannerlator 3.4.0 com.tencent.ig):** kit /sdcard/Download/v191test (layers + prefix plain tars, inst/newc/sw/bench scripts from v20test). Install 19.1 arm64ec + x86_64 like the app (inst.sh) -> new test container xuser-3 on 14.1 v20 -> DiRT Showdown bench on 14.1 -> in-app "Update" on the Containers screen -> bench on 19.1 -> Brawlhalla (SteamLite) start -> x86_64 container xuser-4 on 19.1 + DiRT. Container-1 untouched.
+- **Resume / undo:** test containers xuser-3/4 and layers 11.0-19.1-*-20 can be removed when BL is stopped (rm -rf as root); Container-1 + 14.1 layers untouched.
+- **Device test:** running.
+
 ## 2026-12-15 — reconcile: OG Xbox + stable MAC pin merged with the parent (`staging/proton_11.14.1-DroidDeck/reconcile`, CI green, not device-tested, not released)
 - **Why:** prep for the DroidDeck Bionic layer on GE-Proton11-19. The layer DroidDeck ships (Droid-Deck/DroidDeck `tools/bionic-runtime/build.sh:47`, prerelease `build-bionic-layers-20261212-ogxbox-stablemac`) is `8e23ab05` = `1a5735e7` + 13 commits; `proton_11.14.1-DroidDeck` (`067aba2b`) is 92 commits ahead of it and lacks those 13. One tree must have both before the port, or one side is lost.
 - **Built:** `dab98b46` = `merge --no-ff 8e23ab05` into `067aba2b`. Code delta identical to the pin's. Conflicts only in both build-step scripts: `8e23ab05` (stable MAC) is a cherry-pick of `83b31019`, already here (patch file identical); resolved to this branch's lists and markers (stable MAC listed once). Parent branch not touched.
