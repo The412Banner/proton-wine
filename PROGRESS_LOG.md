@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-16 — DroidDeck-Proton 11.0-19.1 arm64ec RELEASED for Bannerlator in v20 (`proton_11.19.1-DroidDeck`, replaces 11.0-14.1 arm64ec in the catalog)
+- **Why:** user 2026-12-16 ~05:15 EST: "push 11-19.1 droiddeck layer arm live" (arm64ec only).
+- **File:** the Odin-tested CI bytes (run 49541584989, `cab24cd7`, prerelease build-bionic-layers-20261215-ge1119 sha 8a65241f) with only `profile.json` description changed ("11.0-19.1 (work in progress, not released):" -> "11.0-19.1:"; all other 2627 tar members byte-identical, checked) -> `DroidDeck-proton-11.0-19.1-arm64ec.wcp` sha256 114edd6b...40 (116,372,698 B). Workflow text matched in 57f91e60 [skip ci].
+- **Release:** attached to proton-wine `build-bionic-layers-20261212-v20` and winlator-contents `bionic-layers-20261212-v20` (digests == local sha); tags + Latest unchanged; notes got a top "Update 2026-12-16" section. 11.0-14.1 files kept in both releases.
+- **Catalog:** winlator-contents main fff23dba: arm64ec row -> verName "DroidDeck-Proton-11.0-19.1-arm64ec (v20)", verCode 20, versionName 11.0-19.1-arm64ec (backup refs/backup/20261216/main-before-ddp-191 = f2637d77); raw catalog serves it (05:31 EST); x86_64 row stays 11.0-14.1.
+- **Device test (Odin 3 Portal, BL 3.4.0):** in-app update 14.1 -> 19.1 + revert, AIO 8 APIs x2 (same speed as 14.1, 32/32 launches, 0 fatal), user: Brawlhalla, Horizon Zero Dawn, STAR WARS Jedi: Survivor (Steam + EA) in Container-1. Jedi first failed = Bannerlator steam.db install_dir rewritten to a wrong folder name (not the layer; fixed on device). Stable MAC patch identical to 14.1.
+- **Open:** x86_64 19.1 not released/tested; fresh-container SteamLite start froze once in a test container (cause unknown).
+
 ## 2026-12-15 — DroidDeck-Proton 11.0-19.1 as the Bannerlator layer: Odin test in Bannerlator (`proton_11.19.1-DroidDeck` cab24cd7, prerelease build-bionic-layers-20261215-ge1119, not released for Bannerlator)
 - **Why:** user 2026-12-15 ~23:3x EST: build the new DroidDeck-Proton for Bannerlator to update DroidDeck-Proton 11-14.1 like before; then "test it" on this device (AYN Odin 3 Portal).
 - **Facts (checked live):** this branch = every `proton_11.14.1-DroidDeck` commit (compare: ahead 195, behind 0) + OG Xbox fixes + stable MAC + CachyOS picks + Valve 7f082c6b. Prerelease wcps sha-checked (arm64ec 8a65241f). profile.json: versionName 11.0-19.1-arm64ec, versionCode 20, description starts "DroidDeck-Proton" -> Bannerlator offers it as an update for 11.0-14.1 (LayerLine.sameLine/isNewer). Description still ends "work in progress, not released" (fix at release cut). Keep versionCode 20 (LayerList: lower verCodes go to "Older").
