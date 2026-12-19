@@ -256,6 +256,9 @@ struct client_surface_funcs
     void (*update)( struct client_surface *surface );
     /* present the client surface if necessary, hdc != NULL when offscreen, called from render thread */
     void (*present)( struct client_surface *surface, HDC hdc );
+    /* optional: tell the host display which graphics API presents into the surface (a short token
+     * such as "dxvk-d3d11", "vkd3d" or "vulkan"), so a host overlay can name it without guessing */
+    void (*set_api)( struct client_surface *surface, const char *api );
 };
 
 struct client_surface

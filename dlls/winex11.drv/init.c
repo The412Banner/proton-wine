@@ -534,12 +534,29 @@ done:
     if (region) NtGdiDeleteObjectApp( region );
 }
 
+/* _BANNER_GFX_API on the client window: the graphics API presenting into it (see client_surface_funcs) */
+static void x11drv_client_surface_set_api( struct client_surface *client, const char *api )
+{
+    struct x11drv_client_surface *surface = impl_from_client_surface( client );
+    static Atom atom;
+
+    if (!surface->window) return;
+    if (!atom) atom = XInternAtom( gdi_display, "_BANNER_GFX_API", False );
+    if (api && *api)
+        XChangeProperty( gdi_display, surface->window, atom, XA_STRING, 8, PropModeReplace,
+                         (const unsigned char *)api, strlen( api ) );
+    else
+        XDeleteProperty( gdi_display, surface->window, atom );
+    XFlush( gdi_display );
+}
+
 static const struct client_surface_funcs x11drv_client_surface_funcs =
 {
     .destroy = x11drv_client_surface_destroy,
     .detach = x11drv_client_surface_detach,
     .update = x11drv_client_surface_update,
     .present = X11DRV_client_surface_present,
+    .set_api = x11drv_client_surface_set_api,
 };
 
 static int visual_class_alloc( int class )

@@ -1087,12 +1087,25 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
     set_client_surface(hwnd, surface);
 }
 
+/* banner_desktop_v1.set_api: the graphics API presenting into this surface (see client_surface_funcs) */
+static void wayland_client_surface_set_api(struct client_surface *client, const char *api)
+{
+    struct wayland_client_surface *surface = impl_from_client_surface(client);
+
+    if (!process_wayland.banner_desktop_v1 || !surface->wl_surface) return;
+    if (wl_proxy_get_version((struct wl_proxy *)process_wayland.banner_desktop_v1) <
+        BANNER_DESKTOP_V1_SET_API_SINCE_VERSION) return;
+    banner_desktop_v1_set_api(process_wayland.banner_desktop_v1, surface->wl_surface, api ? api : "");
+    wl_display_flush(process_wayland.wl_display);
+}
+
 static const struct client_surface_funcs wayland_client_surface_funcs =
 {
     .destroy = wayland_client_surface_destroy,
     .detach = wayland_client_surface_detach,
     .update = wayland_client_surface_update,
     .present = wayland_client_surface_present,
+    .set_api = wayland_client_surface_set_api,
 };
 
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd)

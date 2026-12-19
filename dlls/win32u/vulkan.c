@@ -107,6 +107,7 @@ struct instance
 {
     struct vulkan_instance obj;
     BOOL enable_win32_surface;
+    char gfx_api[16]; /* token for client_surface_set_api, see instance_set_gfx_api */
 
     struct list utils_messengers;
     struct list report_callbacks;
@@ -119,6 +120,32 @@ static struct instance *instance_from_handle( VkInstance handle )
 {
     struct vulkan_instance *object = vulkan_instance_from_handle( handle );
     return CONTAINING_RECORD( object, struct instance, obj );
+}
+
+/* Which graphics API this Vulkan instance serves, from what its creator says about itself:
+ * DXVK names itself "DXVK" and, since 2.4, sets bit 0 of applicationVersion (its
+ * ClientApiIsD3D9 instance flag) when it serves D3D9 (and D3D8 on top of it); otherwise it
+ * serves D3D10/11. vkd3d and vkd3d-proton name themselves "vkd3d" (D3D12), wined3d "Damavand".
+ * Anything else is a program drawing with Vulkan itself. Older DXVK cannot tell D3D9 from
+ * D3D11 here, so it only says "dxvk". */
+static void instance_set_gfx_api( struct instance *instance, const VkApplicationInfo *app )
+{
+    const char *api = "vulkan";
+
+    if (app && app->pEngineName)
+    {
+        if (!strcmp( app->pEngineName, "DXVK" ))
+        {
+            /* VK_MAKE_VERSION / VK_MAKE_API_VERSION layout: major in bits 22-28, minor in bits 12-21 */
+            uint32_t major = (app->engineVersion >> 22) & 0x7f, minor = (app->engineVersion >> 12) & 0x3ff;
+            if (major > 2 || (major == 2 && minor >= 4)) api = (app->applicationVersion & 1) ? "dxvk-d3d9" : "dxvk-d3d11";
+            else api = "dxvk";
+        }
+        else if (!strcmp( app->pEngineName, "vkd3d" )) api = "vkd3d";
+        else if (!strcmp( app->pEngineName, "Damavand" )) api = "wined3d";
+    }
+    snprintf( instance->gfx_api, sizeof(instance->gfx_api), "%s", api );
+    TRACE( "instance %p graphics api %s\n", instance, instance->gfx_api );
 }
 
 struct device_memory
@@ -1261,6 +1288,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
         return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     if (create_info->pApplicationInfo) instance->obj.api_version = create_info->pApplicationInfo->apiVersion;
+    instance_set_gfx_api( instance, create_info->pApplicationInfo );
 
     physical_devices = (struct vulkan_physical_device *)(instance + 1);
     instance->obj.extensions = client_instance->extensions;
@@ -3467,6 +3495,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         free( swapchain );
         return res;
     }
+
+    /* once per swapchain, nothing per frame */
+    client_surface_set_api( surface->client, CONTAINING_RECORD( instance, struct instance, obj )->gfx_api );
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;

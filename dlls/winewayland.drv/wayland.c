@@ -209,7 +209,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "banner_desktop_v1") == 0)
     {
         process_wayland.banner_desktop_v1 =
-            wl_registry_bind(registry, id, &banner_desktop_v1_interface, 1);
+            wl_registry_bind(registry, id, &banner_desktop_v1_interface,
+                             version < 2 ? version : 2);
     }
 }
 
