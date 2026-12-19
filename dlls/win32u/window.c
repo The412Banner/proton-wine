@@ -385,6 +385,25 @@ void client_surface_update( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+/* The token WineD3D's hint names for a window (or its top-level window), or NULL without one: WineD3D
+ * draws D3D through OpenGL or Vulkan, and only it knows the D3D level its device serves. */
+const char *window_gfx_api_hint( HWND hwnd )
+{
+    static const char *const tokens[] = { NULL, "wined3d-ddraw", "wined3d-d3d8", "wined3d-d3d9", "wined3d-d3d11" };
+    HWND windows[2] = { hwnd, NtUserGetAncestor( hwnd, GA_ROOT ) };
+    UINT hint = 0, i;
+    WND *win;
+
+    for (i = 0; i < ARRAY_SIZE(windows) && !hint; i++)
+    {
+        if (!windows[i] || !(win = get_win_ptr( windows[i] ))) continue;
+        if (win == WND_DESKTOP || win == WND_OTHER_PROCESS) continue;
+        hint = win->gfx_api_hint;
+        release_win_ptr( win );
+    }
+    return hint < ARRAY_SIZE(tokens) ? tokens[hint] : NULL;
+}
+
 void client_surface_set_api( struct client_surface *surface, const char *api )
 {
     if (!surface) return;
@@ -6485,6 +6504,15 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
     {
         struct set_raw_window_pos_params *params = (void *)param;
         return set_raw_window_pos( hwnd, params->rect, params->flags, params->internal );
+    }
+
+    case NtUserCallHwndParam_SetGraphicsApiHint:
+    {
+        WND *win;
+        if (param > 4 || !(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+        win->gfx_api_hint = param;
+        release_win_ptr( win );
+        return TRUE;
     }
 
     default:

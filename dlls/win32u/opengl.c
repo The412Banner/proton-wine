@@ -167,10 +167,23 @@ static void opengl_drawable_flush( struct opengl_drawable *drawable, int interva
     if (flags) drawable->funcs->flush( drawable, flags );
 }
 
+/* Once per drawable, at its first presented frame: the window draws with OpenGL, unless WineD3D said
+ * which D3D it draws there (WineD3D on its OpenGL renderer). */
+static void opengl_drawable_name_api( struct opengl_drawable *drawable )
+{
+    const char *hint;
+
+    if (drawable->api_named) return;
+    drawable->api_named = TRUE;
+    hint = window_gfx_api_hint( drawable->client->hwnd );
+    client_surface_set_api( drawable->client, hint ? hint : "opengl" );
+}
+
 static BOOL opengl_drawable_swap( struct opengl_drawable *drawable )
 {
     if (!is_client_surface_window( drawable->client, 0 )) return FALSE;
     client_surface_update( drawable->client );
+    opengl_drawable_name_api( drawable );
     return drawable->funcs->swap( drawable );
 }
 

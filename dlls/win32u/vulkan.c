@@ -3496,8 +3496,12 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         return res;
     }
 
-    /* once per swapchain, nothing per frame */
-    client_surface_set_api( surface->client, CONTAINING_RECORD( instance, struct instance, obj )->gfx_api );
+    /* once per swapchain, nothing per frame; WineD3D's Vulkan renderer: the D3D level from its hint */
+    {
+        const char *api = CONTAINING_RECORD( instance, struct instance, obj )->gfx_api, *hint;
+        if (!strcmp( api, "wined3d" ) && (hint = window_gfx_api_hint( surface->hwnd ))) api = hint;
+        client_surface_set_api( surface->client, api );
+    }
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;

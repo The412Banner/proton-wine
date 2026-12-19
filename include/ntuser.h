@@ -1431,6 +1431,8 @@ enum
     NtUserCallHwndParam_ExposeWindowSurface,
     NtUserCallHwndParam_GetWinMonitorDpi,
     NtUserCallHwndParam_SetRawWindowPos,
+    /* Wine-private: param = graphics API hint for the window (see win32u window_gfx_api_hint) */
+    NtUserCallHwndParam_SetGraphicsApiHint,
 };
 
 struct get_window_rects_params

@@ -23,6 +23,7 @@
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
 #include "wined3d_vk.h"
+#include "ntuser.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
@@ -1784,6 +1785,22 @@ HRESULT wined3d_swapchain_vk_init(struct wined3d_swapchain_vk *swapchain_vk, str
     return WINED3D_OK;
 }
 
+/* Tell win32u which D3D the swapchain's window draws with, from the device's feature level (set by the
+ * front end: ddraw 5-7, d3d8 8, d3d9 9_x, d3d10/d3d11 10+), so a host overlay can name it. */
+static void wined3d_swapchain_set_api_hint(struct wined3d_device *device, HWND window)
+{
+    enum wined3d_feature_level level = device->cs->c.state->feature_level;
+    DWORD_PTR hint;
+
+    if (!window) return;
+    if (level >= WINED3D_FEATURE_LEVEL_10) hint = 4;
+    else if (level >= WINED3D_FEATURE_LEVEL_9_1) hint = 3;
+    else if (level >= WINED3D_FEATURE_LEVEL_8) hint = 2;
+    else if (level >= WINED3D_FEATURE_LEVEL_5) hint = 1;
+    else return;
+    NtUserCallHwndParam(window, hint, NtUserCallHwndParam_SetGraphicsApiHint);
+}
+
 HRESULT CDECL wined3d_swapchain_create(struct wined3d_device *device,
         const struct wined3d_swapchain_desc *desc, struct wined3d_swapchain_state_parent *state_parent,
         void *parent, const struct wined3d_parent_ops *parent_ops,
@@ -1795,6 +1812,8 @@ HRESULT CDECL wined3d_swapchain_create(struct wined3d_device *device,
     if (FAILED(hr = device->adapter->adapter_ops->adapter_create_swapchain(device,
             desc, state_parent, parent, parent_ops, &object)))
         return hr;
+
+    wined3d_swapchain_set_api_hint(device, object->state.device_window);
 
     if (desc->flags & WINED3D_SWAPCHAIN_IMPLICIT)
     {

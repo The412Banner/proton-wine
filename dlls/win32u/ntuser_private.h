@@ -72,6 +72,7 @@ typedef struct tagWND
     struct opengl_drawable *unused_drawable; /* unused GL client surface for this window */
     struct tagDIALOGINFO *dlgInfo;    /* Dialog additional info (dialogs only) */
     int                swap_interval; /* OpenGL surface swap interval */
+    UINT               gfx_api_hint;  /* graphics API hint from WineD3D (NtUserCallHwndParam_SetGraphicsApiHint) */
     int                pixel_format;  /* Pixel format set by the graphics driver */
     int                clip_clients;  /* Has client surfaces that needs to be clipped out */
     int                cbWndExtra;    /* class cbWndExtra at window creation */

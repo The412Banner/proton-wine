@@ -224,6 +224,7 @@ struct opengl_drawable
     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */
     GLenum                              buffer_map[GL_AUX3 - GL_FRONT_LEFT + 1]; /* buffer constants mapping */
+    BOOL                                api_named;      /* client_surface_set_api done for this drawable */
 };
 
 static inline const char *debugstr_opengl_drawable( struct opengl_drawable *drawable )
