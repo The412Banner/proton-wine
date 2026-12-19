@@ -3,6 +3,11 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-19 — HUD API tag (staging/proton_11.19.1-DroidDeck/hud-api-tag 627e2bd4, CI 50541932123 green, Wayland device-proven)
+- win32u names the graphics API per Vulkan instance from VkApplicationInfo (DXVK 2.4+ ClientApiIsD3D9 bit -> dxvk-d3d9 / dxvk-d3d11, older DXVK -> dxvk, "vkd3d", "Damavand" -> wined3d, else vulkan) and calls the new optional client_surface_funcs.set_api once per swapchain; winex11 sets _BANNER_GFX_API on the client window, winewayland sends banner_desktop_v1 v2 set_api (bound only when offered). CI fix 5c84184: drop the Microsoft apt source (403).
+- Odin 3 test (Bannerlator feat/hud-wine-api-tag bdfbb845, 3 unix .so swapped into the installed 19.1 layer, originals restored after): Wayland logs "HorizonZeroDawn.exe draws with vkd3d (named by Wine)" and "showdown_avx.exe draws with dxvk-d3d11 (named by Wine)". X11 not proven (DiRT X11 black screen also with the original files).
+- Not in any release. Next: OpenGL/WineD3D, the other layers for v21 = user word.
+
 ## 2026-12-16 — DroidDeck-Proton 11.0-19.1 arm64ec RELEASED for Bannerlator in v20 (`proton_11.19.1-DroidDeck`, replaces 11.0-14.1 arm64ec in the catalog)
 - **Why:** user 2026-12-16 ~05:15 EST: "push 11-19.1 droiddeck layer arm live" (arm64ec only).
 - **File:** the Odin-tested CI bytes (run 49541584989, `cab24cd7`, prerelease build-bionic-layers-20261215-ge1119 sha 8a65241f) with only `profile.json` description changed ("11.0-19.1 (work in progress, not released):" -> "11.0-19.1:"; all other 2627 tar members byte-identical, checked) -> `DroidDeck-proton-11.0-19.1-arm64ec.wcp` sha256 114edd6b...40 (116,372,698 B). Workflow text matched in 57f91e60 [skip ci].
