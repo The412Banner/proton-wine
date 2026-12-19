@@ -3,6 +3,10 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-19 — HUD API tag round 2 (2de5457f, CI 50547480615 green, device-proven Odin 3)
+- OpenGL: opengl_drawable_swap names the client surface "opengl" once per drawable. WineD3D: wined3d_swapchain_create -> NtUserCallHwndParam_SetGraphicsApiHint (Wine-private code; wow64win default passes it) with the device feature level -> win32u WND.gfx_api_hint -> "wined3d-ddraw/-d3d8/-d3d9/-d3d11" for the GL and Vulkan renderers. wined3d now imports win32u.
+- Odin 3 with Bannerlator 2f114b5e: Wayland "named by Wine" opengl / dxvk-d3d9 / wined3d-d3d9; X11 tag read proven (skyfly reads OpenGL, not the old Zink). Originals restored after the test. Not in any release.
+
 ## 2026-12-19 — HUD API tag (staging/proton_11.19.1-DroidDeck/hud-api-tag 627e2bd4, CI 50541932123 green, Wayland device-proven)
 - win32u names the graphics API per Vulkan instance from VkApplicationInfo (DXVK 2.4+ ClientApiIsD3D9 bit -> dxvk-d3d9 / dxvk-d3d11, older DXVK -> dxvk, "vkd3d", "Damavand" -> wined3d, else vulkan) and calls the new optional client_surface_funcs.set_api once per swapchain; winex11 sets _BANNER_GFX_API on the client window, winewayland sends banner_desktop_v1 v2 set_api (bound only when offered). CI fix 5c84184: drop the Microsoft apt source (403).
 - Odin 3 test (Bannerlator feat/hud-wine-api-tag bdfbb845, 3 unix .so swapped into the installed 19.1 layer, originals restored after): Wayland logs "HorizonZeroDawn.exe draws with vkd3d (named by Wine)" and "showdown_avx.exe draws with dxvk-d3d11 (named by Wine)". X11 not proven (DiRT X11 black screen also with the original files).
