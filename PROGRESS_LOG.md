@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-21 — Typing on/off signal for games that draw their own text boxes (staging/proton_11.14.1-DroidDeck/ime-typing, CI pending)
+- Why: Bannerlator's phone keyboard comes up when a program shows a caret; games that draw their own text boxes
+  (Absolver/UE4, Unity, SDL) give their window an input context only while a text box is selected (seen with
+  WINEDEBUG=+imm). User: "build it into all our latest v20 layers", "make sure it's in all their latest parent branches".
+- Change: win32u driver entry + property, winewayland enables text input with the window as cursor rectangle. WINE_GDI_DRIVER_VERSION +1.
+- Same change as staging/proton_11.19.1-DroidDeck/ime-typing aecb83a9, device-tested there 2026-12-21 (Absolver on
+  the Odin: keyboard up on the name box, down on leaving). This layer: CI only so far.
+
 ## 2026-12-12 — v20 RELEASED (`proton_11.14.1-DroidDeck`, Latest, CI green, arm64ec code device-tested on the FIT 12-07)
 - **Why:** user 2026-12-12 ~20:20 EST: "just build and release them like usual, add to bannerlator catalog" (device tests skipped by the user; the Odin test run was stopped before any result and cleaned up).
 - **CI:** run 49047975996 GREEN (headSha `007ddea0`); logs read: verify-layer PASS, versionCode=20, 0 errors, 0 patch failures.
