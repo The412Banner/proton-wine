@@ -13,6 +13,10 @@ Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers
   (2 on, 1 off) for programs outside the process. WINE_GDI_DRIVER_VERSION 110. winewayland: on = text input
   enabled with the window as cursor rectangle (the compositor shows a keyboard), off = disabled.
 - Base: proton_11.19.1-DroidDeck 695ffef8 (= v20 DroidDeck-Proton 11.0-19.1 in Bannerlator).
+- CI 50713211867 green (x86_64 + aarch64). Device test 2026-12-21 06:02 EST, Odin, Bannerlator 65fb534f, Wayland:
+  4 files swapped into the installed 11.0-19.1 arm64ec v20 layer (win32u.so, winewayland.so, winex11.so, wineps.so;
+  the rest of the layer is the same code). Absolver name box: keyboard shown at once (cursor rect 0,0 1280x720),
+  hidden on leaving, again on the second pick; 0 FATAL. Typing into the box not yet checked. Not merged.
 
 ## 2026-12-16 — DroidDeck-Proton 11.0-19.1 arm64ec RELEASED for Bannerlator in v20 (`proton_11.19.1-DroidDeck`, replaces 11.0-14.1 arm64ec in the catalog)
 - **Why:** user 2026-12-16 ~05:15 EST: "push 11-19.1 droiddeck layer arm live" (arm64ec only).
