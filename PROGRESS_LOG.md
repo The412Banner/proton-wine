@@ -3,6 +3,17 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-20 — Typing on/off signal for games that draw their own text boxes (staging/proton_11.19.1-DroidDeck/ime-typing, CI pending)
+- Why: Bannerlator's phone keyboard pops up when a program shows a caret; games that draw their own name boxes
+  (Absolver/UE4, Unity, SDL) never do. Watched on the Odin with WINEDEBUG=+imm: Absolver calls
+  ImmAssociateContext(hwnd, NULL) at start, ImmAssociateContext(hwnd, ctx) when its name box is selected and
+  NULL again when it is left (3 of 3 times).
+- Change: win32u NtUserAssociateInputContext, when the focused window's context goes NULL <-> set, calls a new
+  user driver entry pSetIMEInputActive(hwnd, active) and sets the top-level property __wine_ime_input_active
+  (2 on, 1 off) for programs outside the process. WINE_GDI_DRIVER_VERSION 110. winewayland: on = text input
+  enabled with the window as cursor rectangle (the compositor shows a keyboard), off = disabled.
+- Base: proton_11.19.1-DroidDeck 695ffef8 (= v20 DroidDeck-Proton 11.0-19.1 in Bannerlator).
+
 ## 2026-12-16 — DroidDeck-Proton 11.0-19.1 arm64ec RELEASED for Bannerlator in v20 (`proton_11.19.1-DroidDeck`, replaces 11.0-14.1 arm64ec in the catalog)
 - **Why:** user 2026-12-16 ~05:15 EST: "push 11-19.1 droiddeck layer arm live" (arm64ec only).
 - **File:** the Odin-tested CI bytes (run 49541584989, `cab24cd7`, prerelease build-bionic-layers-20261215-ge1119 sha 8a65241f) with only `profile.json` description changed ("11.0-19.1 (work in progress, not released):" -> "11.0-19.1:"; all other 2627 tar members byte-identical, checked) -> `DroidDeck-proton-11.0-19.1-arm64ec.wcp` sha256 114edd6b...40 (116,372,698 B). Workflow text matched in 57f91e60 [skip ci].
