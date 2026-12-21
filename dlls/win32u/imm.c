@@ -182,10 +182,15 @@ UINT_PTR WINAPI NtUserQueryInputContext( HIMC handle, UINT attr )
 /******************************************************************************
  *           NtUserAssociateInputContext   (win32u.@)
  */
+/* 2 = typing on, 1 = off, on the top-level window once its program switched typing on or off */
+static const WCHAR ime_input_active_propW[] =
+    {'_','_','w','i','n','e','_','i','m','e','_','i','n','p','u','t','_','a','c','t','i','v','e',0};
+
 UINT WINAPI NtUserAssociateInputContext( HWND hwnd, HIMC ctx, ULONG flags )
 {
     WND *win;
     UINT ret = AICR_OK;
+    HIMC old = 0;
 
     TRACE( "%p %p %x\n", hwnd, ctx, (int)flags );
 
@@ -218,10 +223,22 @@ UINT WINAPI NtUserAssociateInputContext( HWND hwnd, HIMC ctx, ULONG flags )
     else if (flags != IACE_IGNORENOCONTEXT || win->imc)
     {
         if (win->imc != ctx && get_focus() == hwnd) ret = AICR_FOCUS_CHANGED;
+        old = win->imc;
         win->imc = ctx;
     }
 
     release_win_ptr( win );
+
+    /* Games that draw their own text boxes (Unreal, Unity, SDL) give the focused window an input
+     * context only while a text box is selected: tell the driver (a soft keyboard can come up) and
+     * mark the top-level window for programs outside this process. */
+    if (ret == AICR_FOCUS_CHANGED && !old != !ctx)
+    {
+        HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+        TRACE( "hwnd %p typing %s\n", hwnd, ctx ? "on" : "off" );
+        if (root) NtUserSetProp( root, ime_input_active_propW, ULongToHandle( ctx ? 2 : 1 ) );
+        user_driver->pSetIMEInputActive( hwnd, ctx != 0 );
+    }
     return ret;
 }
 

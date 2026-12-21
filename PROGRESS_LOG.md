@@ -2,6 +2,14 @@
 
 Newest entry first. The full proton-wine log is PROGRESS_LOG.md on proton_11.0-2.
 
+## 2026-12-21 — Typing on/off signal for games that draw their own text boxes (staging/proton_10.0/ime-typing, CI pending)
+- Why: Bannerlator's phone keyboard comes up when a program shows a caret; games that draw their own text boxes
+  (Absolver/UE4, Unity, SDL) give their window an input context only while a text box is selected (seen with
+  WINEDEBUG=+imm). User: "build it into all our latest v20 layers", "make sure it's in all their latest parent branches".
+- Change: win32u only (this Wine has no Wayland text input): driver entry + __wine_ime_input_active property for winhandler.exe. WINE_GDI_DRIVER_VERSION +1.
+- Same change as staging/proton_11.19.1-DroidDeck/ime-typing aecb83a9, device-tested there 2026-12-21 (Absolver on
+  the Odin: keyboard up on the name box, down on leaving). This layer: CI only so far.
+
 ## 2026-12-12 — v20 RELEASED (`proton_10.0`, Latest, CI green, not device-tested)
 - **Why:** user 2026-12-12 ~20:20 EST: "just build and release them like usual, add to bannerlator catalog" (device tests skipped by the user; the Odin test run was stopped before any result and cleaned up).
 - **CI:** run 49047966479 GREEN (headSha `c308b9c7`); logs read: verify-layer PASS, versionCode=20, 0 errors, 0 patch failures.
