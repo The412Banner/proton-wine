@@ -264,3 +264,57 @@ err:
     pthread_mutex_unlock(&text_input->mutex);
     return FALSE;
 }
+
+/***********************************************************************
+ *      SetIMEInputActive (WAYLANDDRV.@)
+ *
+ * The focused window got an input context (a text box the program draws itself was selected) or
+ * lost it. Typing on: text input is enabled with the window as its cursor rectangle, so the
+ * compositor knows text is wanted (a soft keyboard can come up); typing off: disabled.
+ */
+void WAYLAND_SetIMEInputActive(HWND hwnd, BOOL active)
+{
+    struct wayland_text_input *text_input = &process_wayland.text_input;
+    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+    struct wayland_win_data *data;
+    int x = 0, y = 0, width = 0, height = 0;
+
+    TRACE("hwnd %p, active %d.\n", hwnd, active);
+
+    pthread_mutex_lock(&text_input->mutex);
+
+    if (!text_input->zwp_text_input_v3 || toplevel != text_input->focused_hwnd)
+        goto done;
+
+    if (!active)
+    {
+        zwp_text_input_v3_disable(text_input->zwp_text_input_v3);
+        zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
+        goto done;
+    }
+
+    if ((data = wayland_win_data_get(toplevel)))
+    {
+        if (data->wayland_surface)
+        {
+            struct wayland_surface *surface = data->wayland_surface;
+            wayland_surface_coords_from_window(surface,
+                    surface->window.rect.right - surface->window.rect.left,
+                    surface->window.rect.bottom - surface->window.rect.top,
+                    &width, &height);
+        }
+        wayland_win_data_release(data);
+    }
+    if (width <= 0) width = 1;
+    if (height <= 0) height = 1;
+
+    zwp_text_input_v3_enable(text_input->zwp_text_input_v3);
+    zwp_text_input_v3_set_content_type(text_input->zwp_text_input_v3,
+            ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+            ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+    zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3, x, y, width, height);
+    zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
+
+done:
+    pthread_mutex_unlock(&text_input->mutex);
+}
