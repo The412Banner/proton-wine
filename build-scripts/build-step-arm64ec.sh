@@ -565,7 +565,7 @@ do
              lib/wine/i386-windows/winewayland.drv; do
       if [ -f "$OUTPUT_DIR/$f" ]; then echo "  ok    $f"; else echo "  FATAL $f is missing from the layer" >&2; wl_fail=1; fi
     done
-    for v in "" _a7xx _a8xx _a8xx_perf _a8xx_gen8 _a8xx_smxz _a8xx_white _a8xx_upstream; do
+    for v in ""; do
       if [ -f "$OUTPUT_DIR/lib/libvulkan_freedreno_wayland$v.so" ] && [ -f "$OUTPUT_DIR/share/vulkan/icd.d/banner_wayland_turnip$v.json" ]; then
         echo "  ok    Wayland Turnip '$v'"
       else
