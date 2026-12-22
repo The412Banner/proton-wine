@@ -2,6 +2,16 @@
 
 Newest entry at the top.
 
+## 2026-12-22 — Layer v21 (versionCode 21) on `proton_11.0-2`, commit 463f5336
+- Why: user: finish v21 (Start menu fix + unused Wayland drivers out + the typing signal already on this branch).
+- Start menu: the Windows 10 style menu lists the top-level folders again (AIO Graphics Test, System Tools).
+- arm64ec: 7 unused Wayland Turnip variants + their ICD files removed (about 100 MB less installed); the plain Turnip stays.
+- versionCode 21 and the v21 description text.
+- CI 51048387228 green; layer check PASS; files compared with v20 on GitHub: only the 14 driver files are gone.
+- Device test (Odin 3 Portal, 11.0-19.1): arm64ec desktop on Wayland + X11, Start menu, Mono/Gecko, AIO, DiRT same speed as v20; x86_64: X11 desktop, Start menu, Registry Editor, Mono dialog, AIO 8/8 APIs, DiRT Showdown benchmark (49.7 avg / 24.1 min fps, Box64 COMPATIBILITY preset), normal exit, 0 FATAL.
+- Not in v21: the GE hotfix list (user: on hold). DroidDeck-Proton 11.0-14.1 is replaced by 11.0-19.1 for both architectures.
+- Open: release publish = user word (draft build-bionic-layers-20261222-v21).
+
 ## 2026-12-21 — Typing on/off signal for games that draw their own text boxes (staging/proton_11.0-2/ime-typing, CI pending)
 - Why: Bannerlator's phone keyboard comes up when a program shows a caret; games that draw their own text boxes
   (Absolver/UE4, Unity, SDL) give their window an input context only while a text box is selected (seen with
