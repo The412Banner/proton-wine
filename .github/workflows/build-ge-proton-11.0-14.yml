@@ -319,17 +319,19 @@ jobs:
 
           if [ "${{ matrix.arch }}" == "x86_64" ]; then
             V20_NOTE="v20: save files that are decrypted without an IV load again (bcrypt zero IV; A Plague Tale: Requiem crashed on every save load). The 16 KB DLL change is arm64ec only."
+            V21_NOTE="v21: the Windows 10 Start menu lists the folders at its top level (AIO Graphics Test, System Tools with Registry Editor and the Mono and Gecko installers)."
           else
             V20_NOTE="v20: the Windows DLLs are stored in 16 KB blocks instead of 64 KB: about 300 MB smaller once installed, same speed. Save files that are decrypted without an IV load again (bcrypt zero IV; A Plague Tale: Requiem crashed on every save load)."
+            V21_NOTE="v21: the Windows 10 Start menu lists the folders at its top level (AIO Graphics Test, System Tools with Registry Editor and the Mono and Gecko installers). The phone keyboard opens by itself when a game's own text box wants typing (Wayland, Bannerlator 3.5.0 and newer). Seven unused Wayland drivers removed: about 100 MB smaller once installed."
           fi
-          DESC="$DESC $V20_NOTE"
-          DESC_WINE="${DESC_WINE:+$DESC_WINE $V20_NOTE}"
+          DESC="$DESC $V20_NOTE $V21_NOTE"
+          DESC_WINE="${DESC_WINE:+$DESC_WINE $V20_NOTE $V21_NOTE}"
           # Generate Proton profile.json
           cat > $GITHUB_WORKSPACE/profile.json << EOF
           {
             "type": "Proton",
             "versionName": "11.0-14-${ARCH_NAME}",
-            "versionCode": 20,
+            "versionCode": 21,
             "description": "${DESC}",
             "files": [],
             "wine": {
@@ -345,7 +347,7 @@ jobs:
           {
             "type": "Wine",
             "versionName": "11.0-14-${ARCH_NAME}",
-            "versionCode": 20,
+            "versionCode": 21,
             "description": "${DESC_WINE}",
             "files": [],
             "wine": {
