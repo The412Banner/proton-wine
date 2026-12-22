@@ -3,6 +3,14 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-22 — Layer v21 changes (versionCode 21) merged into `proton_11.14.1-DroidDeck`, commit f2ead086
+- Why: user: merge v21 into every layer's parent branch.
+- Start menu: the Windows 10 style menu lists the top-level folders again.
+- arm64ec: 7 unused Wayland Turnip variants + their ICD files removed; the plain Turnip stays.
+- CI 51051379890 green (aarch64 + x86_64), layer check PASS on both.
+- NOT device-tested on this branch (the same changes were device-tested on 11.0-19.1).
+- Not published: 11.0-14.1 is replaced by 11.0-19.1 in the v21 release (build-bionic-layers-20261222-v21, Latest).
+
 ## 2026-12-21 — Typing on/off signal for games that draw their own text boxes (staging/proton_11.14.1-DroidDeck/ime-typing, CI pending)
 - Why: Bannerlator's phone keyboard comes up when a program shows a caret; games that draw their own text boxes
   (Absolver/UE4, Unity, SDL) give their window an input context only while a text box is selected (seen with
