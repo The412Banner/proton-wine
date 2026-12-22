@@ -55,6 +55,11 @@ embedded Mesa git string, that a8xx_smxz carries
 `has_early_preamble = False` on a7xx_gen1 at source level and differs from every other binary
 (its recipe has no textual marker), and that the WN a8xx builds differ.
 
+**Since v21 only `plain` is in this directory and in the layer.** Bannerlator 3.3.2 and later bundle
+Banners-AIO in place of the per-GPU variants; `plain` stays because the app checks for
+`lib/libvulkan_freedreno_wayland.so`. The other rows describe the layers up to v20 (the files are in
+this branch's history).
+
 | variant | `usr/lib/` | ICD manifest (`usr/share/vulkan/icd.d/`) | recipe | Mesa | Adreno |
 | --- | --- | --- | --- | --- | --- |
 | plain | `libvulkan_freedreno_wayland.so` | `banner_wayland_turnip.json` | none (also provides EGL + Zink) | `7cda7850edd103ace21aac37d416d2fdf7a282e1` (26.3.0-devel, 2026-09-11) | 6xx, 730/740/750 (upstream also lists 722) |
