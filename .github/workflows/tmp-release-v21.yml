@@ -11,7 +11,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      RELEASE_ID: ''
+      RELEASE_ID: '492791470'
       V20: https://github.com/The412Banner/proton-wine/releases/download/build-bionic-layers-20261212-v20
     steps:
       - name: Pull the CI artifacts, check them, upload to the draft release
@@ -53,5 +53,20 @@ jobs:
           one 51046518693 4728798712af2b976d2d10e3569847ca7d44463c proton-arm64ec-sdk28 proton-10.0-4-arm64ec.wcp proton-10.0-4-arm64ec.wcp
           logs 51046518741
           one 51046518741 712c9db0d8233e80551bc038c5ddd7a3c713d3b3 proton-arm64ec-sdk28 GE-proton-10.0-34-arm64ec.wcp GE-proton-10.0-34-arm64ec.wcp
+          logs 51048387228
+          one 51048387228 463f533671ea5070e507103ac25a8ae7530c2a1d proton-arm64ec-sdk28 proton-11.0-2-arm64ec.wcp proton-11.0-2-arm64ec.wcp
+          one 51048387228 463f533671ea5070e507103ac25a8ae7530c2a1d proton-x86_64-sdk28 proton-11.0-2-x86_64.wcp proton-11.0-2-x86_64.wcp
+          logs 51047374178
+          one 51047374178 b89448be0ee91f28658f49618b56bf85bb525680 proton-arm64ec-sdk28 proton-11.0-3-arm64ec.wcp proton-11.0-3-arm64ec.wcp
+          one 51047374178 b89448be0ee91f28658f49618b56bf85bb525680 proton-x86_64-sdk28 proton-11.0-3-x86_64.wcp proton-11.0-3-x86_64.wcp
+          logs 51047590533
+          one 51047590533 5b68ed95659074259b151d7eee236f5d397b2ca8 proton-arm64ec-sdk28 GE-proton-11.0-14-arm64ec.wcp GE-proton-11.0-14-arm64ec.wcp
+          one 51047590533 5b68ed95659074259b151d7eee236f5d397b2ca8 proton-x86_64-sdk28 GE-proton-11.0-14-x86_64.wcp GE-proton-11.0-14-x86_64.wcp
+          logs 51046516769
+          one 51046516769 bccc1dc11a7aba19a48eb9a6262465c206629d00 proton-arm64ec-sdk28 DroidDeck-proton-11.0-19.1-arm64ec.wcp DroidDeck-proton-11.0-19.1-arm64ec.wcp
           one 51046516769 bccc1dc11a7aba19a48eb9a6262465c206629d00 proton-x86_64-sdk28 DroidDeck-proton-11.0-19.1-x86_64.wcp DroidDeck-proton-11.0-14.1-x86_64.wcp loose
-          cd out; ls -l; sha256sum *.wcp; [ "$(ls *.wcp | wc -l)" = 3 ]
+          cd out; ls -l; sha256sum *.wcp; [ "$(ls *.wcp | wc -l)" = 10 ]
+          for f in *.wcp; do
+            gh api --method POST -H "Content-Type: application/octet-stream" \
+              "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$f" --input "$f" -q '.name + " " + (.size|tostring) + " " + .digest'
+          done
