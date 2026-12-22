@@ -356,7 +356,7 @@ index 0ed31ea04d3..07b7f67a112 100644
      if (ret == IDYES)
          end_session();
  }
-@@ -2047,3 +2050,1158 @@ void do_xp_startmenu( HWND tray )
+@@ -2047,3 +2050,1165 @@ void do_xp_startmenu( HWND tray )
      if (xp_logo) DestroyIcon( xp_logo );
      xp_logo = 0;
  }
@@ -537,8 +537,9 @@ index 0ed31ea04d3..07b7f67a112 100644
 +    return &children[parent->child_count++];
 +}
 +
-+/* move the entries found by xp_add_dir_nodes under parent, only the files if files_only */
-+static void w10_take_nodes( struct w10_node *parent, const struct xp_level *level, BOOL files_only )
++/* move the entries found by xp_add_dir_nodes under parent, without the folders at skip and skip2 */
++static void w10_take_nodes( struct w10_node *parent, const struct xp_level *level, const WCHAR *skip,
++                            const WCHAR *skip2 )
 +{
 +    unsigned int i, j;
 +
@@ -547,10 +548,15 @@ index 0ed31ea04d3..07b7f67a112 100644
 +        const struct xp_node *src = &level->nodes[i];
 +        struct w10_node *node;
 +
-+        if (files_only && src->folder) continue;
++        if (src->folder && skip && !lstrcmpiW( src->path, skip )) continue;
++        if (src->folder && skip2 && !lstrcmpiW( src->path, skip2 )) continue;
 +        for (j = 0; j < parent->child_count; j++)
 +            if (parent->children[j].folder == src->folder && !lstrcmpiW( parent->children[j].name, src->name )) break;
-+        if (j < parent->child_count) continue;  /* in both places */
++        if (j < parent->child_count)  /* in both places */
++        {
++            if (src->folder && !parent->children[j].path2[0]) lstrcpyW( parent->children[j].path2, src->path );
++            continue;
++        }
 +        if (!(node = w10_add_child( parent ))) break;
 +        lstrcpyW( node->name, src->name );
 +        lstrcpyW( node->path, src->path );
@@ -560,7 +566,8 @@ index 0ed31ea04d3..07b7f67a112 100644
 +    qsort( parent->children, parent->child_count, sizeof(*parent->children), w10_compare_nodes );
 +}
 +
-+static void w10_scan( struct w10_node *parent, const WCHAR *dir, const WCHAR *dir2, BOOL files_only )
++static void w10_scan( struct w10_node *parent, const WCHAR *dir, const WCHAR *dir2, const WCHAR *skip,
++                      const WCHAR *skip2 )
 +{
 +    struct xp_level level;
 +    unsigned int capacity = 0;
@@ -568,7 +575,7 @@ index 0ed31ea04d3..07b7f67a112 100644
 +    memset( &level, 0, sizeof(level) );
 +    if (dir && dir[0]) xp_add_dir_nodes( &level, &capacity, dir );
 +    if (dir2 && dir2[0]) xp_add_dir_nodes( &level, &capacity, dir2 );
-+    w10_take_nodes( parent, &level, files_only );
++    w10_take_nodes( parent, &level, skip, skip2 );
 +    free( level.nodes );
 +}
 +
@@ -613,17 +620,17 @@ index 0ed31ea04d3..07b7f67a112 100644
 +
 +static void w10_build_tree(void)
 +{
-+    WCHAR dir[MAX_PATH], dir2[MAX_PATH];
++    WCHAR dir[MAX_PATH], dir2[MAX_PATH], programs[MAX_PATH], programs2[MAX_PATH];
 +
 +    memset( &w10_root, 0, sizeof(w10_root) );
 +    w10_root.folder = w10_root.loaded = w10_root.expanded = TRUE;
-+    if (FAILED(SHGetFolderPathW( NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, dir ))) dir[0] = 0;
-+    if (FAILED(SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, dir2 ))) dir2[0] = 0;
-+    w10_scan( &w10_root, dir, dir2, FALSE );
-+    /* the shortcuts at the top of the start menus, without their Programs folders */
++    if (FAILED(SHGetFolderPathW( NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, programs ))) programs[0] = 0;
++    if (FAILED(SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, programs2 ))) programs2[0] = 0;
++    w10_scan( &w10_root, programs, programs2, NULL, NULL );
++    /* the shortcuts and folders at the top of the start menus, without their Programs folders */
 +    if (FAILED(SHGetFolderPathW( NULL, CSIDL_STARTMENU, NULL, SHGFP_TYPE_CURRENT, dir ))) dir[0] = 0;
 +    if (FAILED(SHGetFolderPathW( NULL, CSIDL_COMMON_STARTMENU, NULL, SHGFP_TYPE_CURRENT, dir2 ))) dir2[0] = 0;
-+    w10_scan( &w10_root, dir, dir2, TRUE );
++    w10_scan( &w10_root, dir, dir2, programs, programs2 );
 +    w10_add_system_folder();
 +    qsort( w10_root.children, w10_root.child_count, sizeof(*w10_root.children), w10_compare_nodes );
 +}
@@ -644,7 +651,7 @@ index 0ed31ea04d3..07b7f67a112 100644
 +{
 +    if (node->loaded) return;
 +    node->loaded = TRUE;
-+    w10_scan( node, node->path, node->path2, FALSE );
++    w10_scan( node, node->path, node->path2, NULL, NULL );
 +}
 +
 +static HICON w10_node_icon( struct w10_node *node )
