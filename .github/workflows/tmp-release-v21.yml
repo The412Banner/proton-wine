@@ -1,0 +1,62 @@
+name: tmp v21 release assets
+on:
+  push:
+    branches: [ 'tmp/release-v21' ]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RELEASE_ID: ''
+      V20: https://github.com/The412Banner/proton-wine/releases/download/build-bionic-layers-20261212-v20
+    steps:
+      - name: Pull the CI artifacts, check them, upload to the draft release
+        run: |
+          set -euo pipefail
+          mkdir out v20
+          one() { # one <run> <commit> <artifact> <asset name> <v20 asset name>
+            r=$(gh run view "$1" -R "$REPO" --json headSha,conclusion -q '.headSha+" "+.conclusion')
+            [ "$r" = "$2 success" ] || { echo "::error::run $1 is '$r'"; return 1; }
+            d=$(mktemp -d)
+            for t in 1 2 3; do gh run download "$1" -R "$REPO" -n "$3" -D "$d" && break; sleep 10; done
+            n=$(find "$d" -name '*.wcp' | wc -l); [ "$n" = 1 ] || { echo "::error::$1/$3 has $n wcp files"; return 1; }
+            cp "$(find "$d" -name '*.wcp')" "out/$4"
+            curl -fsSL --retry 4 -o "v20/$5" "$V20/$5"
+            zstd -q -d -c "out/$4" | tar -tvf - | awk '{s+=$3; print $6} END {print s > "/dev/stderr"}' 2>"$d/new.mb" | sed 's|^\./||;s|/$||' | sort > "$d/new"
+            zstd -q -d -c "v20/$5" | tar -tvf - | awk '{s+=$3; print $6} END {print s > "/dev/stderr"}' 2>"$d/old.mb" | sed 's|^\./||;s|/$||' | sort > "$d/old"
+            comm -13 "$d/old" "$d/new" > "$d/added"; comm -23 "$d/old" "$d/new" > "$d/gone"
+            zstd -q -d -c "out/$4" | tar -xOf - profile.json > "$d/p.json"
+            python3 - "$d/p.json" "$4" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1])); assert p["versionCode"]==21, p["versionCode"]; assert "v21:" in p["description"]
+          print(sys.argv[2], p["type"], p["versionName"], p["versionCode"])
+          PY
+            echo "  installed bytes v20 $(cat "$d/old.mb") -> v21 $(cat "$d/new.mb"); added $(wc -l < "$d/added"), gone $(wc -l < "$d/gone")"
+            sed 's/^/  + /' "$d/added" | head -20; sed 's/^/  - /' "$d/gone" | head -30
+            [ ! -s "$d/added" ] || { echo "::error::$4 has new files"; return 1; }
+            if grep -vE 'libvulkan_freedreno_wayland_a[78]xx[a-z0-9_]*\.so$|banner_wayland_turnip_a[78]xx[a-z0-9_]*\.json$' "$d/gone"; then echo "::error::$4 lost other files"; return 1; fi
+          }
+          logs() { # logs <run>: every leg must report the layer check PASS and no rejected patch
+            gh run view "$1" -R "$REPO" --log > l.txt
+            legs=$(gh run view "$1" -R "$REPO" --json jobs -q '[.jobs[]|select(.name|startswith("build"))]|length')
+            ps=$(grep -c 'Z == verify-layer: PASS' l.txt || true); rj=$(grep -cE 'Hunk #[0-9]+ FAILED|saving rejects' l.txt || true)
+            sm=$(grep -c 'SUCCESS: programs_explorer_win10_theme.patch applied' l.txt || true)
+            echo "run $1: legs $legs, layer check PASS $ps, rejects $rj, Start menu patch $sm"
+            [ "$ps" = "$legs" ] && [ "$rj" = 0 ] || { echo "::error::log check of $1"; return 1; }
+          }
+          logs 51048387228
+          one 51048387228 463f533671ea5070e507103ac25a8ae7530c2a1d proton-arm64ec-sdk28 proton-11.0-2-arm64ec.wcp proton-11.0-2-arm64ec.wcp
+          one 51048387228 463f533671ea5070e507103ac25a8ae7530c2a1d proton-x86_64-sdk28 proton-11.0-2-x86_64.wcp proton-11.0-2-x86_64.wcp
+          logs 51047374178
+          one 51047374178 b89448be0ee91f28658f49618b56bf85bb525680 proton-arm64ec-sdk28 proton-11.0-3-arm64ec.wcp proton-11.0-3-arm64ec.wcp
+          one 51047374178 b89448be0ee91f28658f49618b56bf85bb525680 proton-x86_64-sdk28 proton-11.0-3-x86_64.wcp proton-11.0-3-x86_64.wcp
+          logs 51047590533
+          one 51047590533 5b68ed95659074259b151d7eee236f5d397b2ca8 proton-arm64ec-sdk28 GE-proton-11.0-14-arm64ec.wcp GE-proton-11.0-14-arm64ec.wcp
+          one 51047590533 5b68ed95659074259b151d7eee236f5d397b2ca8 proton-x86_64-sdk28 GE-proton-11.0-14-x86_64.wcp GE-proton-11.0-14-x86_64.wcp
+          logs 51046516769
+          one 51046516769 bccc1dc11a7aba19a48eb9a6262465c206629d00 proton-arm64ec-sdk28 DroidDeck-proton-11.0-19.1-arm64ec.wcp DroidDeck-proton-11.0-19.1-arm64ec.wcp
+          cd out; ls -l; sha256sum *.wcp; [ "$(ls *.wcp | wc -l)" = 7 ]
