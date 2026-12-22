@@ -596,6 +596,7 @@ do
       "programs/explorer/systray.c|static HBITMAP build_win10_wallpaper( HDC ref, int width, int height, BOOL dark )|Windows 10 style desktop background"
       "programs/explorer/startmenu.c|void do_win10_startmenu( HWND tray )|Windows 10 style start menu"
       "programs/explorer/desktop.c|static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )|Windows 10 style desktop icon selection"
+      "programs/explorer/startmenu.c|w10_scan( &w10_root, dir, dir2, programs, programs2 )|Windows 10 start menu lists the folders at the top of the start menus"
       "dlls/win32u/defwnd.c|static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,|Windows 10 style window frames"
       # GE-Proton11-19 base (11.0-19.1): original Xbox fixes, CachyOS picks, VC runtime keys (in-tree commits)
       "dlls/kernelbase/file.c|status = NtSetInformationFile( file, &io, info, size, FileAllocationInformation );|kernelbase FileAllocationInfo passed to NtSetInformationFile (original Xbox titles)"
