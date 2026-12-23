@@ -752,14 +752,51 @@ BOOL WINAPI NtUserGetIconInfo( HICON icon, ICONINFO *info, UNICODE_STRING *modul
     return ret;
 }
 
+/* Like copy_bitmap(), but without creating DCs, which takes longer than drawing
+ * a small icon. */
+static HBITMAP copy_bitmap_bits( HBITMAP bitmap )
+{
+    HBITMAP ret = 0;
+    BITMAP bmp;
+    LONG size;
+    void *bits;
+
+    if (!bitmap || !NtGdiExtGetObjectW( bitmap, sizeof(bmp), &bmp )) return 0;
+    if (!(size = NtGdiGetBitmapBits( bitmap, 0, NULL )) || !(bits = malloc( size ))) return 0;
+    if (NtGdiGetBitmapBits( bitmap, size, bits ) == size)
+        ret = NtGdiCreateBitmap( bmp.bmWidth, bmp.bmHeight, bmp.bmPlanes, bmp.bmBitsPixel, bits );
+    free( bits );
+    return ret;
+}
+
+/* Copy the bitmaps of an icon frame, to draw them without the user lock.
+ *
+ * Drawing into a window locks its surface, and flushing a surface may need the
+ * user lock, so that lock can't be held while drawing. The bitmaps of the icon
+ * can't be used without it: another thread may destroy the icon, or draw it as
+ * well, and a bitmap can only be selected into one DC at a time. */
+static BOOL copy_icon_bitmaps( HICON icon, UINT step, HBITMAP *alpha, HBITMAP *color, HBITMAP *mask )
+{
+    struct cursoricon_object *obj;
+    BOOL ret = TRUE;
+
+    if (!(obj = get_icon_frame_ptr( icon, step ))) return FALSE;
+    if (alpha && !(*alpha = copy_bitmap_bits( obj->frame.alpha )) && obj->frame.alpha) ret = FALSE;
+    if (color && !(*color = copy_bitmap_bits( obj->frame.color )) && obj->frame.color) ret = FALSE;
+    if (mask && !(*mask = copy_bitmap_bits( obj->frame.mask )) && obj->frame.mask) ret = FALSE;
+    release_user_handle_ptr( obj );
+    return ret;
+}
+
 /******************************************************************************
  *	     NtUserDrawIconEx (win32u.@)
  */
 BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
                               INT height, UINT step, HBRUSH brush, UINT flags )
 {
+    HBITMAP alpha = 0, color = 0, mask = 0, offscreen_bitmap = 0;
     struct cursoricon_object *obj;
-    HBITMAP offscreen_bitmap = 0;
+    struct cursoricon_frame frame;
     HDC hdc_dest, mem_dc;
     COLORREF old_fg, old_bg;
     INT x, y, nStretchMode;
@@ -773,11 +810,10 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
         FIXME_(icon)("Error retrieving icon frame %d\n", step);
         return FALSE;
     }
-    if (!(mem_dc = NtGdiCreateCompatibleDC( hdc )))
-    {
-        release_user_handle_ptr( obj );
-        return FALSE;
-    }
+    frame = obj->frame;
+    mem_dc = NtGdiCreateCompatibleDC( hdc );
+    release_user_handle_ptr( obj );
+    if (!mem_dc) return FALSE;
 
     if (flags & DI_NOMIRROR)
         FIXME_(icon)("Ignoring flag DI_NOMIRROR\n");
@@ -788,14 +824,14 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
         if (flags & DI_DEFAULTSIZE)
             width = get_system_metrics( SM_CXICON );
         else
-            width = obj->frame.width;
+            width = frame.width;
     }
     if (height == 0)
     {
         if (flags & DI_DEFAULTSIZE)
             height = get_system_metrics( SM_CYICON );
         else
-            height = obj->frame.height;
+            height = frame.height;
     }
 
     if (get_gdi_object_type( brush ) == NTGDI_OBJ_BRUSH)
@@ -829,7 +865,7 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
     NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, RGB(0,0,0), &old_fg );
     NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, RGB(255,255,255), &old_bg );
 
-    if (obj->frame.alpha && (flags & DI_IMAGE))
+    if (frame.alpha && (flags & DI_IMAGE))
     {
         BOOL alpha_blend = TRUE;
 
@@ -839,40 +875,42 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
             HBITMAP bmp = NtGdiGetDCObject( hdc_dest, NTGDI_OBJ_SURF );
             alpha_blend = NtGdiExtGetObjectW( bmp, sizeof(bm), &bm ) && bm.bmBitsPixel > 8;
         }
-        if (alpha_blend)
+        if (alpha_blend && copy_icon_bitmaps( icon, step, &alpha, NULL, NULL ))
         {
-            NtGdiSelectBitmap( mem_dc, obj->frame.alpha );
-            if (NtGdiAlphaBlend( hdc_dest, x, y, width, height, mem_dc,
-                                 0, 0, obj->frame.width, obj->frame.height,
+            if (NtGdiSelectBitmap( mem_dc, alpha ) &&
+                NtGdiAlphaBlend( hdc_dest, x, y, width, height, mem_dc,
+                                 0, 0, frame.width, frame.height,
                                  MAKEFOURCC( AC_SRC_OVER, 0, 255, AC_SRC_ALPHA ), 0 ))
                 goto done;
         }
     }
 
+    if (!copy_icon_bitmaps( icon, step, NULL, &color, &mask )) goto done;
+
     if (flags & DI_MASK)
     {
         DWORD rop = (flags & DI_IMAGE) ? SRCAND : SRCCOPY;
-        NtGdiSelectBitmap( mem_dc, obj->frame.mask );
+        NtGdiSelectBitmap( mem_dc, mask );
         NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                         mem_dc, 0, 0, obj->frame.width, obj->frame.height, rop, 0 );
+                         mem_dc, 0, 0, frame.width, frame.height, rop, 0 );
     }
 
     if (flags & DI_IMAGE)
     {
-        if (obj->frame.color)
+        if (color)
         {
             DWORD rop = (flags & DI_MASK) ? SRCINVERT : SRCCOPY;
-            NtGdiSelectBitmap( mem_dc, obj->frame.color );
+            NtGdiSelectBitmap( mem_dc, color );
             NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                             mem_dc, 0, 0, obj->frame.width, obj->frame.height, rop, 0 );
+                             mem_dc, 0, 0, frame.width, frame.height, rop, 0 );
         }
         else
         {
             DWORD rop = (flags & DI_MASK) ? SRCINVERT : SRCCOPY;
-            NtGdiSelectBitmap( mem_dc, obj->frame.mask );
+            NtGdiSelectBitmap( mem_dc, mask );
             NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                             mem_dc, 0, obj->frame.height, obj->frame.width,
-                             obj->frame.height, rop, 0 );
+                             mem_dc, 0, frame.height, frame.width,
+                             frame.height, rop, 0 );
         }
     }
 
@@ -888,7 +926,9 @@ done:
     if (offscreen_bitmap) NtGdiDeleteObjectApp( offscreen_bitmap );
 failed:
     NtGdiDeleteObjectApp( mem_dc );
-    release_user_handle_ptr( obj );
+    if (alpha) NtGdiDeleteObjectApp( alpha );
+    if (color) NtGdiDeleteObjectApp( color );
+    if (mask) NtGdiDeleteObjectApp( mask );
     return result;
 }
 
