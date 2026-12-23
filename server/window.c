@@ -992,6 +992,8 @@ static void get_window_list( struct desktop *desktop, struct window *win, struct
     }
     else if (!is_desktop_window( win ))  /* siblings starting from specified window */
     {
+        /* the first child may have been unlinked since the caller asked for it, list the other ones */
+        if (!win->is_linked) win = get_first_child( win->parent );
         for (child = win; child; child = get_next_window( child ))
             append_window_to_list( child, thread, 0, handles, count, max_count );
     }
@@ -2600,6 +2602,7 @@ DECL_HANDLER(get_class_windows)
         if (!parent) parent = get_desktop_window( current );
         if (!(win = get_window( req->child ))) return;
         if (win->parent != parent) return;
+        if (!win->is_linked) return;  /* being created or destroyed */
         if (!(win = get_next_window( win ))) return;
     }
     else if (parent && !(win = get_first_child( parent ))) return;
@@ -2726,6 +2729,11 @@ DECL_HANDLER(set_window_pos)
             {
                 set_error( STATUS_INVALID_PARAMETER );
                 return;
+            }
+            if (!previous->is_linked)  /* being created or destroyed, it has no place in the Z order */
+            {
+                if (win->is_linked) flags |= SWP_NOZORDER;
+                else previous = WINPTR_TOP;
             }
             break;
         }
