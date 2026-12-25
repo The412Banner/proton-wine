@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000000..202e945b95b
 --- /dev/null
 +++ b/dlls/ntdll/unix/esync.c
-@@ -0,0 +1,1275 @@
+@@ -0,0 +1,1280 @@
 +/*
 + * eventfd-based synchronization objects
 + *
@@ -949,6 +949,11 @@ index 00000000000..202e945b95b
 +                            if (!event->signaled)
 +                                break;
 +                        }
++                        /* Whoever sets it may not have written to the fd yet. Our
++                         * caller is free to close the event now, and that write
++                         * would then hit whatever gets the fd next. */
++                        while (__atomic_load_n( &event->locked, __ATOMIC_ACQUIRE ))
++                            small_pause();
 +                        TRACE("Woken up by handle %p [%d].\n", handles[i], i);
 +                        return i;
 +                    }
