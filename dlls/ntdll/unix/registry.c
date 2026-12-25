@@ -1002,7 +1002,9 @@ save:
 
     *data = save_all_subkeys( *data, f );
 
-    ret = fclose( f ) ? errno_to_status( errno ) : STATUS_SUCCESS;
+    ret = STATUS_SUCCESS;
+    if (fflush( f ) || (fsync( fileno( f ) ) && errno != EINVAL)) ret = errno_to_status( errno );
+    if (fclose( f ) && !ret) ret = errno_to_status( errno );
     if (tmp)
     {
         if (!ret && rename( tmp, path )) ret = errno_to_status( errno );
