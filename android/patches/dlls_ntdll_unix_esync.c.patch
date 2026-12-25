@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000000..202e945b95b
 --- /dev/null
 +++ b/dlls/ntdll/unix/esync.c
-@@ -0,0 +1,1271 @@
+@@ -0,0 +1,1275 @@
 +/*
 + * eventfd-based synchronization objects
 + *
@@ -168,6 +168,8 @@ index 00000000000..202e945b95b
 +    return idx % ESYNC_LIST_BLOCK_SIZE;
 +}
 +
++/* Must be called with fd_cache_mutex held. The type is what other threads look
++ * at first, so it is written last. */
 +static struct esync *add_to_list( HANDLE handle, enum esync_type type, int fd, void *shm )
 +{
 +    UINT_PTR entry, idx = handle_to_index( handle, &entry );
@@ -191,11 +193,9 @@ index 00000000000..202e945b95b
 +        }
 +    }
 +
-+    if (!InterlockedCompareExchange( (LONG *)&esync_list[entry][idx].type, type, 0 ))
-+    {
-+        esync_list[entry][idx].fd = fd;
-+        esync_list[entry][idx].shm = shm;
-+    }
++    esync_list[entry][idx].fd = fd;
++    esync_list[entry][idx].shm = shm;
++    __atomic_store_n( &esync_list[entry][idx].type, type, __ATOMIC_RELEASE );
 +    return &esync_list[entry][idx];
 +}
 +
@@ -204,7 +204,7 @@ index 00000000000..202e945b95b
 +    UINT_PTR entry, idx = handle_to_index( handle, &entry );
 +
 +    if (entry >= ESYNC_LIST_ENTRIES || !esync_list[entry]) return NULL;
-+    if (!esync_list[entry][idx].type) return NULL;
++    if (!__atomic_load_n( &esync_list[entry][idx].type, __ATOMIC_ACQUIRE )) return NULL;
 +
 +    return &esync_list[entry][idx];
 +}
@@ -250,6 +250,13 @@ index 00000000000..202e945b95b
 +                shm_idx = reply->sync_shm_idx;
 +                fd = wine_server_receive_fd( &fd_handle );
 +                assert( wine_server_ptr_handle(fd_handle) == handle );
++                TRACE("Got fd %d for handle %p.\n", fd, handle);
++
++                /* Still under the mutex: otherwise a second thread that uses the
++                 * object for the first time meanwhile adds it too and signals the
++                 * fd and shm of whatever had this handle before, and an object
++                 * that is closed meanwhile stays in the list for good. */
++                *obj = add_to_list( handle, type, fd, shm_idx ? get_shm( shm_idx ) : 0 );
 +            }
 +        }
 +        SERVER_END_REQ;
@@ -269,10 +276,7 @@ index 00000000000..202e945b95b
 +        return ret;
 +    }
 +
-+    TRACE("Got fd %d for handle %p.\n", fd, handle);
-+
-+    *obj = add_to_list( handle, type, fd, shm_idx ? get_shm( shm_idx ) : 0 );
-+    return ret;
++    return STATUS_NOT_IMPLEMENTED;
 +}
 +
 +NTSTATUS esync_close( HANDLE handle )
