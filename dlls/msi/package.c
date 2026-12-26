@@ -1186,7 +1186,7 @@ static UINT parse_suminfo( MSISUMMARYINFO *si, MSIPACKAGE *package )
 static BOOL validate_package_platform( enum platform platform )
 {
     USHORT proc_machine, native_machine;
-    IsWow64Process2( GetCurrentProcess(), &proc_machine, &native_machine );
+    RtlWow64GetProcessMachines( GetCurrentProcess(), &proc_machine, &native_machine );
     switch (platform)
     {
     case PLATFORM_INTEL:

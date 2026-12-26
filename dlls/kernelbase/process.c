@@ -1297,7 +1297,16 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsProcessorFeaturePresent ( DWORD feature )
  */
 BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process2( HANDLE process, USHORT *machine, USHORT *native_machine )
 {
+#ifdef __arm64ec__
+    USHORT native;
+
+    if (!set_ntstatus( RtlWow64GetProcessMachines( process, machine, &native ))) return FALSE;
+    if (native == IMAGE_FILE_MACHINE_ARM64) native = IMAGE_FILE_MACHINE_AMD64;
+    if (native_machine) *native_machine = native;
+    return TRUE;
+#else
     return set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ));
+#endif
 }
 
 
