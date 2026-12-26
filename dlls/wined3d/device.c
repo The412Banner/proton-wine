@@ -5431,8 +5431,11 @@ HDC wined3d_device_gl_get_backup_dc(struct wined3d_device_gl *device_gl)
     {
         TRACE("Creating the backup window for device %p.\n", device_gl);
 
+        /* The command stream thread doesn't process messages. Use a message-only
+         * window, so that broadcast messages such as WM_DISPLAYCHANGE don't wait
+         * for this window, or for a default IME window, until they time out. */
         if (!(device_gl->backup_wnd = CreateWindowA(WINED3D_OPENGL_WINDOW_CLASS_NAME, "WineD3D fake window",
-                WS_OVERLAPPEDWINDOW, 10, 10, 10, 10, NULL, NULL, NULL, NULL)))
+                WS_OVERLAPPEDWINDOW, 10, 10, 10, 10, HWND_MESSAGE, NULL, NULL, NULL)))
         {
             ERR("Failed to create a window.\n");
             return NULL;
