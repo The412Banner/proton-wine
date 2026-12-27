@@ -503,6 +503,9 @@ do
       # Electron main processes (resources\\app.asar next to the exe, e.g. Vortex) run V8 too: give them the
       # same 41-bit address space report as Chromium children (EXCEPTION_BREAKPOINT at start otherwise)
       "dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
+      # ntdll: start new processes with a vfork-style clone instead of fork() (a ~4 GB game spent 56-59 ms in
+      # fork per CEF process, then took a burst of copy-on-write faults). Keep it after every ntdll patch above.
+      "dlls_ntdll_unix_process.c_vfork_spawn.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -677,6 +680,7 @@ do
       "programs/explorer/desktop.c|static void alpha_frame( HDC hdc, const RECT *rect, COLORREF color, BYTE alpha )|Windows 10 style desktop icon selection"
       "programs/explorer/startmenu.c|w10_scan( &w10_root, dir, dir2, programs, programs2 )|Windows 10 start menu lists the folders at the top of the start menus"
       "dlls/win32u/defwnd.c|static void win10_draw_caption_button( HWND hwnd, HDC hdc, const RECT *rect, UINT flags,|Windows 10 style window frames"
+      "dlls/ntdll/unix/process.c|HAVE_VFORK_SPAWN|vfork-style process spawn (no fork() of a large process)"
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
