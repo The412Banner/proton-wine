@@ -1923,6 +1923,10 @@ NTSTATUS WINAPI NtQueueApcThreadEx2( HANDLE handle, HANDLE reserve_handle, ULONG
 
     TRACE( "%p %p %#x %p %p %p %p.\n", handle, reserve_handle, flags, func, (void *)arg1, (void *)arg2, (void *)arg3 );
 
+#ifdef __aarch64__
+    if (flags & QUEUE_USER_APC_CALLBACK_DATA_CONTEXT) return STATUS_NOT_SUPPORTED;
+#endif
+
     SERVER_START_REQ( queue_apc )
     {
         req->handle = wine_server_obj_handle( handle );
