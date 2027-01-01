@@ -51,6 +51,22 @@ static HANDLE job_object, job_completion_port;
 
 static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
 
+/* A process that was started before its service, so that it is up when the service's turn comes.
+ * The services themselves still start one after another, in the same order. */
+struct prestarted_process
+{
+    struct list           entry;
+    struct process_entry *process;
+    HANDLE                launched;
+    WCHAR                *env;
+    WCHAR                 path[1];
+};
+
+static struct list prestarted_processes = LIST_INIT(prestarted_processes);
+
+static void prestart_service_processes(struct scmdatabase *db, struct service_entry **services, unsigned int count);
+static void wait_prestarted_processes(void);
+
 static DWORD process_create(const WCHAR *name, struct process_entry **entry)
 {
     DWORD err;
@@ -448,6 +464,7 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
     scmdatabase_unlock(db);
     qsort(services_list, size, sizeof(services_list[0]), compare_service);
     scmdatabase_lock_startup(db, INFINITE);
+    prestart_service_processes(db, services_list, size);
 
     for (i = 0; i < size; i++)
     {
@@ -466,6 +483,7 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
         release_service(service);
     }
 
+    wait_prestarted_processes();
     scmdatabase_unlock_startup(db);
 
     if (!delayed_cnt || !schedule_delayed_autostart(services_list, delayed_cnt))
@@ -909,17 +927,212 @@ error:
     return ERROR_NOT_ENOUGH_SERVER_MEMORY;
 }
 
+static void init_service_environment(void)
+{
+    static const WCHAR *preserve[] =
+    {
+        L"WINEBOOTSTRAPMODE",
+        L"PROTON_DISABLE_HIDRAW",
+        L"PROTON_ENABLE_HIDRAW",
+        L"PROTON_SONY_AUTO_XINPUT",
+        L"PROTON_SONY_HIDRAW_XINPUT",
+        L"PROTON_DUALSENSE_HAPTICS_PREFER_NON_EVENT",
+        L"PROTON_DEATH_STRANDING_CONTROLLER_EFFECTS",
+        L"PROTON_DUALSENSE_BT_AS_USB",
+        L"PROTON_DUALSENSE_BT_HAPTICS",
+        L"FEX_APP_DATA_LOCATION",
+        L"FEX_APP_CONFIG_LOCATION",
+        L"FEX_APP_CONFIG",
+    };
+    WCHAR buffer[1024];
+    HANDLE token;
+
+    if (environment || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token)) return;
+
+    CreateEnvironmentBlock(&environment, token, FALSE);
+    for (size_t i = 0; i < ARRAY_SIZE(preserve); i++)
+    {
+        if (GetEnvironmentVariableW( preserve[i], buffer, ARRAY_SIZE(buffer) ))
+        {
+            UNICODE_STRING value, name;
+            RtlInitUnicodeString( &name, preserve[i] );
+            RtlInitUnicodeString( &value, buffer );
+            RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
+        }
+    }
+    CloseHandle(token);
+}
+
+static DWORD launch_process(struct process_entry *process, WCHAR *path, WCHAR *desktop, void *env)
+{
+    STARTUPINFOW si = { .cb = sizeof(si), .lpDesktop = desktop };
+    PROCESS_INFORMATION pi;
+
+    if (!CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, env, NULL, &si, &pi))
+        return GetLastError();
+    if (!AssignProcessToJobObject(job_object, pi.hProcess))
+        WINE_ERR("Could not add object to job.\n");
+
+    process->process_id = pi.dwProcessId;
+    process->process = pi.hProcess;
+    CloseHandle( pi.hThread );
+    return ERROR_SUCCESS;
+}
+
+static WCHAR service_desktop[] = L"__wineservice_winstation\\Default";
+
+static void CALLBACK prestart_callback(TP_CALLBACK_INSTANCE *instance, void *context)
+{
+    struct prestarted_process *prestarted = context;
+    WCHAR *path = wcsdup(prestarted->path);  /* CreateProcessW may write to it */
+    DWORD err = path ? launch_process(prestarted->process, path, service_desktop, prestarted->env) : ERROR_OUTOFMEMORY;
+
+    if (err) WINE_WARN("failed to start %s early, error %lu\n", wine_dbgstr_w(prestarted->path), err);
+    free(path);
+    SetEvent(prestarted->launched);
+}
+
+static void free_prestarted_process(struct prestarted_process *prestarted)
+{
+    if (prestarted->launched) CloseHandle(prestarted->launched);
+    free(prestarted->env);
+    free(prestarted);
+}
+
+static void prestart_process(struct scmdatabase *db, const WCHAR *path)
+{
+    static const WCHAR pipe_var[] = L"WINE_SERVICE_PIPE=";
+    struct prestarted_process *prestarted;
+    const WCHAR *pipe_name, *end;
+    size_t env_len, len = lstrlenW(path);
+
+    if (!(prestarted = calloc(1, offsetof(struct prestarted_process, path[len + 1])))) return;
+    memcpy(prestarted->path, path, len * sizeof(WCHAR));
+
+    pipe_name = service_get_pipe_name();
+    for (end = environment; *end; end += lstrlenW(end) + 1) /* nothing */;
+    env_len = end - (const WCHAR *)environment;
+    if ((prestarted->env = malloc((env_len + ARRAY_SIZE(pipe_var) + lstrlenW(pipe_name) + 1) * sizeof(WCHAR))))
+    {
+        memcpy(prestarted->env, environment, env_len * sizeof(WCHAR));
+        lstrcpyW(prestarted->env + env_len, pipe_var);
+        lstrcatW(prestarted->env + env_len, pipe_name);
+        prestarted->env[env_len + lstrlenW(prestarted->env + env_len) + 1] = 0;
+    }
+    prestarted->launched = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    if (!prestarted->env || !prestarted->launched || process_create(pipe_name, &prestarted->process))
+    {
+        free_prestarted_process(prestarted);
+        return;
+    }
+    ReleaseMutex(prestarted->process->control_mutex);
+
+    scmdatabase_lock(db);
+    scmdatabase_add_process(db, prestarted->process);
+    list_add_tail(&prestarted_processes, &prestarted->entry);
+    scmdatabase_unlock(db);
+
+    if (!TrySubmitThreadpoolCallback(prestart_callback, prestarted, NULL))
+        SetEvent(prestarted->launched);
+}
+
+static BOOL is_driver_service(const struct service_entry *service)
+{
+    return service->config.dwServiceType == SERVICE_KERNEL_DRIVER ||
+           service->config.dwServiceType == SERVICE_FILE_SYSTEM_DRIVER;
+}
+
+/* only Wine's own programs: others may do work of their own before they connect to the service manager */
+static BOOL can_prestart(const struct service_entry *service, const WCHAR *path)
+{
+    static const WCHAR * const names[] = { L"lsass.exe", L"plugplay.exe", L"rpcss.exe", L"svchost.exe" };
+    WCHAR system_dir[MAX_PATH];
+    size_t len, i;
+
+    if (service->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS) return FALSE;
+    len = GetSystemDirectoryW(system_dir, MAX_PATH);
+    if (wcsnicmp(path, system_dir, len) || path[len] != '\\') return FALSE;
+    path += len + 1;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        len = lstrlenW(names[i]);
+        if (!wcsnicmp(path, names[i], len) && (!path[len] || path[len] == ' ')) return TRUE;
+    }
+    return FALSE;
+}
+
+static void prestart_service_processes(struct scmdatabase *db, struct service_entry **services, unsigned int count)
+{
+    /* started on demand, but wineboot and the desktop process ask for them at every start */
+    static const WCHAR * const on_demand[] = { L"SamSs", L"RpcSs" };
+    struct service_entry *service;
+    unsigned int i, j;
+    BOOL is_wow64;
+    WCHAR *path;
+
+    init_service_environment();
+    if (!environment) return;
+
+    for (i = 0; i < count + ARRAY_SIZE(on_demand); i++)
+    {
+        service = i < count ? services[i] : scmdatabase_find_service(db, on_demand[i - count]);
+        if (!service || service->delayed_autostart || !service->config.lpBinaryPathName) continue;
+        if (get_service_binary_path(service, &path)) continue;
+
+        if (is_driver_service(service))
+        {
+            /* the drivers of a load order group share a process */
+            for (j = 0; j < i; j++)
+                if (is_driver_service(services[j]) && service->config.lpLoadOrderGroup &&
+                    services[j]->config.lpLoadOrderGroup &&
+                    !lstrcmpW(services[j]->config.lpLoadOrderGroup, service->config.lpLoadOrderGroup)) break;
+            if (j == i && service->config.lpLoadOrderGroup &&
+                !get_winedevice_binary_path(service, &path, &is_wow64) && !is_wow64)
+                prestart_process(db, path);
+        }
+        else if (can_prestart(service, path)) prestart_process(db, path);
+        free(path);
+    }
+}
+
+/* the database must be locked */
+static struct process_entry *take_prestarted_process(const WCHAR *path)
+{
+    struct prestarted_process *prestarted;
+    struct process_entry *process;
+
+    LIST_FOR_EACH_ENTRY(prestarted, &prestarted_processes, struct prestarted_process, entry)
+    {
+        if (lstrcmpiW(prestarted->path, path)) continue;
+        list_remove(&prestarted->entry);
+        WaitForSingleObject(prestarted->launched, INFINITE);
+        process = prestarted->process;
+        free_prestarted_process(prestarted);
+        if (process->process && WaitForSingleObject(process->process, 0) == WAIT_TIMEOUT &&
+            WaitForSingleObject(process->control_mutex, 0) == WAIT_OBJECT_0)
+            return process;
+        release_process(process);
+        return NULL;
+    }
+    return NULL;
+}
+
+static void wait_prestarted_processes(void)
+{
+    struct prestarted_process *prestarted;
+
+    LIST_FOR_EACH_ENTRY(prestarted, &prestarted_processes, struct prestarted_process, entry)
+        WaitForSingleObject(prestarted->launched, INFINITE);
+}
+
 static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
                                    BOOL *shared_process)
 {
     struct process_entry *process;
-    PROCESS_INFORMATION pi;
-    STARTUPINFOW si;
-    BOOL is_wow64 = FALSE;
-    HANDLE token;
-    WCHAR *path;
+    WCHAR *path, *desktop = NULL;
+    BOOL is_wow64 = FALSE, prestarted;
     DWORD err;
-    BOOL r;
 
     service_lock(service_entry);
 
@@ -1012,7 +1225,15 @@ found:
         return ERROR_SUCCESS;
     }
 
-    if ((err = process_create(service_get_pipe_name(), &process)))
+    if (service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS) desktop = NULL;
+    else if (service_entry->config.lpDisplayName && wcscmp(service_entry->config.lpDisplayName, L"Arc Service"))
+        desktop = service_desktop;
+    else
+        FIXME("HACK: Creating service %s on default desktop.\n", debugstr_w(service_entry->config.lpDisplayName));
+
+    process = desktop ? take_prestarted_process(path) : NULL;
+    prestarted = process != NULL;
+    if (!prestarted && (err = process_create(service_get_pipe_name(), &process)))
     {
         WINE_ERR("failed to create process object for %s, error = %lu\n",
                  wine_dbgstr_w(service_entry->name), err);
@@ -1021,70 +1242,26 @@ found:
         return err;
     }
 
-    ZeroMemory(&si, sizeof(STARTUPINFOW));
-    si.cb = sizeof(STARTUPINFOW);
-    if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS)
-        && service_entry->config.lpDisplayName && wcscmp(service_entry->config.lpDisplayName, L"Arc Service"))
-    {
-        si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
-    }
-    else if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS))
-    {
-        FIXME("HACK: Creating service %s on default desktop.\n", debugstr_w(service_entry->config.lpDisplayName));
-    }
-
-    if (!environment && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
-    {
-        static const WCHAR *preserve[] =
-        {
-            L"WINEBOOTSTRAPMODE",
-            L"PROTON_DISABLE_HIDRAW",
-            L"PROTON_ENABLE_HIDRAW",
-            L"FEX_APP_DATA_LOCATION",
-            L"FEX_APP_CONFIG_LOCATION",
-            L"FEX_APP_CONFIG",
-        };
-        WCHAR buffer[1024];
-
-        CreateEnvironmentBlock(&environment, token, FALSE);
-        for (size_t i = 0; i < ARRAY_SIZE(preserve); i++)
-        {
-            if (GetEnvironmentVariableW( preserve[i], buffer, ARRAY_SIZE(buffer) ))
-            {
-                UNICODE_STRING value, name;
-                RtlInitUnicodeString( &name, preserve[i] );
-                RtlInitUnicodeString( &value, buffer );
-                RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
-            }
-        }
-        CloseHandle(token);
-    }
+    init_service_environment();
 
     service_entry->status.dwCurrentState = SERVICE_START_PENDING;
     service_entry->status.dwControlsAccepted = 0;
     ResetEvent(service_entry->status_changed_event);
 
-    scmdatabase_add_process(service_entry->db, process);
+    if (!prestarted) scmdatabase_add_process(service_entry->db, process);
     service_entry->process = grab_process(process);
     service_entry->shared_process = *shared_process = FALSE;
     process->use_count++;
     service_unlock(service_entry);
 
-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
+    err = prestarted ? ERROR_SUCCESS : launch_process(process, path, desktop, environment);
     free(path);
-    if (!r)
+    if (err)
     {
-        err = GetLastError();
         process_terminate(process);
         release_process(process);
         return err;
     }
-    if (!AssignProcessToJobObject(job_object, pi.hProcess))
-        WINE_ERR("Could not add object to job.\n");
-
-    process->process_id = pi.dwProcessId;
-    process->process = pi.hProcess;
-    CloseHandle( pi.hThread );
 
     *new_process = process;
     return ERROR_SUCCESS;

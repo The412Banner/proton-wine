@@ -1576,6 +1576,14 @@ static WCHAR *service_get_pipe_name(void)
     LONG ret;
     DWORD type;
 
+    /* services.exe names the pipe of a process that it starts ahead of its service */
+    if ((len = GetEnvironmentVariableW( L"WINE_SERVICE_PIPE", NULL, 0 )))
+    {
+        if ((name = malloc( len * sizeof(WCHAR) ))) GetEnvironmentVariableW( L"WINE_SERVICE_PIPE", name, len );
+        SetEnvironmentVariableW( L"WINE_SERVICE_PIPE", NULL );
+        return name;
+    }
+
     ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
                          L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent",
                          0, KEY_QUERY_VALUE, &service_current_key );
