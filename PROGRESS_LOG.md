@@ -3,6 +3,10 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2027-01-01 — Update 1 without the short sleeps in yield loops (same branch, not merged, not released)
+- Out: android/patches/update_idle_yield_sleep.patch (939daa48 + b8fe2133 of DroidDeck-Proton) and its two source checks. Nothing else differs from 3ba7c0f1.
+- Why: it saved nothing where we measured (Horizon's menu at 60 fps: 105 % of a core with and without), and it is suspected of making DirectX 7 25 % slower on the Odin 3 Portal (8390 -> 6279 a second; on the Red Magic no difference, its kernel lets such loops sleep by itself). Not proven yet.
+
 ## 2026-12-31 — Update 1 for DirectGames (staging/proton_11.19.1-DroidDeck/update-1, not merged, not released)
 - Why: user: "the best of DroidDeck-Proton, the latest Proton GE and CachyOS, small, all our fixes kept; an update, not a replacement". Base stays da03271e (v21).
 - Compared with the FINISHED source (tree + android/patches + ge-patches), patch by patch: DroidDeck-Proton 11-19.12 (c4e5ad9a), GE-Proton11-20 against 11-19, Valve 1d4d61c6, CachyOS 1737d8b1.

@@ -458,7 +458,6 @@ do
       "update_reserved_file_views.patch"
       # not here: sharing memory of ARM64 programs (update_share_builtin_*.patch)
       "update_own_thread_queries.patch"
-      "update_idle_yield_sleep.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and
@@ -625,7 +624,6 @@ do
       'dlls/ntdll/sync.c|__asm__ __volatile__( "isb" : : : "memory" );|ARM isb yield in the futex spin lock (CachyOS 3e1657b6ff1)'
       # update 1 (2026-12-31)
       "dlls/ntdll/unix/file.c|folding_volume|the storage volume that folds case is remembered"
-      "dlls/ntdll/unix/sync.c|WINE_IDLE_YIELD_SLEEP_US|yield loops without work become short sleeps"
       "dlls/ntdll/unix/thread.c|get_own_thread_info|own thread queries without a server request"
       "server/thread.c|__NR_memfd_create|the server's half of it, on Android"
       "programs/services/services.c|prestart_service_processes|services' processes start early"
