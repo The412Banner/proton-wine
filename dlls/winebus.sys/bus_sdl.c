@@ -1226,9 +1226,24 @@ failed:
     return STATUS_UNSUCCESSFUL;
 }
 
+/* Without a video driver SDL waits by checking for events every millisecond. */
+#define NO_DEVICE_CHECK_US 50000
+
+static BOOL has_devices(void)
+{
+    BOOL ret;
+
+    pthread_mutex_lock(&sdl_cs);
+    ret = !list_empty(&device_list);
+    pthread_mutex_unlock(&sdl_cs);
+
+    return ret;
+}
+
 NTSTATUS sdl_bus_wait(void *args)
 {
     struct bus_event *result = args;
+    BOOL idle;
     SDL_Event event;
 
     /* cleanup previously returned event */
@@ -1237,7 +1252,9 @@ NTSTATUS sdl_bus_wait(void *args)
     do
     {
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+        idle = !has_devices();
+        if (pSDL_WaitEventTimeout(&event, idle ? 0 : 10) != 0) process_device_event(&event);
+        else if (idle) usleep(NO_DEVICE_CHECK_US);
         else check_all_devices_effects_state();
     } while (event.type != quit_event);
 
