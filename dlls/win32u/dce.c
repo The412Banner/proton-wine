@@ -226,9 +226,18 @@ static const struct window_surface_funcs scaled_surface_funcs =
 
 static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, UINT dpi_to )
 {
-    if (surface->target_surface) window_surface_release( surface->target_surface );
-    window_surface_add_ref( (surface->target_surface = target) );
+    struct window_surface *previous;
+
+    window_surface_add_ref( target );
+
+    /* another thread may be flushing the surface to its previous target */
+    window_surface_lock( &surface->header );
+    previous = surface->target_surface;
+    surface->target_surface = target;
     surface->dpi_to = dpi_to;
+    window_surface_unlock( &surface->header );
+
+    if (previous) window_surface_release( previous );
 }
 
 static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi_from, UINT dpi_to,
