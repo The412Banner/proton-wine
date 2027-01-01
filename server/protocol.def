@@ -1182,6 +1182,7 @@ struct cpu_topology_override
     timeout_t    server_start; /* server start time */
     unsigned int session_id;   /* process session id */
     obj_handle_t inproc_device;/* inproc device fd in flight with this handle */
+    int          thread_shm;   /* fd with the thread_shm_t slots is in flight */
     data_size_t  info_size;    /* total size of startup info */
     VARARG(machines,ushorts);  /* array of supported machines */
 @END
@@ -1310,6 +1311,21 @@ struct cpu_topology_override
 #define GET_THREAD_INFO_FLAG_TERMINATED    0x02
 #define GET_THREAD_INFO_FLAG_LAST          0x04
 #define GET_THREAD_INFO_FLAG_DISABLE_BOOST 0x08
+
+/* What the server shares with a thread about itself. The slot of a thread is its id / 4. */
+typedef volatile struct
+{
+    unsigned int seq;           /* odd while the server writes the slot */
+    thread_id_t  tid;           /* 0 once the thread is terminated */
+    process_id_t pid;
+    int          priority;      /* these are as in the get_thread_info reply */
+    int          base_priority;
+    int          __pad;
+    affinity_t   affinity;
+    client_ptr_t teb;
+} thread_shm_t;
+#define THREAD_SHM_SLOTS     0x10000
+#define THREAD_SHM_TOKEN     0x7eadeef2
 
 
 /* Retrieve information about thread times */
