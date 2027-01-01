@@ -738,7 +738,7 @@ static HMODULE load_64bit_module( const WCHAR *name )
     RtlInitUnicodeString( &str, path );
     if ((status = LdrLoadDll( dir, 0, &str, &module )))
     {
-        ERR( "failed to load dll %lx\n", status );
+        ERR( "failed to load %ls: %lx\n", path, status );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
     return module;
