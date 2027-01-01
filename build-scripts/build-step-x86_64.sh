@@ -456,8 +456,7 @@ do
       # (the rest of the update is commits). Who made it and where it is from stands in each file.
       "update_case_folding_storage.patch"
       "update_reserved_file_views.patch"
-      "update_share_builtin_data.patch"
-      "update_share_builtin_code.patch"
+      # not here: sharing memory of ARM64 programs (update_share_builtin_*.patch)
       "update_own_thread_queries.patch"
       "update_idle_yield_sleep.patch"
     )
@@ -624,6 +623,14 @@ do
       "dlls/ntdll/sync.c|static struct futex_queue futex_queues[1024];|1024 futex queues (CachyOS f7683f61afd)"
       "dlls/ntdll/sync.c|if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))|adaptive futex spin lock with acquire/release barriers (CachyOS 905ceeb129e, 99ae2945067)"
       'dlls/ntdll/sync.c|__asm__ __volatile__( "isb" : : : "memory" );|ARM isb yield in the futex spin lock (CachyOS 3e1657b6ff1)'
+      # update 1 (2026-12-31)
+      "dlls/ntdll/unix/file.c|folding_volume|the storage volume that folds case is remembered"
+      "dlls/ntdll/unix/sync.c|WINE_IDLE_YIELD_SLEEP_US|yield loops without work become short sleeps"
+      "dlls/ntdll/unix/thread.c|get_own_thread_info|own thread queries without a server request"
+      "server/thread.c|__NR_memfd_create|the server's half of it, on Android"
+      "programs/services/services.c|prestart_service_processes|services' processes start early"
+      "server/window.c|the first child may have been unlinked since the caller asked for it|window lists of a window that is being destroyed"
+      "dlls/ntdll/unix/server.c|MSG_PEEK|connect again when the old server is just ending"
     )
     for row in "${MARKERS[@]}"; do
       m_file="${row%%|*}"; rest="${row#*|}"; m_token="${rest%%|*}"; m_what="${rest#*|}"
