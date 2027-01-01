@@ -849,6 +849,9 @@ BOOL WINAPI CredEnumerateA(LPCSTR Filter, DWORD Flags, DWORD *Count,
 
     TRACE("(%s, 0x%lx, %p, %p)\n", debugstr_a(Filter), Flags, Count, Credentials);
 
+    *Count = 0;
+    *Credentials = NULL;
+
     if (Filter)
     {
         len = MultiByteToWideChar(CP_ACP, 0, Filter, -1, NULL, 0);
@@ -1013,6 +1016,9 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
     BYTE key_data[KEY_SIZE];
 
     TRACE("(%s, 0x%lx, %p, %p)\n", debugstr_w(Filter), Flags, Count, Credentials);
+
+    *Count = 0;
+    *Credentials = NULL;  /* DirectGames */
 
     if (Flags)
     {
