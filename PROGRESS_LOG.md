@@ -3,6 +3,15 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2026-12-31 — Update 1 for DirectGames (staging/proton_11.19.1-DroidDeck/update-1, not merged, not released)
+- Why: user: "the best of DroidDeck-Proton, the latest Proton GE and CachyOS, small, all our fixes kept; an update, not a replacement". Base stays da03271e (v21).
+- Compared with the FINISHED source (tree + android/patches + ge-patches), patch by patch: DroidDeck-Proton 11-19.12 (c4e5ad9a), GE-Proton11-20 against 11-19, Valve 1d4d61c6, CachyOS 1737d8b1.
+- In, as commits with their authors: reparse lookup in one pass, registry flushed before renaming, x64 system for x64 programs, connect again when the old server ends, own version info of native files, OpenGL context of an ended thread, services start early, own-process writes told to the translator, window lists of dying windows, icon and scaled surface locks, wined3d backup window, named pipe questions, small DirectInput/ddraw/mci/kernel32 ones; Valve: thread pool idle time, high FP registers of ARM64 contexts, font matrix sign, d3dxof text, msi; CachyOS: dsound denormals, winmm, dmsynth, dmime, HID report length.
+- In, as android/patches/update_*.patch (they touch files patched there): case folding storage remembered, reserved file views past the end, own thread queries without the server (memfd by system call: Android's libc has it from 11 on, the build targets 9), yield loops sleep 50 us after 4 ms (WINE_IDLE_YIELD_SLEEP_US=0 = off; first step before our Sleep(0) throttle), data and code pages of our DLLs shared between ARM64 processes (arm64ec build only; WINE_DISABLE_SHARED_CODE=1).
+- From DirectGames' fixes.py: raw input device list, concurrent vectors, CredEnumerate (only its anti-cheat Wine had them).
+- Not in, and why: see the table in the owner's notes (directgames-wine-update-table): private timers and reused events (other sync code), write protection of code pages with a flag of its own, image cache file, kernel ntsync ones, X11/Wayland/NVIDIA/VR.
+- CI 53071848011 (9ac7031f) green for both kinds, log read. Build 2 with the three DirectGames fixes: 53075723372.
+
 ## 2026-12-22 — Layer v21 (versionCode 21) on `proton_11.19.1-DroidDeck`, commit bccc1dc1
 - Why: user: finish v21 (Start menu fix + unused Wayland drivers out + the typing signal already on this branch).
 - Start menu: the Windows 10 style menu lists the top-level folders again (AIO Graphics Test, System Tools).
