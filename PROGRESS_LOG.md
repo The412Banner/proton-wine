@@ -3,6 +3,10 @@
 Newest entry at the top. The main log lives on `proton_11.0-2`; this file covers the GE-Proton 11.0-14 layer and, on
 `proton_11.14.1-DroidDeck`, the DroidDeck-Proton 11.0-14.1 layer built on it.
 
+## 2027-01-01 — Files closed twice (same branch, not merged, not released)
+- crypt32/unixlib.c: each certificate file was closed twice, 145 times in a row on Android; another thread's fresh file, socket or event could be hit. Most likely the cause of six Tomb Raider crashes of a DirectGames tester (Mali G57) and of Forza Horizon 4's (DirectGames #47): "fdsan: attempted to close file descriptor N ... actually owned by FILE*". As in newer Wine. Commit, not a patch file.
+- update_esync_list_in_section.patch: with esync an object's fd is put in the list inside the section NtClose() uses, the type last. Before, a handle closed at the same moment could leave the next object with the old fd, or close a number of somebody else. Found by reading, never seen.
+
 ## 2027-01-01 — Update 1 without the short sleeps in yield loops (same branch, not merged, not released)
 - Out: android/patches/update_idle_yield_sleep.patch (939daa48 + b8fe2133 of DroidDeck-Proton) and its two source checks. Nothing else differs from 3ba7c0f1.
 - Why: it saved nothing where we measured (Horizon's menu at 60 fps: 105 % of a core with and without), and it is suspected of making DirectX 7 25 % slower on the Odin 3 Portal (8390 -> 6279 a second; on the Red Magic no difference, its kernel lets such loops sleep by itself). Not proven yet.

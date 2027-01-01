@@ -458,6 +458,7 @@ do
       "update_reserved_file_views.patch"
       # not here: sharing memory of ARM64 programs (update_share_builtin_*.patch)
       "update_own_thread_queries.patch"
+      "update_esync_list_in_section.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and

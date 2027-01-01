@@ -511,6 +511,7 @@ do
       "update_share_builtin_data.patch"
       "update_share_builtin_code.patch"
       "update_own_thread_queries.patch"
+      "update_esync_list_in_section.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and

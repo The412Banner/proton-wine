@@ -1,0 +1,59 @@
+ntdll: esync: Keep a handle's event file in the list while handles cannot be closed.
+
+See the comments. By The412Banner, for DirectGames and Bannerlator.
+
+diff --git a/dlls/ntdll/unix/esync.c b/dlls/ntdll/unix/esync.c
+index 50034c6..04870d2 100644
+--- a/dlls/ntdll/unix/esync.c
++++ b/dlls/ntdll/unix/esync.c
+@@ -167,6 +167,7 @@ static inline UINT_PTR handle_to_index( HANDLE handle, UINT_PTR *entry )
+     return idx % ESYNC_LIST_BLOCK_SIZE;
+ }
+ 
++/* caller must hold fd_cache_mutex */
+ static struct esync *add_to_list( HANDLE handle, enum esync_type type, int fd, void *shm )
+ {
+     UINT_PTR entry, idx = handle_to_index( handle, &entry );
+@@ -190,10 +191,12 @@ static struct esync *add_to_list( HANDLE handle, enum esync_type type, int fd, v
+         }
+     }
+ 
+-    if (!InterlockedCompareExchange( (LONG *)&esync_list[entry][idx].type, type, 0 ))
++    if (!esync_list[entry][idx].type)
+     {
++        /* The type last: with it others take the entry as complete, and they do not hold the lock. */
+         esync_list[entry][idx].fd = fd;
+         esync_list[entry][idx].shm = shm;
++        InterlockedExchange( (LONG *)&esync_list[entry][idx].type, type );
+     }
+     return &esync_list[entry][idx];
+ }
+@@ -252,15 +255,13 @@ static NTSTATUS get_object( HANDLE handle, struct esync **obj )
+             }
+         }
+         SERVER_END_REQ;
++        /* Still in the section NtClose() closes handles in. Outside of it the handle could be closed first,
++         * and the next object with the same handle would get this one's fd; or esync_close() could see the
++         * type but not the fd yet, and close a number that belongs to somebody else by now. */
++        if (!ret) *obj = add_to_list( handle, type, fd, shm_idx ? get_shm( shm_idx ) : 0 );
+     }
+     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+ 
+-    if (*obj)
+-    {
+-        /* We managed to grab it while in the CS; return it. */
+-        return STATUS_SUCCESS;
+-    }
+-
+     if (ret)
+     {
+         WARN("Failed to retrieve fd for handle %p, status %#x.\n", handle, (unsigned int)ret);
+@@ -269,8 +270,6 @@ static NTSTATUS get_object( HANDLE handle, struct esync **obj )
+     }
+ 
+     TRACE("Got fd %d for handle %p.\n", fd, handle);
+-
+-    *obj = add_to_list( handle, type, fd, shm_idx ? get_shm( shm_idx ) : 0 );
+     return ret;
+ }
+ 
