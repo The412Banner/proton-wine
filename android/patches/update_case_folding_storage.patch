@@ -1,0 +1,42 @@
+Subject: ntdll: Remember the storage volume that folds case (Kurt Himebauch)
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-remember-case-folding-storage.patch
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 53cb579e11..e456ddf028 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1269,6 +1269,9 @@ done:
+ #endif
+ 
+ #ifdef __linux__
++/* the last volume dir_folds_case() found to fold case */
++static dev_t folding_volume;
++
+ static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
+ {
+     struct statfs stfs;
+@@ -1294,6 +1297,9 @@ static BOOLEAN dir_folds_case( int root_fd, const char *dir, int fd )
+     }
+     if (changed && !fstat( fd, &st ) && !fstatat( root_fd, flipped, &folded, 0 ))
+         ret = st.st_dev == folded.st_dev && st.st_ino == folded.st_ino;
++    /* a link named in the other case says nothing about the rest of the volume */
++    if (ret && !fstatat( root_fd, flipped, &folded, AT_SYMLINK_NOFOLLOW ) && !S_ISLNK( folded.st_mode ))
++        __atomic_store_n( &folding_volume, st.st_dev, __ATOMIC_RELAXED );
+     free( flipped );
+     return ret;
+ }
+@@ -1360,8 +1366,14 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
+     BOOLEAN sens = TRUE;
+     struct statfs stfs;
+     struct stat st;
++    dev_t volume;
+     int fd, flags;
+ 
++    /* "." has no letters to look up in the other case, and stays case sensitive */
++    if ((volume = __atomic_load_n( &folding_volume, __ATOMIC_RELAXED )) &&
++        !fstatat( root_fd, dir, &st, 0 ) && S_ISDIR( st.st_mode ) && st.st_dev == volume)
++        return !strcmp( dir, "." );
++
+     if ((fd = openat( root_fd, dir, O_RDONLY | O_NONBLOCK )) == -1)
+         return TRUE;
+ 

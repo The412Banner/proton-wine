@@ -1,0 +1,217 @@
+Subject: ntdll: Allow reserved file views past the end of the file (maxjivi05); LMDB databases
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-allow-reserved-file-views-past-end-of-file.patch
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 6e9e97dd17..1b66216e1a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -35,6 +35,7 @@
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/file.h>
+ #include <sys/mman.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+@@ -1904,8 +1905,39 @@ static void unregister_view( struct file_view *view )
+  *
+  * Deletes a view. virtual_mutex must be held by caller.
+  */
++struct file_view_tail
++{
++    struct list       entry;
++    struct file_view *view;
++    int               fd;
++    off_t             offset;
++    size_t            mapped;
++};
++
++static struct list file_view_tails = LIST_INIT( file_view_tails );
++
++static struct file_view_tail *find_file_view_tail( const struct file_view *view )
++{
++    struct file_view_tail *tail;
++
++    LIST_FOR_EACH_ENTRY( tail, &file_view_tails, struct file_view_tail, entry )
++        if (tail->view == view) return tail;
++    return NULL;
++}
++
++static void free_file_view_tail( const struct file_view *view )
++{
++    struct file_view_tail *tail = find_file_view_tail( view );
++
++    if (!tail) return;
++    list_remove( &tail->entry );
++    close( tail->fd );
++    free( tail );
++}
++
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    if (view->protect & SEC_FILE) free_file_view_tail( view );
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     set_page_vprot( view->base, view->size, 0 );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+@@ -4019,9 +4051,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     int unix_handle = -1, needs_close;
+     unsigned int vprot, sec_flags;
+     struct file_view *view;
++    struct file_view_tail *tail = NULL;
+     HANDLE shared_file;
+     LARGE_INTEGER offset;
+     sigset_t sigset;
++    size_t file_size = 0, map_size, tail_start = 0;
+ 
+     switch(protect)
+     {
+@@ -4078,7 +4112,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     if (*size_ptr)
+     {
+         size = *size_ptr;
+-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
++        if (size > full_size - offset.QuadPart)
++        {
++            if (!(alloc_type & MEM_RESERVE) || (alloc_type & MEM_REPLACE_PLACEHOLDER))
++                return STATUS_INVALID_VIEW_SIZE;
++            file_size = full_size - offset.QuadPart;
++        }
+     }
+     else
+     {
+@@ -4098,24 +4137,53 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+ 
++    map_size = size;
++    if (file_size && ROUND_SIZE( 0, file_size, page_mask ) < size)
++    {
++        int fd;
++
++        tail_start = ROUND_SIZE( 0, file_size, page_mask );
++        map_size = min( ROUND_SIZE( 0, file_size, host_page_mask ), size );
++        if ((fcntl( unix_handle, F_GETFL ) & O_ACCMODE) != O_RDWR)
++        {
++            if (needs_close) close( unix_handle );
++            return STATUS_INVALID_VIEW_SIZE;
++        }
++        if ((fd = dup( unix_handle )) == -1 || !(tail = malloc( sizeof(*tail) )))
++        {
++            if (fd != -1) close( fd );
++            if (needs_close) close( unix_handle );
++            return STATUS_NO_MEMORY;
++        }
++        tail->fd = fd;
++        tail->offset = offset.QuadPart;
++        tail->mapped = map_size;
++    }
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+     if (res) goto done;
+ 
+-    TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+-    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close, FALSE );
++    TRACE( "handle=%p size=%lx file size=%lx offset=%s\n", handle, size, (SIZE_T)map_size,
++           wine_dbgstr_longlong(offset.QuadPart) );
++    res = map_file_into_view( view, unix_handle, 0, map_size, offset.QuadPart, vprot, needs_close, FALSE );
+     if (res == STATUS_SUCCESS)
+     {
++        if (tail)
++        {
++            set_page_vprot_bits( (char *)view->base + tail_start, size - tail_start, 0, VPROT_COMMITTED );
++            mprotect_range( (char *)view->base + tail_start, size - tail_start, 0, 0 );
++        }
+         /* file mappings must always be accessible */
+-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++        mprotect_range( view->base, tail ? tail_start : size, VPROT_COMMITTED, 0 );
+ 
+         SERVER_START_REQ( map_view )
+         {
+             req->mapping = wine_server_obj_handle( handle );
+             req->access  = access;
+             req->base    = wine_server_client_ptr( view->base );
+-            req->size    = size;
++            req->size    = tail ? tail_start : size;
+             req->start   = offset.QuadPart;
+             res = wine_server_call( req );
+         }
+@@ -4125,6 +4193,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     if (NT_SUCCESS(res))
+     {
++        if (tail)
++        {
++            tail->view = view;
++            list_add_head( &file_view_tails, &tail->entry );
++            tail = NULL;
++        }
+         *addr_ptr = view->base;
+         *size_ptr = size;
+         VIRTUAL_DEBUG_DUMP_VIEW( view );
+@@ -4133,12 +4207,51 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (tail)
++    {
++        close( tail->fd );
++        free( tail );
++    }
+     if (needs_close) close( unix_handle );
+     TRACE("status %#x.\n", res);
+     return res;
+ }
+ 
+ 
++static NTSTATUS commit_file_view_tail( struct file_view *view, void *base, SIZE_T size, ULONG protect )
++{
++    struct file_view_tail *tail = find_file_view_tail( view );
++    size_t end = min( ROUND_SIZE( 0, (char *)base + size - (char *)view->base, page_mask ), view->size );
++    size_t start;
++    struct stat st;
++    unsigned int vprot;
++    BYTE access;
++    NTSTATUS status;
++
++    if (!tail) return STATUS_ALREADY_COMMITTED;
++    if ((status = get_vprot_flags( protect, &vprot, FALSE ))) return status;
++    access = vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC);
++    if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
++
++    flock( tail->fd, LOCK_EX );
++    if (fstat( tail->fd, &st ) == -1) status = STATUS_ACCESS_DENIED;
++    else if (st.st_size < tail->offset + (off_t)end && ftruncate( tail->fd, tail->offset + end ) == -1)
++        status = errno == ENOSPC ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
++    flock( tail->fd, LOCK_UN );
++    if (status) return status;
++    if (end <= tail->mapped) return STATUS_SUCCESS;
++    end = min( ROUND_SIZE( 0, end, host_page_mask ), view->size );
++    start = tail->mapped;
++
++    status = map_file_into_view( view, tail->fd, start, end - start, tail->offset + start,
++                                 view->protect, FALSE, FALSE );
++    if (status) return status;
++    mprotect_range( (char *)view->base + start, end - start, 0, 0 );
++    tail->mapped = end;
++    return STATUS_SUCCESS;
++}
++
++
+ /* allocate some space for the virtual heap, if possible from a reserved area */
+ static void *alloc_virtual_heap( SIZE_T size )
+ {
+@@ -6040,7 +6153,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else  /* commit the pages */
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+-        else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
++        else if (view->protect & SEC_FILE)
++        {
++            if (!(status = commit_file_view_tail( view, base, size, protect )))
++                status = set_protection( view, base, size, protect );
++        }
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
+         else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+         {

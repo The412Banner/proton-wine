@@ -503,6 +503,15 @@ do
       # Electron main processes (resources\\app.asar next to the exe, e.g. Vortex) run V8 too: give them the
       # same 41-bit address space report as Chromium children (EXCEPTION_BREAKPOINT at start otherwise)
       "dlls_ntdll_unix_virtual_c_v8_electron_main.patch"
+
+      # update 1 (2026-12-31): what DroidDeck-Proton 11-19.2..11-19.12 added and what touches files patched above
+      # (the rest of the update is commits). Who made it and where it is from stands in each file.
+      "update_case_folding_storage.patch"
+      "update_reserved_file_views.patch"
+      "update_share_builtin_data.patch"
+      "update_share_builtin_code.patch"
+      "update_own_thread_queries.patch"
+      "update_idle_yield_sleep.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and

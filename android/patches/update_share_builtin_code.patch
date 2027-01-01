@@ -1,0 +1,245 @@
+Subject: ntdll: Share code pages of Wine builtins between ARM64 processes (Kurt Himebauch), ported by hand; WINE_DISABLE_SHARED_CODE=1 turns it off
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-share-builtin-code.patch
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 217852d492..e92011e147 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -258,6 +258,8 @@ struct file_view
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    char         *shared_code;   /* code mapped from the image file, always PROT_READ | PROT_EXEC */
++    size_t        shared_code_size;
+ };
+ 
+ /* per-page protection flags */
+@@ -1995,6 +1997,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
++    view->shared_code_size = 0;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+     set_page_vprot( base, size, vprot );
+ 
+@@ -2071,6 +2074,65 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+ }
+ 
+ 
++static BOOL have_shared_code;
++
++/* A failed MREMAP_FIXED may already have unmapped the destination. Returns FALSE if it is still
++ * there, TRUE after mapping anonymous memory in its place. Nothing can run without either. */
++static BOOL fill_lost_mapping( void *base, size_t size )
++{
++    if (anon_mmap_tryfixed( base, size, PROT_READ | PROT_WRITE, 0 ) != MAP_FAILED) return TRUE;
++    if (errno == EEXIST) return FALSE;
++    ERR( "cannot map %p-%p again: %s\n", base, (char *)base + size - 1, strerror(errno) );
++    abort_process( 1 );
++}
++
++/* Move file pages to anonymous memory in one step, other threads may be running them. */
++static BOOL copy_shared_code( char *base, size_t size, int unix_prot )
++{
++#ifdef MREMAP_FIXED
++    char *copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    BOOL ret = FALSE;
++
++    if (copy == MAP_FAILED) return FALSE;
++    memcpy( copy, base, size );
++    if (!mprotect( copy, size, unix_prot ))
++    {
++        if (mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) != MAP_FAILED) return TRUE;
++        if (fill_lost_mapping( base, size ))
++        {
++            memcpy( base, copy, size );
++            if (mprotect( base, size, unix_prot ))
++            {
++                ERR( "cannot protect %p-%p: %s\n", base, base + size - 1, strerror(errno) );
++                abort_process( 1 );
++            }
++            ret = TRUE;
++        }
++    }
++    munmap( copy, size );
++    return ret;
++#else
++    return FALSE;
++#endif
++}
++
++/* SELinux refuses to make a written file page executable again, so code leaves the file
++ * before its protection changes for the first time. */
++static BOOL unshare_code( char *base, size_t size, int unix_prot )
++{
++    struct file_view *view;
++
++    if (!have_shared_code || unix_prot == (PROT_READ | PROT_EXEC)) return TRUE;
++    if (!(view = find_view( base, 0 )) || !view->shared_code_size) return TRUE;
++    if (base >= view->shared_code + view->shared_code_size || base + size <= view->shared_code) return TRUE;
++    if (!copy_shared_code( view->shared_code, view->shared_code_size, PROT_READ | PROT_EXEC )) return FALSE;
++    TRACE( "moved code %p-%p to anonymous memory\n", view->shared_code,
++           view->shared_code + view->shared_code_size - 1 );
++    view->shared_code_size = 0;
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *           mprotect_exec
+  *
+@@ -2078,6 +2140,7 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+  */
+ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+ {
++    if (!unshare_code( base, size, unix_prot )) return -1;
+     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+     {
+         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+@@ -2127,6 +2190,8 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
++    /* moving shared code can fail, do it before the new protection is recorded */
++    if (!unshare_code( base, size, get_unix_prot( vprot ))) return FALSE;
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+         /* each page may need different protections depending on write watch flag */
+@@ -2783,6 +2848,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+             ERR( "out of memory for %p-%p\n", base, base + size );
+             return STATUS_NO_MEMORY;
+         }
++        new_view->shared_code_size = 0;
+         new_view->base    = base + size;
+         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
+         new_view->protect = view->protect;
+@@ -3583,6 +3649,91 @@ static BOOL builtin_data_file( const struct stat *st )
+     return st->st_dev == dll_device;
+ }
+ 
++/* x86 programs may hook or check the code they load, only share it between native processes. */
++static BOOL can_share_builtin_code( const struct pe_image_info *image_info, USHORT machine )
++{
++    static int disabled = -1;
++
++    if (main_image_info.Machine != IMAGE_FILE_MACHINE_ARM64) return FALSE;
++    if (image_info->machine != IMAGE_FILE_MACHINE_ARM64) return FALSE;
++    if (machine && machine != IMAGE_FILE_MACHINE_ARM64) return FALSE;
++    if (disabled == -1)
++    {
++        const char *env = getenv( "WINE_DISABLE_SHARED_CODE" );
++        disabled = env && !strcmp( env, "1" );
++    }
++    return !disabled;
++}
++
++static BOOL map_builtin_code( struct file_view *view, int fd, const IMAGE_SECTION_HEADER *sec,
++                              SIZE_T file_start, SIZE_T file_size, SIZE_T align_mask )
++{
++#ifdef MREMAP_FIXED
++    const DWORD code = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
++    const DWORD other = IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED;
++    char *base = (char *)view->base + sec->VirtualAddress;
++    void *ptr;
++
++    if ((sec->Characteristics & (code | other)) != code) return FALSE;
++    if ((sec->VirtualAddress | file_start | file_size) & (align_mask | host_page_mask)) return FALSE;
++    if (file_start != sec->PointerToRawData || file_size != sec->SizeOfRawData) return FALSE;
++    if (view->shared_code_size && base != view->shared_code + view->shared_code_size) return FALSE;
++
++    /* Never writable, and mapped elsewhere first: a filesystem without exec leaves the view alone. */
++    ptr = mmap( NULL, file_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, file_start );
++    if (ptr == MAP_FAILED) return FALSE;
++    if (mremap( ptr, file_size, file_size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) == MAP_FAILED)
++    {
++        munmap( ptr, file_size );
++        fill_lost_mapping( base, file_size );
++        return FALSE;
++    }
++    if (!view->shared_code_size) view->shared_code = base;
++    view->shared_code_size += file_size;
++    have_shared_code = TRUE;
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
++/* Give the code pages that relocations write to their own memory before the first write. */
++static BOOL copy_relocated_code( struct file_view *view, const IMAGE_BASE_RELOCATION *rel,
++                                 const IMAGE_BASE_RELOCATION *end, SIZE_T total_size )
++{
++    char *code_end, *start = NULL, *stop = NULL;
++
++    if (!view->shared_code_size) return TRUE;
++    code_end = view->shared_code + view->shared_code_size;
++    while (rel < end - 1 && rel->SizeOfBlock >= sizeof(*rel) && rel->VirtualAddress < total_size)
++    {
++        const USHORT *reloc = (const USHORT *)(rel + 1);
++        unsigned int i, count = (rel->SizeOfBlock - sizeof(*rel)) / sizeof(USHORT);
++
++        for (i = 0; i < count; i++)
++        {
++            char *addr = (char *)view->base + rel->VirtualAddress + (reloc[i] & 0xfff);
++            char *first = ROUND_ADDR( addr, host_page_mask );
++            char *last = (char *)ROUND_ADDR( addr + sizeof(ULONG64) - 1, host_page_mask ) + host_page_size;
++
++            if (reloc[i] >> 12 == IMAGE_REL_BASED_ABSOLUTE) continue;
++            if (first < view->shared_code) first = view->shared_code;
++            if (last > code_end) last = code_end;
++            if (first >= last) continue;
++            if (start && first >= start && first <= stop)
++            {
++                if (last > stop) stop = last;
++                continue;
++            }
++            if (start && !copy_shared_code( start, stop - start, PROT_READ | PROT_WRITE )) return FALSE;
++            start = first;
++            stop = last;
++        }
++        rel = (const IMAGE_BASE_RELOCATION *)(reloc + count);
++    }
++    return !start || copy_shared_code( start, stop - start, PROT_READ | PROT_WRITE );
++}
++
+ static BOOL map_builtin_data( struct file_view *view, int fd, const IMAGE_SECTION_HEADER *sec,
+                               SIZE_T file_start, SIZE_T file_size, SIZE_T align_mask )
+ {
+@@ -3620,6 +3771,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     char *header_end;
+     char *ptr = view->base;
+     SIZE_T header_size, header_map_size, total_size = view->size;
++    BOOL builtin_code;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
+ 
+@@ -3629,6 +3781,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+ 
+     if (fstat( fd, &st )) return STATUS_INVALID_IMAGE_FORMAT;
+     if (builtin_data) builtin_data = builtin_data_file( &st );
++    builtin_code = builtin_data && can_share_builtin_code( image_info, machine );
+     header_size = min( image_info->header_size, st.st_size );
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+     if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, force_anon )))
+@@ -3752,6 +3905,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         if (builtin_data && end >= file_start && end <= st.st_size &&
+             map_builtin_data( view, fd, &sec[i], file_start, file_size, align_mask ))
+             continue;
++        if (builtin_code && end >= file_start && end <= st.st_size &&
++            map_builtin_code( view, fd, &sec[i], file_start, file_size, align_mask ))
++            continue;
+         if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+             end < file_start ||
+@@ -3816,6 +3972,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
+             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+ 
++            if (!copy_relocated_code( view, rel, end, total_size ))
++            {
++                status = STATUS_NO_MEMORY;
++                goto done;
++            }
+             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+                 rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
+         }

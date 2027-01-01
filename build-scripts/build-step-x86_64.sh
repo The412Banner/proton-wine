@@ -451,6 +451,15 @@ do
       # v19 x86_64 (2026-11-29): the x86_64 desktop exited when a startup preset (Bannerlator default:
       # Essential) disabled RpcSs (ours, found on the Pocket FIT Elite under box64)
       "programs_services_rpc_c_rpcss_on_demand.patch"
+
+      # update 1 (2026-12-31): what DroidDeck-Proton 11-19.2..11-19.12 added and what touches files patched above
+      # (the rest of the update is commits). Who made it and where it is from stands in each file.
+      "update_case_folding_storage.patch"
+      "update_reserved_file_views.patch"
+      "update_share_builtin_data.patch"
+      "update_share_builtin_code.patch"
+      "update_own_thread_queries.patch"
+      "update_idle_yield_sleep.patch"
     )
 
     # Fail-HARD apply loop. The old loop reported a drifted patch as "SKIPPED" and

@@ -1,0 +1,91 @@
+Subject: ntdll: Share read-only data pages of Wine builtins (Kurt Himebauch), ported by hand
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-share-builtin-data.patch
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1b66216e1a..217852d492 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3564,6 +3564,41 @@ static void map_image_init_ntdll_dispatchers( struct file_view *view, const UNIC
+ 
+ #endif
+ 
++#define SHARED_BUILTIN_MAX_SIZE (8 * 1024 * 1024)
++
++/* Called under virtual_mutex. The Windows DLLs may live on a separate SD card. */
++static BOOL builtin_data_file( const struct stat *st )
++{
++    static dev_t dll_device;
++    static BOOL have_device;
++    struct stat dir;
++
++    if (st->st_size >= SHARED_BUILTIN_MAX_SIZE) return FALSE;
++    if (!have_device)
++    {
++        if (build_dir || !dll_paths || !dll_paths[0] || stat( dll_paths[0], &dir )) return FALSE;
++        dll_device = dir.st_dev;
++        have_device = TRUE;
++    }
++    return st->st_dev == dll_device;
++}
++
++static BOOL map_builtin_data( struct file_view *view, int fd, const IMAGE_SECTION_HEADER *sec,
++                              SIZE_T file_start, SIZE_T file_size, SIZE_T align_mask )
++{
++    const DWORD data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
++    const DWORD other = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED;
++
++    if ((sec->Characteristics & (data | other)) != data) return FALSE;
++    if ((sec->VirtualAddress | file_start | file_size) & (align_mask | host_page_mask)) return FALSE;
++    if (file_start != sec->PointerToRawData || file_size != sec->SizeOfRawData) return FALSE;
++
++    /* Relocations get private pages. Clean data stays shared across Wine services. */
++    return map_file_into_view( view, fd, sec->VirtualAddress, file_size, file_start,
++                               VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE, FALSE ) == STATUS_SUCCESS;
++}
++
++
+ /***********************************************************************
+  *           map_image_into_view
+  *
+@@ -3572,7 +3607,7 @@ static void map_image_init_ntdll_dispatchers( struct file_view *view, const UNIC
+  */
+ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+                                      struct pe_image_info *image_info, USHORT machine,
+-                                     int shared_fd, BOOL removable, BOOL force_anon )
++                                     int shared_fd, BOOL removable, BOOL force_anon, BOOL builtin_data )
+ {
+     IMAGE_DOS_HEADER *dos;
+     IMAGE_NT_HEADERS *nt;
+@@ -3592,7 +3627,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+ 
+     /* map the header */
+ 
+-    fstat( fd, &st );
++    if (fstat( fd, &st )) return STATUS_INVALID_IMAGE_FORMAT;
++    if (builtin_data) builtin_data = builtin_data_file( &st );
+     header_size = min( image_info->header_size, st.st_size );
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+     if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable, force_anon )))
+@@ -3713,6 +3749,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+          *       fall back to read(), so we don't need to check anything here.
+          */
+         end = file_start + file_size;
++        if (builtin_data && end >= file_start && end <= st.st_size &&
++            map_builtin_data( view, fd, &sec[i], file_start, file_size, align_mask ))
++            continue;
+         if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+             end < file_start ||
+@@ -3987,9 +4026,10 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+ 
+     /* Force PE images to come up as anonymous memory so later mprotect() calls
+      * that flip text sections to PROT_EXEC succeed on strict-W^X kernels
+-     * (e.g. Android arm64) and noexec filesystems (e.g. an SD card). */
++     * (e.g. Android arm64) and noexec filesystems (e.g. an SD card).
++     * Read-only data of our own DLLs needs no such fallback. */
+     status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd,
+-                                  needs_close, TRUE );
++                                  needs_close, TRUE, is_builtin && image_info->wine_builtin && !offset && !needs_close );
+     if (status == STATUS_SUCCESS)
+     {
+         if (offset)

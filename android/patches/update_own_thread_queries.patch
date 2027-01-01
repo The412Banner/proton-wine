@@ -1,0 +1,283 @@
+Subject: ntdll, server: Answer thread queries about the caller without a server request (Kurt Himebauch), ported by hand; memfd through the system call, Android's C library has it only since Android 11
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-server-answer-own-thread-queries-without-a-request.patch
+---
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 696201265a..0d27cb518a 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1606,6 +1606,25 @@ static int get_unix_tid(void)
+ }
+ 
+ 
++static const thread_shm_t *thread_shm;
++
++static void init_thread_shm( int fd )
++{
++    void *ptr;
++
++    if (fd < 0) return;
++    ptr = mmap( NULL, THREAD_SHM_SLOTS * sizeof(*thread_shm), PROT_READ, MAP_SHARED, fd, 0 );
++    close( fd );
++    if (ptr != MAP_FAILED) thread_shm = ptr;
++}
++
++static const thread_shm_t *get_thread_shm( DWORD tid )
++{
++    if (!thread_shm || tid / 4 >= THREAD_SHM_SLOTS) return NULL;
++    return &thread_shm[tid / 4];
++}
++
++
+ /***********************************************************************
+  *           init_thread_pipe
+  *
+@@ -1812,6 +1831,13 @@ size_t server_init_process(void)
+                 if (ntsync_opt_in_requested()) ntsync_opt_in_active = 1;
+ #endif
+             }
++            if (reply->thread_shm)
++            {
++                int shm_fd = wine_server_receive_fd( &handle );
++                assert( handle == THREAD_SHM_TOKEN );
++                init_thread_shm( shm_fd );
++                data->thread_shm = get_thread_shm( tid );
++            }
+         }
+     }
+     SERVER_END_REQ;
+@@ -1935,6 +1961,7 @@ void server_init_thread( void *entry_point, BOOL *suspend )
+         *suspend = reply->suspend;
+     }
+     SERVER_END_REQ;
++    ntdll_get_thread_data()->thread_shm = get_thread_shm( GetCurrentThreadId() );
+ }
+ 
+ NTSTATUS WINAPI NtAllocateReserveObject( HANDLE *handle, const OBJECT_ATTRIBUTES *attr,
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index af94adac35..2f6e2741aa 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2273,6 +2273,31 @@ static BOOL is_process_wow64( const CLIENT_ID *id )
+     return ret;
+ }
+ 
++/* some games ask for the priority of the running thread thousands of times a second */
++static BOOL get_own_thread_info( THREAD_BASIC_INFORMATION *info )
++{
++    const thread_shm_t *shm = ntdll_get_thread_data()->thread_shm;
++    unsigned int i, seq;
++    thread_id_t tid;
++
++    if (!shm) return FALSE;
++    for (i = 0; i < 100; i++)
++    {
++        if ((seq = __atomic_load_n( &shm->seq, __ATOMIC_ACQUIRE )) & 1) continue;
++        tid                          = shm->tid;
++        info->ExitStatus             = STATUS_PENDING;
++        info->TebBaseAddress         = wine_server_get_ptr( shm->teb );
++        info->ClientId.UniqueProcess = ULongToHandle( shm->pid );
++        info->ClientId.UniqueThread  = ULongToHandle( tid );
++        info->AffinityMask           = shm->affinity;
++        info->Priority               = shm->priority;
++        info->BasePriority           = shm->base_priority;
++        __atomic_thread_fence( __ATOMIC_ACQUIRE );
++        if (__atomic_load_n( &shm->seq, __ATOMIC_RELAXED ) == seq) return tid != 0;
++    }
++    return FALSE;
++}
++
+ /******************************************************************************
+  *              NtQueryInformationThread  (NTDLL.@)
+  */
+@@ -2290,7 +2315,12 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+         THREAD_BASIC_INFORMATION info;
+         const ULONG_PTR affinity_mask = get_system_affinity_mask();
+ 
+-        SERVER_START_REQ( get_thread_info )
++        if (handle == GetCurrentThread() && get_own_thread_info( &info ))
++        {
++            info.AffinityMask &= affinity_mask;
++            status = STATUS_SUCCESS;
++        }
++        else SERVER_START_REQ( get_thread_info )
+         {
+             req->handle = wine_server_obj_handle( handle );
+             if (!(status = wine_server_call( req )))
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 22aa32470a..7caf422b64 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -122,6 +122,7 @@ struct ntdll_thread_data
+     ULONGLONG                 sleep0_last;   /* time of the last one, in Win32 ticks */
+     ULONGLONG                 sleep0_cpu;    /* thread CPU time at the last one, in ns */
+     ULONGLONG                 sleep0_work_last; /* time of the last work gap, in Win32 ticks */
++    const thread_shm_t       *thread_shm;    /* what the server shares about this thread */
+ };
+ 
+ C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
+diff --git a/server/process.c b/server/process.c
+index f80635745b..b362db17ac 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1062,10 +1062,14 @@ void add_process_thread( struct process *process, struct thread *thread )
+ /* remove a thread from a process running threads list */
+ void remove_process_thread( struct process *process, struct thread *thread )
+ {
++    struct thread *first;
++
+     assert( process->running_threads > 0 );
+     assert( !list_empty( &process->thread_list ));
+ 
+     list_remove( &thread->proc_entry );
++    /* the first thread has a higher priority */
++    if ((first = get_process_first_thread( process ))) update_thread_shm( first );
+ 
+     if (!--process->running_threads)
+     {
+@@ -1506,6 +1510,7 @@ DECL_HANDLER(init_process_done)
+ 
+     current->teb = req->teb;
+     process->peb = req->peb;
++    update_thread_shm( current );
+ 
+     process->start_time = current_time;
+ 
+diff --git a/server/thread.c b/server/thread.c
+index 63cb9c3fb7..2eae7239d8 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -28,6 +28,10 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/mman.h>
++#ifdef __linux__
++# include <sys/syscall.h>
++#endif
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <time.h>
+@@ -806,6 +810,54 @@ struct thread *get_thread_from_pid( int pid )
+     return NULL;
+ }
+ 
++static int thread_shm_fd = -2;
++static thread_shm_t *thread_shm;
++
++static int get_thread_shm_fd(void)
++{
++    if (thread_shm_fd != -2) return thread_shm_fd;
++    thread_shm_fd = -1;
++#if defined(HAVE_MEMFD_CREATE) || (defined(__ANDROID__) && defined(__NR_memfd_create))
++#ifdef HAVE_MEMFD_CREATE
++    if ((thread_shm_fd = memfd_create( "wine-thread-info", MFD_CLOEXEC )) == -1) return -1;
++#else  /* in Android's C library since Android 11, in its kernels long before */
++    if ((thread_shm_fd = syscall( __NR_memfd_create, "wine-thread-info", 1 /* MFD_CLOEXEC */ )) == -1) return -1;
++#endif
++    if (ftruncate( thread_shm_fd, THREAD_SHM_SLOTS * sizeof(*thread_shm) ) != -1)
++    {
++        void *ptr = mmap( NULL, THREAD_SHM_SLOTS * sizeof(*thread_shm), PROT_READ | PROT_WRITE,
++                          MAP_SHARED, thread_shm_fd, 0 );
++        if (ptr != MAP_FAILED) thread_shm = ptr;
++    }
++    if (!thread_shm)
++    {
++        close( thread_shm_fd );
++        thread_shm_fd = -1;
++    }
++#endif
++    return thread_shm_fd;
++}
++
++/* to be called whenever something changes that get_thread_info returns about the thread and that is shared */
++void update_thread_shm( struct thread *thread )
++{
++    unsigned int seq, idx = thread->id / 4;
++    thread_shm_t *shm;
++
++    if (!thread_shm || idx >= THREAD_SHM_SLOTS) return;
++    shm = &thread_shm[idx];
++    seq = shm->seq;
++    __atomic_store_n( &shm->seq, seq + 1, __ATOMIC_RELAXED );
++    __atomic_thread_fence( __ATOMIC_RELEASE );
++    shm->tid           = thread->state == TERMINATED ? 0 : thread->id;
++    shm->pid           = get_process_id( thread->process );
++    shm->priority      = get_effective_thread_priority( thread );
++    shm->base_priority = thread->base_priority;
++    shm->affinity      = thread->affinity;
++    shm->teb           = thread->teb;
++    __atomic_store_n( &shm->seq, seq + 2, __ATOMIC_RELEASE );
++}
++
+ int set_thread_affinity( struct thread *thread, affinity_t affinity )
+ {
+     int ret = 0;
+@@ -835,6 +887,7 @@ int set_thread_affinity( struct thread *thread, affinity_t affinity )
+     }
+ #endif
+     if (!ret) thread->affinity = affinity;
++    update_thread_shm( thread );
+     return ret;
+ }
+ 
+@@ -890,6 +943,7 @@ unsigned int set_thread_priority( struct thread *thread, int priority )
+     if (priority_class != PROCESS_PRIOCLASS_REALTIME && priority >= LOW_REALTIME_PRIORITY) return STATUS_PRIVILEGE_NOT_HELD;
+ 
+     thread->priority = priority;
++    update_thread_shm( thread );
+ 
+     /* if thread is gone or hasn't started yet, this will be called again from init_thread with a unix_tid */
+     if (thread->state == RUNNING && thread->unix_tid != -1) apply_thread_priority( thread );
+@@ -905,6 +959,7 @@ unsigned int set_thread_base_priority( struct thread *thread, int base_priority
+ {
+     int priority;
+     int is_realtime = thread->process->priority == PROCESS_PRIOCLASS_REALTIME;
++    unsigned int status;
+ 
+     if (base_priority != THREAD_PRIORITY_IDLE && base_priority != THREAD_PRIORITY_TIME_CRITICAL)
+     {
+@@ -930,12 +985,14 @@ unsigned int set_thread_base_priority( struct thread *thread, int base_priority
+         break;
+     }
+ 
+-    return set_thread_priority( thread, priority );
++    if ((status = set_thread_priority( thread, priority ))) update_thread_shm( thread );
++    return status;
+ }
+ 
+ void set_thread_disable_boost( struct thread *thread, int disable_boost )
+ {
+     thread->disable_boost = disable_boost;
++    update_thread_shm( thread );
+     apply_thread_priority( thread );
+ }
+ 
+@@ -1706,6 +1763,7 @@ void kill_thread( struct thread *thread, int violent_death )
+     if (thread->state == TERMINATED) return;  /* already killed */
+     thread->state = TERMINATED;
+     thread->exit_time = current_time;
++    update_thread_shm( thread );
+     if (current == thread) current = NULL;
+     if (debug_level)
+         fprintf( stderr,"%04x: *killed* exit_code=%d\n",
+@@ -1917,6 +1975,8 @@ DECL_HANDLER(init_first_thread)
+             send_client_fd( process, fd, reply->inproc_device );
+         }
+     }
++    if (get_thread_shm_fd() >= 0 && send_client_fd( process, get_thread_shm_fd(), THREAD_SHM_TOKEN ) >= 0)
++        reply->thread_shm = 1;
+ }
+ 
+ /* initialize a new thread */
+diff --git a/server/thread.h b/server/thread.h
+index 77ea355483..c6885e0890 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -132,6 +132,7 @@ extern int get_effective_thread_priority( struct thread *thread );
+ extern unsigned int set_thread_priority( struct thread *thread, int priority );
+ extern unsigned int set_thread_base_priority( struct thread *thread, int base_priority );
+ extern void set_thread_disable_boost( struct thread *thread, int disable_boost );
++extern void update_thread_shm( struct thread *thread );
+ extern int set_thread_affinity( struct thread *thread, affinity_t affinity );
+ extern int suspend_thread( struct thread *thread );
+ extern int resume_thread( struct thread *thread );

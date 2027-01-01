@@ -1,0 +1,98 @@
+Subject: ntdll: Sleep briefly once a thread keeps yielding to nobody (Kurt Himebauch), ported by hand as the first step before our Sleep(0) throttle; WINE_IDLE_YIELD_SLEEP_US=0 turns it off
+Source: DroidDeck-Proton 11-19.12 (c4e5ad9a), patches/wine-hotfixes/pending/ntdll-sleep-when-yields-stay-empty.patch
+---
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 3d8203cffe..165d1707b8 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2913,6 +2913,39 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+ }
+ 
+ 
++#if defined(HAVE_SCHED_YIELD) && defined(RUSAGE_THREAD)
++
++/* A yield loop with nothing else to run keeps the core busy at full clock, so once a thread has
++ * spun like that for longer than most waits for a worker or the GPU, its yields become short sleeps.
++ * sleep0_throttle() above is the second step, for loops that go on for much longer. */
++#define IDLE_YIELD_GAP_NS    20000
++#define IDLE_YIELD_SPIN_NS 4000000
++
++static ULONGLONG idle_yield_clock(void)
++{
++    struct timespec ts;
++
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * (ULONGLONG)1000000000 + ts.tv_nsec;
++}
++
++static long idle_yield_sleep_ns(void)
++{
++    static long cached = -1;
++    long ns = __atomic_load_n( &cached, __ATOMIC_RELAXED );
++    const char *env;
++
++    if (ns >= 0) return ns;
++    env = getenv( "WINE_IDLE_YIELD_SLEEP_US" );
++    ns = env ? atoi( env ) : 50;
++    ns = ns > 0 ? min( ns, 1000 ) * 1000 : 0;
++    __atomic_store_n( &cached, ns, __ATOMIC_RELAXED );
++    return ns;
++}
++
++#endif
++
++
+ /******************************************************************
+  *		NtYieldExecution (NTDLL.@)
+  */
+@@ -2933,9 +2966,18 @@ NTSTATUS WINAPI NtYieldExecution(void)
+ 
+ #ifdef HAVE_SCHED_YIELD
+ #ifdef RUSAGE_THREAD
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
+     struct rusage u1, u2;
++    long sleep_ns = idle_yield_sleep_ns();
++    ULONGLONG now = 0;
+     int ret;
+ 
++    if (sleep_ns)
++    {
++        now = idle_yield_clock();
++        if (now - data->idle_yield_last > IDLE_YIELD_GAP_NS) data->idle_yield_start = now;
++    }
++
+     ret = getrusage( RUSAGE_THREAD, &u1 );
+ #endif
+     sched_yield();
+@@ -2944,8 +2986,18 @@ NTSTATUS WINAPI NtYieldExecution(void)
+     if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw)
+     {
+         sleep0_throttle();
++        if (sleep_ns)
++        {
++            if (now - data->idle_yield_start >= IDLE_YIELD_SPIN_NS)
++            {
++                struct timespec ts = { 0, sleep_ns };
++                nanosleep( &ts, NULL );
++            }
++            data->idle_yield_last = idle_yield_clock();
++        }
+         return STATUS_NO_YIELD_PERFORMED;
+     }
++    data->idle_yield_last = 0;
+ #endif
+     return STATUS_SUCCESS;
+ #else
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 7caf422b64..30ee12f878 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -122,6 +122,8 @@ struct ntdll_thread_data
+     ULONGLONG                 sleep0_last;   /* time of the last one, in Win32 ticks */
+     ULONGLONG                 sleep0_cpu;    /* thread CPU time at the last one, in ns */
+     ULONGLONG                 sleep0_work_last; /* time of the last work gap, in Win32 ticks */
++    ULONGLONG                 idle_yield_start; /* start of a loop of yields to nobody, in ns */
++    ULONGLONG                 idle_yield_last;  /* time of the last one, in ns */
+     const thread_shm_t       *thread_shm;    /* what the server shares about this thread */
+ };
+ 
